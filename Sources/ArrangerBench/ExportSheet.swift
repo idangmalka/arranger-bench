@@ -142,6 +142,12 @@ struct ExportSheet: View {
             ForEach(checks, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true) }
             if checks.isEmpty { Label("Ready for the \(model.keyboard.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
             let steps = kind == .style ? model.keyboard.styleSteps : (try? plan?.get())?.steps ?? []
+            let items = kind == .style ? [] : (try? plan?.get())?.items ?? []
+            if !items.isEmpty {
+                Text("Contents").font(.headline).padding(.top, 4)
+                ForEach(Array(items.prefix(40).enumerated()), id: \.offset) { Text($0.element).font(.callout).textSelection(.enabled) }
+                if items.count > 40 { Text("and \(items.count - 40) more, listed in the text file").font(.caption).foregroundStyle(.secondary) }
+            }
             if !steps.isEmpty {
                 Text("On the keyboard").font(.headline).padding(.top, 4)
                 ForEach(Array(steps.enumerated()), id: \.offset) { Text("\($0.offset + 1). \($0.element)").fixedSize(horizontal: false, vertical: true) }

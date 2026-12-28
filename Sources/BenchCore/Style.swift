@@ -202,6 +202,7 @@ public extension Style {
 
         // Split the file into sections. Only markers that name a section end the one before.
         struct Section { var name: String, part: PartID?, from: Int, to: Int }
+        var planNotes: [String: [String]] = [:]
         var sections: [Section] = [], otherText: [String] = [], unusable: [String] = []
         if isPlain { sections = [Section(name: "", part: PartID(.variation, 1), from: 0, to: fileEnd)] }
         for m in marks {
@@ -243,7 +244,7 @@ public extension Style {
             var layouts: [Layout]
             if let casm {
                 let plan = casm.plan(for: sec.name, noteCounts: counts, limit: first.element.chordVariations)
-                notes += plan.notes.map { "\(first.title): \($0)" }
+                for n in plan.notes { planNotes[n, default: []].append(first.title) }
                 layouts = plan.variations.enumerated().map { i, v in
                     Layout(part: PartID(first.element, first.number, i + 1), feeds: v.feeds, sources: v.sources, chords: v.chords)
                 }
@@ -323,6 +324,8 @@ public extension Style {
 
         func list(_ x: some Sequence<String>) -> String { var seen = Set<String>(); return x.filter { seen.insert($0).inserted }.joined(separator: ", ") }
         if isPlain { notes.insert("No style markers were found, so the whole file was placed in Variation 1.", at: 0) }
+        // One line per problem, however many sections share it.
+        for (n, parts) in planNotes.sorted(by: { ($0.value[0], $0.key) < ($1.value[0], $1.key) }) { notes.append("\(parts.joined(separator: ", ")): \(n)") }
         if !unusable.isEmpty { notes.append("Left out, because Korg styles have no such section: \(list(unusable)).") }
         if !otherText.isEmpty { notes.append("Ignored other markers: \(list(otherText)).") }
         if !ignored.isEmpty { notes.append("Ignored MIDI channels \(ignored.sorted().map(String.init).joined(separator: ", ")): styles use channels 9–16 only.") }
@@ -412,7 +415,7 @@ struct Casm {
         var notes: [String] = []
         if groups.count > limit {
             let extra = groups[limit...].flatMap(\.chords).map { Self.chordNames[$0] }
-            notes.append("separate patterns for \(extra.joined(separator: ", ")) were left out, because Korg allows \(limit) chord variations here.")
+            notes.append("separate patterns for \(extra.prefix(5).joined(separator: ", "))\(extra.count > 5 ? " and \(extra.count - 5) more chord types" : "") were left out, because Korg allows \(limit) chord variations here.")
             groups = Array(groups[..<limit])
         }
         var lost: [String] = []

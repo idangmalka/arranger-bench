@@ -53,9 +53,9 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
     }
     public var sampleSteps: [String] {
         switch self {
-        case .pa5x: ["Open Sample Edit > Menu > Import/Export > Import.", "Import each KMP file listed below, then build a Sound from the multisamples."]
-        case .workstation: ["Load the KSC file from the Disk or Media page. It loads every multisample listed below."]
-        default: ["Open Sampling, then choose Import.", "Import each KMP file listed below, then build a Sound from the multisamples."]
+        case .pa5x: ["Open Sample Edit > Menu > Import/Export > Import.", "Import each KMP file in the export, then build a Sound from the multisamples."]
+        case .workstation: ["Load the KSC file from the Disk or Media page. It loads every multisample in the export."]
+        default: ["Open Sampling, then choose Import.", "Import each KMP file in the export, then build a Sound from the multisamples."]
         }
     }
 }

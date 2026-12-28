@@ -1,57 +1,66 @@
 # Arranger Bench
 
-A native macOS app for preparing samples and styles for Korg Pa arranger keyboards. It runs on Apple Silicon and Intel and needs macOS 14 or later.
+A free Mac app for preparing samples and styles for Korg Pa arranger keyboards. Drop in recordings and it finds their root keys, tunes them and maps them. Open a style and edit it in a piano roll. Then export files your keyboard can import, with the steps for your model.
 
-This is an independent project. It is not affiliated with or endorsed by Korg or Yamaha. It was written from Korg's published manuals.
+**[Download the latest version](https://github.com/idangmalka/arranger-bench/releases/latest)** (macOS 14 or later, Apple Silicon and Intel)
 
-**Status: early version. Exported files have not yet been tried on a real keyboard.** Back up your keyboard's data before importing anything.
+> **Not yet tried on a real keyboard.** The exports follow Korg's manuals and have been read back correctly by independent software. Back up your keyboard before importing anything, and please [report how it goes](https://github.com/idangmalka/arranger-bench/issues).
+
+This is an independent project. It is not affiliated with or endorsed by Korg or Yamaha.
+
+## Opening it the first time
+
+The app is not notarized by Apple, so macOS blocks it once. Open it, dismiss the warning, then go to **System Settings > Privacy & Security** and click **Open Anyway**.
 
 ## Samples
 
 ![Sample editor](docs/samples.png)
 
-- Opens WAV, AIFF and other audio, Korg KSC, KMP and KSF, and SF2.
-- Detects each sample's root key and tuning, then maps it across the keyboard.
-- Has drum mapping, velocity layers, normalize, loudness matching, attack trimming, fades, loop finding and loop crossfade.
-- Exports Korg KSC/KMP/KSF banks, SF2, and WAV with root key and loop.
+- **Open** WAV, AIFF, FLAC, MP3 and other audio, whole folders, Korg KMP, KSF and KSC, and SF2.
+- **Find the pitch** of every sample, with a mark on the ones worth checking by ear.
+- **Map** by root key, as a drum kit, or as velocity layers by loudness.
+- **Edit** level, attack, fades, trims and loops. You can zoom to the loop points and see the join.
+- **Play** with the mouse or a MIDI keyboard.
+- **Export** Korg multisamples, SF2, WAV, or numbered samples for a drum kit.
 
-KMP files cannot hold velocity layers or stereo. Each layer and each side is exported as its own multisample, to be combined in the keyboard's Sound Edit.
+Korg multisamples cannot hold velocity layers or stereo, so each layer and side becomes its own multisample. You combine them in the keyboard's Sound Edit.
 
 ## Styles
 
 ![Style editor](docs/styles.png)
 
-- Edits variations, intros, fills and endings, with up to six chord variations, in a piano roll.
-- Has mute, solo, sound and expression for all eight style tracks.
-- Opens marker-separated MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles.
-- Exports a format 0 MIDI file with Korg's markers.
+- **Open** MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles, including their chord tables.
+- **Edit** all 15 sections, with up to six chord variations each, in a piano roll.
+- **Record** from a MIDI keyboard over the loop, with metronome and quantize.
+- **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
+- **Export** a MIDI file with Korg's section markers, plus a text file listing what to set on the keyboard.
 
-To move a style to the keyboard:
+Playback uses the Mac's built-in General MIDI sounds, so a style will sound different on the keyboard.
 
-1. Export the style and copy the MIDI file to a USB stick.
-2. On the keyboard, open Style Record > Import > Import SMF and select the file.
-3. Hold SHIFT and touch Execute, so that every section is imported.
-4. Set Key/Chord, tempo and track volumes on the keyboard. A MIDI import does not carry them.
+## Getting files onto the keyboard
 
-These steps come from the Pa4X manual. Menus may differ on other models.
+Click **Export** and choose your model. The app shows that model's limits, warns about anything that will not survive, and gives the import steps. It covers the Pa5X, Pa4X, Pa1000, Pa700, Pa3X, Pa900, Pa600 and Pa300, plus KRONOS and Triton for samples.
 
-## Not supported
+A style's tempo, track volumes and Key/Chord do not travel in a MIDI import. The text file lists them so you can set them by hand.
 
-- Korg `.STY`, `.SET`, `.PCG` and Pa5X files. Korg does not publish these formats.
-- Compressed KSF files and samples split across disks.
-- Recording from a MIDI keyboard, audio loop slicing, and X7L export.
-- SF2 envelopes, filters and modulators.
+## What it cannot do
 
-## Build
+- Save Korg `.STY`, `.SET` or `.PCG` files. Korg does not publish these formats.
+- Open Korg `.STY` files. Export the style as a MIDI file on the keyboard first.
+- Read compressed KSF files, or samples split across disks.
+- Use SF2 envelopes, filters and modulators.
+- Slice audio loops.
 
-Requires Xcode 15 or later.
+## Building it yourself
+
+You need Xcode 16 or later.
 
 ```sh
 ./scripts/build-app.sh   # writes "dist/Arranger Bench.app"
-swift test
+./scripts/test.sh        # runs the tests
 ```
 
-`Sources/BenchCore` holds the file formats, pitch detection and playback. `Sources/ArrangerBench` holds the interface.
+`Sources/BenchCore` holds the file formats, pitch detection and playback, and can be used as a Swift package on its own. `Sources/ArrangerBench` holds the interface.
 
 ## License
 

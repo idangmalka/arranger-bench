@@ -22,7 +22,8 @@ enum DebugSnapshot {
             }
             @MainActor func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)); while model.busy != nil { try? await Task.sleep(for: .seconds(0.1)) } }
             NSApp.appearance = NSAppearance(named: ProcessInfo.processInfo.environment["BENCH_DARK"] == nil ? .aqua : .darkAqua)
-            if ProcessInfo.processInfo.environment["BENCH_SMALL"] != nil { NSApp.windows.first { $0.isVisible }?.setContentSize(NSSize(width: 1000, height: 680)) }
+            let small = ProcessInfo.processInfo.environment["BENCH_SMALL"] != nil
+            NSApp.windows.first { $0.isVisible }?.setContentSize(small ? NSSize(width: 1000, height: 680) : NSSize(width: 1240, height: 800))
             print("clean at launch:", !model.isDirty, "undo:", model.canUndo)
             await shot("empty")
             model.open(CommandLine.arguments.dropFirst().filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) })

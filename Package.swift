@@ -4,6 +4,7 @@ import PackageDescription
 let package = Package(
     name: "ArrangerBench",
     platforms: [.macOS(.v14)],
+    products: [.library(name: "BenchCore", targets: ["BenchCore"])],
     targets: [
         .target(name: "BenchCore"),
         .executableTarget(name: "ArrangerBench", dependencies: ["BenchCore"]),

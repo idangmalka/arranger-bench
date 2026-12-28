@@ -294,6 +294,6 @@ struct PianoRoll: View {
     private func fit(_ w: CGFloat) { view = Viewport(start: 0, span: Double(min(length, cv.barTicks(ppq) * 4))) }
     private func reveal(_ sv: ScrollViewProxy) {
         let keys = notes.map(\.key).sorted()
-        sv.scrollTo(keys.isEmpty ? (model.track.isDrums ? 42 : model.track == .bass ? 40 : 60) : keys[keys.count / 2], anchor: .center)
+        sv.scrollTo(keys.isEmpty ? (model.track.isDrums ? 42 : model.track == .bass ? 40 : 60) : (keys.first! + keys.last!) / 2, anchor: .center)
     }
 }

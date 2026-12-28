@@ -1,0 +1,19 @@
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+      - run: ./scripts/test.sh
+      - run: VERSION="${GITHUB_REF_NAME#v}" ./scripts/build-app.sh
+      - run: |
+          cd dist
+          ditto -c -k --keepParent "Arranger Bench.app" Arranger-Bench.zip
+          shasum -a 256 Arranger-Bench.zip > Arranger-Bench.zip.sha256
+      - run: gh release create "$GITHUB_REF_NAME" dist/Arranger-Bench.zip dist/Arranger-Bench.zip.sha256 --title "Arranger Bench ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md
+        env: { GH_TOKEN: "${{ github.token }}" }
