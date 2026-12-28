@@ -28,6 +28,10 @@ enum DebugSnapshot {
             await shot("empty")
             model.open(CommandLine.arguments.dropFirst().filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) })
             await wait(0.5)
+            if let c = model.styleChoice {
+                await wait(0.8); await sheet("style-chooser"); model.styleChoice = nil; await wait(0.6)
+                model.openStyle(c.entries[0]); await wait(0.5); model.workspace = .styles; await shot("korg-style")
+            }
             print("notice:", model.notice.map { "\($0.title) \($0.lines)" } ?? "none")
             model.notice = nil
             model.workspace = .samples

@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             MainActor.assumeIsolated {
                 guard let m = self?.model, e.keyCode == 49, e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                      m.workspace == .styles, m.export == nil, m.notice == nil, let w = e.window, w.sheetParent == nil, !(w is NSPanel),
+                      m.workspace == .styles, m.export == nil, m.notice == nil, m.styleChoice == nil, let w = e.window, w.sheetParent == nil, !(w is NSPanel),
                       !(w.firstResponder is NSText) else { return e }
                 if !e.isARepeat { m.togglePlay() }
                 return nil
@@ -170,7 +170,43 @@ struct ContentView: View {
         .disabled(model.busy != nil)
         .overlay { if let b = model.busy { ProgressView(b).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10)) } }
         .sheet(item: $model.export) { ExportSheet(kind: $0).environmentObject(model) }
+        .sheet(item: $model.styleChoice) { StyleChooser(choice: $0).environmentObject(model) }
         .sheet(item: $model.notice) { NoticeView(notice: $0).environmentObject(model) }
+    }
+}
+
+/// Picks one style from a Korg bank, a .SET folder or several files.
+struct StyleChooser: View {
+    @EnvironmentObject var model: AppModel
+    let choice: AppModel.StyleChoice
+    @State private var search = ""
+    @State private var picked: AppModel.StyleChoice.Entry?
+
+    private var shown: [AppModel.StyleChoice.Entry] { search.isEmpty ? choice.entries : choice.entries.filter { $0.name.localizedCaseInsensitiveContains(search) } }
+    private func open(_ e: AppModel.StyleChoice.Entry?) {
+        guard let e else { return }
+        model.styleChoice = nil
+        // The sheet must close before a notice can open.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.openStyle(e, choice.skipped) }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Choose a Style").font(.title2.bold())
+            TextField("Search \(choice.entries.count) styles", text: $search).textFieldStyle(.roundedBorder)
+            List(selection: $picked) {
+                ForEach(Array(Set(choice.entries.map(\.url))).sorted { $0.path < $1.path }, id: \.self) { u in
+                    let here = shown.filter { $0.url == u }
+                    if !here.isEmpty { Section(u.lastPathComponent) { ForEach(here) { Text($0.name).tag($0) } } }
+                }
+            }
+            .contextMenu(forSelectionType: AppModel.StyleChoice.Entry.self) { _ in } primaryAction: { open($0.first) }
+            if !choice.skipped.isEmpty { Text("\(choice.skipped.count) file\(choice.skipped.count == 1 ? "" : "s") could not be read.").font(.caption).foregroundStyle(.secondary).help(choice.skipped.joined(separator: "\n")) }
+            HStack {
+                Spacer()
+                Button("Cancel") { model.styleChoice = nil }.keyboardShortcut(.cancelAction)
+                Button("Open") { open(picked) }.keyboardShortcut(.defaultAction).disabled(picked == nil)
+            }
+        }.padding(20).frame(width: 420, height: 520)
     }
 }
 

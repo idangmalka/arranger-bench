@@ -29,7 +29,7 @@ Korg multisamples cannot hold velocity layers or stereo, so each layer and side 
 
 ![Style editor](docs/styles.png)
 
-- **Open** MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles, including their chord tables.
+- **Open** Korg `.STY` banks and `.SET` folders straight from the keyboard, MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles with their chord tables.
 - **Edit** all 15 sections, with up to six chord variations each, in a piano roll.
 - **Record** from a MIDI keyboard over the loop, with metronome and quantize.
 - **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
@@ -45,11 +45,16 @@ A style's tempo, track volumes and Key/Chord do not travel in a MIDI import. The
 
 ## What it cannot do
 
-- Save Korg `.STY`, `.SET` or `.PCG` files. Korg does not publish these formats.
-- Open Korg `.STY` files. Export the style as a MIDI file on the keyboard first.
+- Save Korg `.STY` or `.SET` files. Styles go back to the keyboard as MIDI files.
+- Show a Korg style's Guitar Mode tracks, which hold strumming commands instead of notes. They open empty, and the app says so.
+- Open Korg `.PCG` files.
 - Read compressed KSF files, or samples split across disks.
 - Use SF2 envelopes, filters and modulators.
 - Slice audio loops.
+
+## How it reads Korg styles
+
+Korg does not publish the `.STY` format. [docs/KORG-STY-FORMAT.md](docs/KORG-STY-FORMAT.md) describes what was worked out from 506 real styles, and marks what is proved and what is a good guess. The least certain part is which section is Break and which are Fill 3 and 4. The container layout comes from [korg-set-builder](https://github.com/e0534131896-eng/korg-set-builder) (MIT).
 
 ## Building it yourself
 

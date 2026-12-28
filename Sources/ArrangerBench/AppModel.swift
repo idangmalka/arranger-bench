@@ -8,6 +8,11 @@ enum Workspace: String, CaseIterable { case samples = "Samples", styles = "Style
 @MainActor
 final class AppModel: ObservableObject {
     struct Notice: Identifiable { let id = UUID(); var title: String; var lines: [String]; var reveal: URL? = nil }
+    /// Styles found in the opened files, for the person to pick from. `index` is the place inside a Korg bank.
+    struct StyleChoice: Identifiable {
+        struct Entry: Identifiable, Hashable { let url: URL; let index: Int?; let name: String; var id: Self { self } }
+        let id = UUID(); let entries: [Entry]; let skipped: [String]
+    }
     enum ExportKind: Identifiable { case samples, style; var id: Self { self } }
     private struct Snapshot {
         var banks: [Multisample], bank: Int, selection: Set<UUID>, style: Style, part: PartID, track: StyleTrack
@@ -33,6 +38,7 @@ final class AppModel: ObservableObject {
     @Published var busy: String?
     @Published var notice: Notice?
     @Published var export: ExportKind?
+    @Published var styleChoice: StyleChoice?
     @Published var devices: [String] = []
     @Published var heldKeys = Set<Int>()
     @Published var projectURL: URL?
@@ -275,7 +281,7 @@ final class AppModel: ObservableObject {
             FileManager.default.fileExists(atPath: u.path, isDirectory: &isFolder)
             guard isFolder.boolValue else { files.append(u); continue }
             let inside = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants])
-            var found = (inside?.compactMap { $0 as? URL } ?? []).filter { (Self.audioTypes + Self.bankTypes + ["sty"]).contains($0.pathExtension.lowercased()) }
+            var found = (inside?.compactMap { $0 as? URL } ?? []).filter { (Self.audioTypes + Self.bankTypes + Self.styleTypes).contains($0.pathExtension.lowercased()) }
             // The samples of a Korg bank are read through its KMP or KSC, not one by one.
             for list in ["ksc", "kmp"] where found.contains(where: { $0.pathExtension.lowercased() == list }) {
                 found.removeAll { ["kmp", "ksf"].contains($0.pathExtension.lowercased()) && $0.pathExtension.lowercased() != list }
@@ -286,30 +292,59 @@ final class AppModel: ObservableObject {
             files.filter { t.contains($0.pathExtension.lowercased()) }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         }
         let audio = pick(Self.audioTypes + ["ksf"]), sets = pick(["ksc", "kmp", "sf2"]), styles = pick(Self.styleTypes)
-        var skipped = files.filter { !(audio + sets + styles).contains($0) }.map { "“\($0.lastPathComponent)” is not a supported format." }
-        if styles.count > 1 { skipped.append("Only “\(styles[0].lastPathComponent)” was opened as a style. Open the others one at a time.") }
+        let skipped = files.filter { !(audio + sets + styles).contains($0) }.map { "“\($0.lastPathComponent)” is not a supported format." }
         if audio.isEmpty, sets.isEmpty, styles.isEmpty {
             notice = Notice(title: "Nothing to open", lines: skipped.isEmpty ? ["The folder holds no supported files."] : skipped)
             return
         }
-        if let s = styles.first { openStyle(s, skipped) }
+        if !styles.isEmpty { findStyles(styles, skipped) }
         if !audio.isEmpty || !sets.isEmpty { openSamples(audio, sets, skipped) }
     }
 
     var firstTrack: StyleTrack { StyleTrack.allCases.first { !(cv?.tracks[$0.rawValue].notes.isEmpty ?? true) } ?? .drum }
 
-    private func openStyle(_ url: URL, _ skipped: [String]) {
-        do {
-            let data = try Data(contentsOf: url), name = url.deletingPathExtension().lastPathComponent
-            guard data.prefix(4) == Data("MThd".utf8) else { return try openKorgStyles(data, url) }
-            let r = try Style.read(data, name: name)
-            show(r.style, notes: r.notes + skipped)
-        } catch { fail("“\(url.lastPathComponent)” can't be opened", error) }
+    private func findStyles(_ urls: [URL], _ skipped: [String]) {
+        busy = "Reading styles…"
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { () -> (entries: [StyleChoice.Entry], problems: [String]) in
+                var entries: [StyleChoice.Entry] = [], problems: [String] = []
+                for u in urls {
+                    do {
+                        let data = try Data(contentsOf: u)
+                        if data.prefix(4) == Data("MThd".utf8) {
+                            entries.append(.init(url: u, index: nil, name: u.deletingPathExtension().lastPathComponent))
+                        } else { entries += try KorgSet.styleNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element) } }
+                    } catch { problems.append("\(u.lastPathComponent): \(error.localizedDescription)") }
+                }
+                return (entries, problems)
+            }.value
+            busy = nil
+            let skipped = skipped + r.problems
+            if r.entries.count > 1 { styleChoice = StyleChoice(entries: r.entries, skipped: skipped) } else if let e = r.entries.first { openStyle(e, skipped) } else {
+                notice = Notice(title: "No style could be opened", lines: skipped)
+            }
+        }
     }
-    private func openKorgStyles(_ data: Data, _ url: URL) throws {
-        notice = Notice(title: "“\(url.lastPathComponent)” can't be opened", lines: [
-            "This is not a MIDI-based style. Korg does not publish its own STY format, so this app cannot read it.",
-            "On the keyboard, export the style as a Standard MIDI File from the style's Export page, then open that file here."])
+    func openStyle(_ e: StyleChoice.Entry, _ skipped: [String] = []) {
+        busy = "Opening “\(e.name)”…"
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { () -> Result<(style: Style, notes: [String]), Error> in
+                Result {
+                    let data = try Data(contentsOf: e.url)
+                    guard let i = e.index else { let m = try Style.read(data, name: e.name); return (m.style, m.notes) }
+                    let all = try KorgSet.readStyles(data)
+                    guard all.indices.contains(i), !all[i].style.parts.isEmpty else {
+                        throw FormatError(all.indices.contains(i) ? all[i].notes.first ?? "The style is damaged." : "The file changed on disk.")
+                    }
+                    return all[i]
+                }
+            }.value
+            busy = nil
+            switch r {
+            case .success(let x): show(x.style, notes: x.notes + skipped)
+            case .failure(let error): fail("“\(e.name)” can't be opened", error)
+            }
+        }
     }
     /// Opening a style is undoable, so nothing needs confirming.
     func show(_ s: Style, notes: [String]) {
