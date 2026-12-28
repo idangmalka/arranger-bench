@@ -1,0 +1,155 @@
+import AVFoundation
+import Foundation
+
+// Opening the audio device can block for a long time if a device misbehaves. Both players therefore
+// leave it untouched until the first note, and do all audio work on a private queue, never on the caller's thread.
+
+/// Plays a multisample by handing Apple's sampler the same SoundFont the app exports.
+public final class SamplePlayer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "bench.sample-player", qos: .userInteractive)
+    private let engine = AVAudioEngine(), sampler = AVAudioUnitSampler()
+    private var connected = false
+    private var loaded: Multisample?
+    private let file = FileManager.default.temporaryDirectory.appendingPathComponent("bench-\(UUID().uuidString).sf2")
+
+    public init() { engine.attach(sampler) }
+    deinit { try? FileManager.default.removeItem(at: file) }
+
+    /// `done` is called on the player's queue once the note has started, or with the error that stopped it.
+    public func on(_ key: Int, velocity: Int = 100, in ms: Multisample, done: @escaping @Sendable (Error?) -> Void) {
+        queue.async { [self] in
+            do {
+                guard !ms.zones.isEmpty else { return done(nil) }
+                if !connected { engine.connect(sampler, to: engine.mainMixerNode, format: nil); connected = true }
+                if !engine.isRunning { try engine.start() }
+                if loaded != ms {
+                    try SoundFont.write(ms).write(to: file)
+                    try sampler.loadSoundBankInstrument(at: file, program: 0, bankMSB: 0x79, bankLSB: 0)
+                    loaded = ms
+                }
+                sampler.startNote(UInt8(clamp(key, 0, 127)), withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: 0)
+                done(nil)
+            } catch { done(error) }
+        }
+    }
+    public func off(_ key: Int) { queue.async { [self] in if connected { sampler.stopNote(UInt8(clamp(key, 0, 127)), onChannel: 0) } } }
+}
+
+/// Loops one chord variation on the General MIDI synth built into macOS.
+public final class StylePlayer: @unchecked Sendable {
+    let queue = DispatchQueue(label: "bench.style-player", qos: .userInteractive)
+    let engine = AVAudioEngine()
+    private let synth = AVAudioUnitMIDIInstrument(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_MusicDevice, componentSubType: kAudioUnitSubType_DLSSynth,
+        componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
+    private var connected = false
+    private var sequencer: AVAudioSequencer?
+    private struct Clock { var start: Date, offset: Double, seconds: Double }
+    private let lock = NSLock()
+    private var clock: Clock?
+
+    public init() { engine.attach(synth) }
+
+    /// 0..<1 through the loop, or nil when no sound is running. Safe to call from any thread.
+    public var progress: Double? {
+        lock.withLock { clock.map { ($0.offset + Date().timeIntervalSince($0.start) / $0.seconds).truncatingRemainder(dividingBy: 1) } }
+    }
+
+    private func prepare() throws {
+        if !connected { engine.connect(synth, to: engine.mainMixerNode, format: nil); connected = true }
+        if !engine.isRunning { try engine.start() }
+    }
+
+    /// Restarts at the same place in the loop if already playing, so edits are heard at once.
+    public func play(_ style: Style, part: PartID, muted: Set<Int> = [], done: @escaping @Sendable (Error?) -> Void) {
+        queue.async { [self] in
+            do { try start(style, part, muted); done(nil) } catch { halt(); done(error) }
+        }
+    }
+
+    private func start(_ style: Style, _ part: PartID, _ muted: Set<Int>) throws {
+        guard let cv = style.parts[part] else { return }
+        try prepare()
+        let resume = progress ?? 0
+        halt()
+        let beats = Double(cv.length(style.ppq)) / Double(style.ppq)
+        let s = AVAudioSequencer(audioEngine: engine)
+        try s.load(from: Self.preview(style, part, muted).data(), options: [])
+        for t in s.tracks {
+            t.destinationAudioUnit = synth
+            t.loopRange = AVBeatRange(start: 0, length: beats)
+            t.isLoopingEnabled = true
+            t.numberOfLoops = AVMusicTrackLoopCount.forever.rawValue
+        }
+        // Starting mid-loop skips the sound choices at tick 0, so send them directly.
+        for t in StyleTrack.allCases {
+            let d = cv.tracks[t.rawValue], ch = UInt8(t.channel)
+            synth.sendProgramChange(UInt8(clamp(d.program ?? 0, 0, 127)), bankMSB: t.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch)
+            synth.sendController(11, withValue: UInt8(clamp(d.expression ?? 127, 0, 127)), onChannel: ch)
+        }
+        s.currentPositionInBeats = resume * beats
+        s.prepareToPlay()
+        try s.start()
+        sequencer = s
+        lock.withLock { clock = Clock(start: Date(), offset: resume, seconds: beats * 60 / clamp(style.bpm, 20, 400)) }
+    }
+
+    private func halt() {
+        lock.withLock { clock = nil }
+        guard connected else { return }
+        sequencer?.stop()
+        sequencer = nil
+        for t in StyleTrack.allCases { synth.sendController(123, withValue: 0, onChannel: UInt8(t.channel)) }
+    }
+    public func stop() { queue.async { [self] in halt() } }
+
+    /// macOS only has the GM bank, so Korg-specific banks fall back to it for listening.
+    private static func preview(_ style: Style, _ part: PartID, _ muted: Set<Int>) -> MIDIFile {
+        var s = style
+        for t in StyleTrack.allCases {
+            s.parts[part]?.tracks[t.rawValue].bankMSB = t.isDrums ? 120 : 121
+            s.parts[part]?.tracks[t.rawValue].bankLSB = 0
+        }
+        return s.midi(only: part, muted: muted)
+    }
+
+    public func audition(_ key: Int, track: StyleTrack, program: Int?) {
+        let ch = UInt8(track.channel), k = UInt8(clamp(key, 0, 127))
+        queue.async { [self] in
+            guard (try? prepare()) != nil else { return }
+            synth.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch)
+            synth.startNote(k, withVelocity: 96, onChannel: ch)
+            queue.asyncAfter(deadline: .now() + 0.25) { [self] in synth.stopNote(k, onChannel: ch) }
+        }
+    }
+}
+
+public enum GM {
+    public static let programs = """
+    Acoustic Piano,Bright Piano,Electric Grand,Honky-tonk,Electric Piano 1,Electric Piano 2,Harpsichord,Clavinet,\
+    Celesta,Glockenspiel,Music Box,Vibraphone,Marimba,Xylophone,Tubular Bells,Dulcimer,\
+    Drawbar Organ,Percussive Organ,Rock Organ,Church Organ,Reed Organ,Accordion,Harmonica,Tango Accordion,\
+    Nylon Guitar,Steel Guitar,Jazz Guitar,Clean Guitar,Muted Guitar,Overdriven Guitar,Distortion Guitar,Guitar Harmonics,\
+    Acoustic Bass,Finger Bass,Pick Bass,Fretless Bass,Slap Bass 1,Slap Bass 2,Synth Bass 1,Synth Bass 2,\
+    Violin,Viola,Cello,Contrabass,Tremolo Strings,Pizzicato Strings,Harp,Timpani,\
+    String Ensemble 1,String Ensemble 2,Synth Strings 1,Synth Strings 2,Choir Aahs,Voice Oohs,Synth Voice,Orchestra Hit,\
+    Trumpet,Trombone,Tuba,Muted Trumpet,French Horn,Brass Section,Synth Brass 1,Synth Brass 2,\
+    Soprano Sax,Alto Sax,Tenor Sax,Baritone Sax,Oboe,English Horn,Bassoon,Clarinet,\
+    Piccolo,Flute,Recorder,Pan Flute,Blown Bottle,Shakuhachi,Whistle,Ocarina,\
+    Square Lead,Saw Lead,Calliope Lead,Chiff Lead,Charang Lead,Voice Lead,Fifths Lead,Bass + Lead,\
+    New Age Pad,Warm Pad,Polysynth Pad,Choir Pad,Bowed Pad,Metallic Pad,Halo Pad,Sweep Pad,\
+    Rain,Soundtrack,Crystal,Atmosphere,Brightness,Goblins,Echoes,Sci-fi,\
+    Sitar,Banjo,Shamisen,Koto,Kalimba,Bagpipe,Fiddle,Shanai,\
+    Tinkle Bell,Agogo,Steel Drums,Woodblock,Taiko,Melodic Tom,Synth Drum,Reverse Cymbal,\
+    Fret Noise,Breath Noise,Seashore,Bird Tweet,Telephone,Helicopter,Applause,Gunshot
+    """.split(separator: ",").map(String.init)
+
+    public static let drums: [Int: String] = [
+        35: "Kick 2", 36: "Kick 1", 37: "Side Stick", 38: "Snare 1", 39: "Clap", 40: "Snare 2", 41: "Low Tom 2",
+        42: "Closed Hat", 43: "Low Tom 1", 44: "Pedal Hat", 45: "Mid Tom 2", 46: "Open Hat", 47: "Mid Tom 1",
+        48: "High Tom 2", 49: "Crash 1", 50: "High Tom 1", 51: "Ride 1", 52: "China", 53: "Ride Bell", 54: "Tambourine",
+        55: "Splash", 56: "Cowbell", 57: "Crash 2", 58: "Vibraslap", 59: "Ride 2", 60: "High Bongo", 61: "Low Bongo",
+        62: "Mute Conga", 63: "High Conga", 64: "Low Conga", 65: "High Timbale", 66: "Low Timbale", 67: "High Agogo",
+        68: "Low Agogo", 69: "Cabasa", 70: "Maracas", 75: "Claves", 76: "High Block", 77: "Low Block", 80: "Mute Tri", 81: "Open Tri",
+    ]
+}
