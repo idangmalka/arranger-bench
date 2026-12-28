@@ -1,7 +1,7 @@
 import Foundation
 
-public struct MIDIEvent: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable {
+public struct MIDIEvent: Equatable, Sendable, Codable {
+    public enum Kind: Equatable, Sendable, Codable {
         case channel(status: UInt8, d1: UInt8, d2: UInt8)
         case meta(type: UInt8, data: [UInt8])
     }
@@ -24,19 +24,24 @@ public struct MIDIFile {
         guard try r.tag() == "MThd" else { throw FormatError("This is not a MIDI file.") }
         let hlen = try r.be32()
         guard hlen >= 6 else { throw FormatError("The MIDI header is damaged.") }
-        _ = try r.be16()
+        guard try r.be16() < 2 else { throw FormatError("This MIDI file holds separate patterns (format 2), which is not supported.") }
         let tracks = try r.be16()
         ppq = try r.be16()
         guard ppq > 0, ppq & 0x8000 == 0 else { throw FormatError("MIDI files with SMPTE timing are not supported.") }
         try r.skip(hlen - 6)
-        for _ in 0..<tracks {
-            guard r.remaining >= 8 else { break }
-            guard try r.tag() == "MTrk" else { throw FormatError("The MIDI file has a damaged track.") }
-            let size = try r.be32()
-            var t = ByteReader(Array(try r.take(size)))
+        var seen = 0
+        while seen < tracks, r.remaining >= 8 {
+            let from = r.pos, id = try r.tag(), size = try r.be32()
+            guard id.utf8.allSatisfy({ (32..<127).contains($0) }) else { throw FormatError("The MIDI file has a damaged track.") }
+            let body = try r.take(id == "MTrk" ? size : min(size, r.remaining))
+            // Other chunks are legal and must be skipped, but a style's CASM may be among them.
+            guard id == "MTrk" else { trailer += r.bytes[from..<r.pos]; continue }
+            var t = ByteReader(Array(body))
             try parse(&t)
+            seen += 1
         }
-        trailer = Array(r.bytes[r.pos...])
+        guard seen > 0 else { throw FormatError("The MIDI file has no tracks.") }
+        trailer += r.bytes[r.pos...]
         // Stable, so events on one tick keep their file order.
         events = events.enumerated().sorted { ($0.element.tick, $0.offset) < ($1.element.tick, $1.offset) }.map(\.element)
     }

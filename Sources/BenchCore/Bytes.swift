@@ -62,15 +62,36 @@ struct ByteWriter {
 }
 
 func asciiFold(_ s: String) -> String {
-    let folded = s.folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US"))
+    let folded = (s.applyingTransform(.toLatin, reverse: false) ?? s).folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US"))
     return String(folded.unicodeScalars.map { (32..<127).contains($0.value) ? Character($0) : "_" })
 }
 
 func clamp<T: Comparable>(_ v: T, _ lo: T, _ hi: T) -> T { min(max(v, lo), hi) }
 
-func pcm16(_ x: Float) -> Int { Int((clamp(x, -1, 32767.0 / 32768.0) * 32768).rounded()) }
+/// Non-finite input becomes silence: converting NaN to an integer would trap.
+func pcm16(_ x: Float) -> Int { x.isFinite ? Int((clamp(x, -1, 32767.0 / 32768.0) * 32768).rounded()) : 0 }
+
+extension ByteWriter {
+    /// Writes a whole sample at once; appending byte by byte takes seconds on large banks.
+    mutating func pcm(_ x: [Float], bigEndian: Bool) {
+        let raw = x.map { v -> Int16 in let s = Int16(pcm16(v)); return bigEndian ? s.bigEndian : s.littleEndian }
+        raw.withUnsafeBytes { data.append(contentsOf: $0) }
+    }
+}
 
 public func noteName(_ n: Int) -> String {
     let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
     return names[((n % 12) + 12) % 12] + String(Int(floor(Double(n) / 12)) - 1)
+}
+
+/// Parses "C#4", "Db3" or a plain MIDI number.
+public func noteNumber(_ text: String) -> Int? {
+    let t = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\u{266F}", with: "#").replacingOccurrences(of: "\u{266D}", with: "b")
+    if let n = Int(t) { return (0...127).contains(n) ? n : nil }
+    guard let f = t.first, let base = ["C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11][f.uppercased()] else { return nil }
+    var rest = t.dropFirst(), shift = 0
+    if rest.first == "#" { shift = 1; rest = rest.dropFirst() } else if rest.first == "b" { shift = -1; rest = rest.dropFirst() }
+    guard let octave = Int(rest), (-1...9).contains(octave) else { return nil }
+    let n = (octave + 1) * 12 + base + shift
+    return (0...127).contains(n) ? n : nil
 }

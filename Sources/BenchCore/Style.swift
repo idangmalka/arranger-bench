@@ -9,11 +9,12 @@ public enum StyleTrack: Int, CaseIterable, Identifiable, Sendable {
     public var title: String { ["Bass", "Drum", "Perc", "Acc 1", "Acc 2", "Acc 3", "Acc 4", "Acc 5"][rawValue] }
 }
 
-public struct PartID: Hashable, Comparable, Sendable {
-    public enum Element: String, CaseIterable, Sendable {
-        case variation = "v", intro = "i", fill = "f", ending = "e"
-        public var title: String { ["v": "Variation", "i": "Intro", "f": "Fill", "e": "Ending"][rawValue]! }
-        public var count: Int { self == .variation ? 4 : 2 }
+public struct PartID: Hashable, Comparable, Sendable, Codable {
+    public enum Element: String, CaseIterable, Sendable, Codable {
+        case variation = "v", intro = "i", fill = "f", breakdown = "b", ending = "e"
+        public var title: String { ["v": "Variation", "i": "Intro", "f": "Fill", "b": "Break", "e": "Ending"][rawValue]! }
+        /// Every Pa model has 4 variations, 3 intros, 4 fills, a break and 3 endings.
+        public var count: Int { switch self { case .variation, .fill: 4; case .intro, .ending: 3; case .breakdown: 1 } }
         public var chordVariations: Int { self == .variation ? 6 : 2 }
         var order: Int { Self.allCases.firstIndex(of: self)! }
     }
@@ -24,18 +25,25 @@ public struct PartID: Hashable, Comparable, Sendable {
 
     /// Parses Korg's marker naming, such as `v1cv3`. Capitals are accepted here, but never written.
     public init?(marker: String) {
-        let c = Array(marker.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let text = marker.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // The Break has no number. Korg's text gives "br" and its example files "brcv1" and "brcv2".
+        if let i = ["br", "brcv1", "brcv2"].firstIndex(of: text) { self.init(.breakdown, 1, max(1, i)); return }
+        let c = Array(text)
         guard c.count == 5, c[2] == "c", c[3] == "v", let e = Element(rawValue: String(c[0])),
               let n = c[1].wholeNumberValue, let v = c[4].wholeNumberValue,
               (1...e.count).contains(n), (1...e.chordVariations).contains(v) else { return nil }
         self.init(e, n, v)
     }
-    public var marker: String { "\(element.rawValue)\(number)cv\(cv)" }
-    public var title: String { "\(element.title) \(number)" }
+    public var marker: String { element == .breakdown ? "brcv\(cv)" : "\(element.rawValue)\(number)cv\(cv)" }
+    public var title: String { element == .breakdown ? "Break" : "\(element.title) \(number)" }
+    /// Looks like a section name, whether or not a Korg style has room for it.
+    static func isSectionShaped(_ s: String) -> Bool {
+        s.range(of: "^([a-z][0-9]|br)(cv[0-9])?$", options: [.regularExpression, .caseInsensitive]) != nil
+    }
     public static func < (a: Self, b: Self) -> Bool { (a.element.order, a.number, a.cv) < (b.element.order, b.number, b.cv) }
 }
 
-public struct StyleNote: Identifiable, Equatable, Sendable {
+public struct StyleNote: Identifiable, Equatable, Sendable, Codable {
     public var id = UUID()
     public var tick: Int, length: Int, key: Int, velocity: Int
     public init(tick: Int, length: Int, key: Int, velocity: Int) {
@@ -43,7 +51,15 @@ public struct StyleNote: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct TrackData: Equatable, Sendable {
+/// The key and chord a track was recorded in. The keyboard transposes from here.
+public struct SourceChord: Equatable, Hashable, Sendable, Codable {
+    public var root: Int
+    public var type: String
+    public init(root: Int, type: String) { self.root = root; self.type = type }
+    public var name: String { ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"][((root % 12) + 12) % 12] + (type == "Maj" ? "" : type.hasPrefix("m") ? type : " " + type) }
+}
+
+public struct TrackData: Equatable, Sendable, Codable {
     public var bankMSB: Int?
     public var bankLSB: Int?
     public var program: Int?
@@ -51,19 +67,23 @@ public struct TrackData: Equatable, Sendable {
     public var notes: [StyleNote] = []
     /// Pitch bend, modulation and other controllers, carried through untouched.
     public var controls: [MIDIEvent] = []
+    public var source: SourceChord?
     public init() {}
 }
 
-public struct ChordVariation: Equatable, Sendable {
+public struct ChordVariation: Equatable, Sendable, Codable {
     public var bars: Int
     public var beats: Int
     public var beatUnit: Int
     public var tracks: [TrackData]
+    /// Chords this variation was written for, when the source file said so.
+    public var chords: [String] = []
+    public var isEmpty: Bool { tracks.allSatisfy { $0.notes.isEmpty } }
     public init(bars: Int = 1, beats: Int = 4, beatUnit: Int = 4) {
         self.bars = bars; self.beats = beats; self.beatUnit = beatUnit
         tracks = StyleTrack.allCases.map { _ in TrackData() }
     }
-    public func barTicks(_ ppq: Int) -> Int { ppq * 4 * beats / beatUnit }
+    public func barTicks(_ ppq: Int) -> Int { max(1, ppq * 4 * beats / beatUnit) }
     public func length(_ ppq: Int) -> Int { bars * barTicks(ppq) }
 
     /// Drops or shortens anything past the last bar.
@@ -77,7 +97,7 @@ public struct ChordVariation: Equatable, Sendable {
     }
 }
 
-public struct Style: Equatable, Sendable {
+public struct Style: Equatable, Sendable, Codable {
     public var name: String
     public var ppq = 480
     public var bpm = 120.0
@@ -119,51 +139,60 @@ public struct StyleImport {
 public extension Style {
     static func read(_ data: Data, name: String) throws -> StyleImport {
         let f = try MIDIFile(data)
-        let marks = f.events.compactMap { e -> (Int, String)? in
+        let marks = f.events.compactMap { e -> (tick: Int, text: String)? in
             guard case let .meta(6, d) = e.kind else { return nil }
             return (e.tick, (String(bytes: d, encoding: .isoLatin1) ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        if marks.contains(where: { PartID(marker: $0.1) != nil }) {
-            return build(f, name, marks.map { ($0.0, $0.1, PartID(marker: $0.1)) }, yamaha: nil)
+        if marks.contains(where: { PartID(marker: $0.text) != nil }) { return try build(f, name, marks, .korg) }
+        if marks.contains(where: { $0.text.hasPrefix("SFF") || yamahaParts[$0.text] != nil }) {
+            return try build(f, name, marks, .yamaha(Casm(f.trailer)))
         }
-        if marks.contains(where: { $0.1.hasPrefix("SFF") || yamahaParts[$0.1] != nil }) {
-            return build(f, name, marks.map { ($0.0, $0.1, yamahaParts[$0.1]) }, yamaha: Casm(f.trailer))
-        }
-        var r = build(f, name, [(0, "", PartID(.variation, 1))], yamaha: nil)
-        r.notes.insert("No style markers were found, so the whole file was placed in Variation 1.", at: 0)
-        return r
+        return try build(f, name, [], .plain)
     }
 
-    private static let yamahaParts: [String: PartID] = [
-        "Main A": PartID(.variation, 1), "Main B": PartID(.variation, 2),
-        "Main C": PartID(.variation, 3), "Main D": PartID(.variation, 4),
-        "Intro A": PartID(.intro, 1), "Intro B": PartID(.intro, 2),
-        "Fill In AA": PartID(.fill, 1), "Fill In BB": PartID(.fill, 2),
-        "Ending A": PartID(.ending, 1), "Ending B": PartID(.ending, 2),
-    ]
-    /// Yamaha has more fills, intros and endings than Korg's import accepts; these have no destination.
-    private static let yamahaExtras: Set<String> = [
-        "Intro C", "Intro D", "Fill In CC", "Fill In DD", "Fill In AB", "Fill In BA", "Ending C", "Ending D",
-    ]
+    private enum Source { case korg, plain, yamaha(Casm) }
 
-    private static func build(_ f: MIDIFile, _ name: String, _ marks: [(tick: Int, text: String, part: PartID?)],
-                              yamaha: Casm?) -> StyleImport {
+    private static let yamahaParts: [String: PartID] = [
+        "Main A": PartID(.variation, 1), "Main B": PartID(.variation, 2), "Main C": PartID(.variation, 3), "Main D": PartID(.variation, 4),
+        "Intro A": PartID(.intro, 1), "Intro B": PartID(.intro, 2), "Intro C": PartID(.intro, 3),
+        "Fill In AA": PartID(.fill, 1), "Fill In BB": PartID(.fill, 2), "Fill In CC": PartID(.fill, 3), "Fill In DD": PartID(.fill, 4),
+        "Fill In BA": PartID(.breakdown, 1),
+        "Ending A": PartID(.ending, 1), "Ending B": PartID(.ending, 2), "Ending C": PartID(.ending, 3),
+    ]
+    private static let yamahaExtras: Set<String> = ["Intro D", "Fill In AB", "Ending D"]
+
+    private struct RawNote { var tick: Int, end: Int, ch: Int, key: Int, vel: Int }
+    /// Which MIDI channels feed which tracks for one chord variation.
+    private struct Layout {
+        var part: PartID
+        var feeds: [(channel: Int, track: Int, leads: Bool)]
+        var sources: [Int: SourceChord] = [:]
+        var chords: [String] = []
+    }
+
+    private static func build(_ f: MIDIFile, _ name: String, _ marks: [(tick: Int, text: String)], _ origin: Source) throws -> StyleImport {
         var style = Style(name: name), notes: [String] = []
         style.ppq = f.ppq
-        if case let .meta(_, d)? = f.events.first(where: { if case .meta(0x51, _) = $0.kind { return true }; return false })?.kind, d.count == 3 {
+        var casm: Casm?, isPlain = false
+        switch origin { case .yamaha(let c): casm = c; case .plain: isPlain = true; case .korg: break }
+        let isYamaha = casm != nil
+
+        let tempos = f.events.compactMap { e -> Double? in
+            guard case let .meta(0x51, d) = e.kind, d.count == 3 else { return nil }
             let us = d.reduce(0) { $0 << 8 | Int($1) }
-            if us > 0 { style.bpm = (60_000_000 / Double(us) * 100).rounded() / 100 }
+            return us > 0 ? 60_000_000 / Double(us) : nil
         }
+        if let t = tempos.first { style.bpm = clamp((t * 100).rounded() / 100, 30, 300) }
+        if Set(tempos).count > 1 { notes.append("Only the first tempo, \(Int(style.bpm.rounded())) BPM, was kept. A style has one tempo.") }
 
         // Pair notes across the whole file first, so a note-off landing on the next marker is not lost.
-        struct Raw { var tick: Int, end: Int, ch: Int, key: Int, vel: Int }
-        var raw: [Raw] = [], open: [Int: [Int]] = [:]
+        var raw: [RawNote] = [], open: [Int: [Int]] = [:]
         for e in f.events {
             guard case let .channel(st, a, b) = e.kind else { continue }
             let ch = Int(st & 15), id = ch << 8 | Int(a)
             if st & 0xF0 == 0x90, b > 0 {
                 open[id, default: []].append(raw.count)
-                raw.append(Raw(tick: e.tick, end: -1, ch: ch, key: Int(a), vel: Int(b)))
+                raw.append(RawNote(tick: e.tick, end: -1, ch: ch, key: Int(a), vel: Int(b)))
             } else if st & 0xF0 == 0x80 || st & 0xF0 == 0x90, var q = open[id], !q.isEmpty {
                 raw[q.removeFirst()].end = e.tick; open[id] = q
             }
@@ -171,136 +200,268 @@ public extension Style {
         let fileEnd = max(f.endTick, raw.map { max($0.end, $0.tick + 1) }.max() ?? 0)
         for i in raw.indices where raw[i].end < 0 { raw[i].end = fileEnd }
 
-        var skipped: [String] = [], ignored = Set<Int>()
-        for (i, m) in marks.enumerated() {
-            guard let part = m.part else {
-                if yamaha != nil, yamahaExtras.contains(m.text) { skipped.append(m.text) }
+        // Split the file into sections. Only markers that name a section end the one before.
+        struct Section { var name: String, part: PartID?, from: Int, to: Int }
+        var sections: [Section] = [], otherText: [String] = [], unusable: [String] = []
+        if isPlain { sections = [Section(name: "", part: PartID(.variation, 1), from: 0, to: fileEnd)] }
+        for m in marks {
+            let part = isYamaha ? yamahaParts[m.text] : PartID(marker: m.text)
+            let isSection = part != nil || (isYamaha ? yamahaExtras.contains(m.text) : PartID.isSectionShaped(m.text))
+            guard isSection else {
+                if !isYamaha, !m.text.isEmpty { otherText.append(m.text) }
                 continue
             }
-            if style.parts[part] != nil { notes.append("\(part.marker) appeared more than once; the first was kept."); continue }
-            let from = m.tick, to = marks[(i + 1)...].first { $0.tick > m.tick }?.tick ?? fileEnd
-            guard to > from else { continue }
-
-            var cv = ChordVariation()
-            if let sig = f.events.last(where: { e in
-                if case .meta(0x58, let d) = e.kind { return d.count >= 2 && e.tick <= from }; return false
-            }), case let .meta(_, d) = sig.kind, d[0] > 0, d[1] <= 5 {
-                cv.beats = Int(d[0]); cv.beatUnit = 1 << Int(d[1])
-            }
-            let bar = max(1, cv.barTicks(f.ppq))
-            cv.bars = max(1, (to - from + bar - 1) / bar)
-
-            let route = yamaha?.routes(for: m.text)
-            func target(_ ch: Int) -> Int? {
-                if yamaha == nil { return (8...15).contains(ch) ? ch - 8 : nil }
-                return route?[ch]
-            }
-            for n in raw where n.tick >= from && n.tick < to {
-                guard let t = target(n.ch) else { ignored.insert(n.ch + 1); continue }
-                cv.tracks[t].notes.append(StyleNote(tick: n.tick - from, length: max(1, min(n.end, to) - n.tick), key: n.key, velocity: n.vel))
-            }
-            for e in f.events where e.tick < to {
-                guard case let .channel(st, a, b) = e.kind, st & 0xF0 != 0x90, st & 0xF0 != 0x80, let t = target(Int(st & 15)) else { continue }
-                let first = e.tick == from
-                // Yamaha sets its sounds once, before the first section; Korg repeats them in every one.
-                let setup = first || (yamaha != nil && e.tick < from)
-                if st & 0xF0 == 0xC0 {
-                    if setup { cv.tracks[t].program = Int(a) } else if e.tick > from { cv.tracks[t].controls.append(shift(e, from, t)) }
-                } else if st & 0xF0 == 0xB0, [0, 11, 32].contains(a) {
-                    if setup {
-                        if a == 0 { cv.tracks[t].bankMSB = Int(b) } else if a == 32 { cv.tracks[t].bankLSB = Int(b) } else { cv.tracks[t].expression = Int(b) }
-                    } else if e.tick > from { cv.tracks[t].controls.append(shift(e, from, t)) }
-                } else if e.tick >= from, !(st & 0xF0 == 0xB0 && a == 7) {
-                    cv.tracks[t].controls.append(shift(e, from, t))
-                }
-            }
-            if yamaha != nil {
-                for t in StyleTrack.allCases where cv.tracks[t.rawValue].program != nil || !cv.tracks[t.rawValue].notes.isEmpty {
-                    // Yamaha bank numbers mean nothing on a Korg; fall back to the GM bank and keep the program.
-                    cv.tracks[t.rawValue].bankMSB = t.isDrums ? 120 : 121
-                    cv.tracks[t.rawValue].bankLSB = 0
-                    if t.isDrums { cv.tracks[t.rawValue].program = 0 }
-                }
-            }
-            style.parts[part] = cv
+            if part == nil { unusable.append(m.text) }
+            if !sections.isEmpty { sections[sections.count - 1].to = min(sections[sections.count - 1].to, m.tick) }
+            sections.append(Section(name: m.text, part: part, from: m.tick, to: fileEnd))
         }
-        if let y = yamaha {
-            notes.append("Yamaha sounds were replaced by the nearest General MIDI ones. Check each track's sound.")
-            notes.append("Set Key/Chord to C Maj7 for each element on the keyboard, unless the style was recorded in another key.")
-            if y.sections.isEmpty { notes.append("The style has no channel table (CASM), so the standard Yamaha channel order was used.") }
-            if y.hasAlternates { notes.append("Some tracks had several versions for different chords. Only the first was imported.") }
-            if !skipped.isEmpty { notes.append("No Korg equivalent, so left out: \(skipped.joined(separator: ", ")).") }
-        } else if !ignored.isEmpty {
-            notes.append("Ignored MIDI channels \(ignored.sorted().map(String.init).joined(separator: ", ")): styles use channels 9–16 only.")
+        // Yamaha sets every sound once, before the first section.
+        let setupEnd = isYamaha ? (sections.first?.from ?? 0) : 0
+
+        // Sounds that were in force before each section starts, by channel.
+        struct Setup { var msb: Int?, lsb: Int?, prog: Int?, expr: Int? }
+        func setup(_ ch: Int, before tick: Int) -> Setup {
+            var s = Setup()
+            for e in f.events {
+                if e.tick >= tick { break }
+                guard case let .channel(st, a, b) = e.kind, Int(st & 15) == ch else { continue }
+                if st & 0xF0 == 0xC0 { s.prog = Int(a) }
+                if st & 0xF0 == 0xB0 { if a == 0 { s.msb = Int(b) } else if a == 32 { s.lsb = Int(b) } else if a == 11 { s.expr = Int(b) } }
+            }
+            return s
+        }
+        var ignored = Set<Int>(), noises = Set<String>(), guitars = Set<String>(), meterChange: [String] = [], long: [String] = []
+        let megaVoice = isYamaha ? Set((0..<16).filter { setup($0, before: setupEnd + 1).msb == 8 }) : []
+
+        for sec in sections {
+            guard let first = sec.part else { continue }
+            guard sec.to > sec.from else { continue }
+            if style.parts[first] != nil { notes.append("\(first.title) appeared more than once; the first was kept."); continue }
+            let inside = raw.filter { $0.tick >= sec.from && $0.tick < sec.to }
+            let counts = Dictionary(grouping: inside, by: \.ch).mapValues(\.count)
+
+            var layouts: [Layout]
+            if let casm {
+                let plan = casm.plan(for: sec.name, noteCounts: counts, limit: first.element.chordVariations)
+                notes += plan.notes.map { "\(first.title): \($0)" }
+                layouts = plan.variations.enumerated().map { i, v in
+                    Layout(part: PartID(first.element, first.number, i + 1), feeds: v.feeds, sources: v.sources, chords: v.chords)
+                }
+                for v in plan.variations { for g in v.guitar { guitars.insert(StyleTrack(rawValue: g)!.title) } }
+            } else {
+                layouts = [Layout(part: first, feeds: (8...15).map { ($0, $0 - 8, true) })]
+            }
+            let used = Set(layouts.flatMap { $0.feeds.map(\.channel) })
+            if !isYamaha { ignored.formUnion(counts.keys.filter { !used.contains($0) }.map { $0 + 1 }) }
+
+            var shape = ChordVariation()
+            for e in f.events {
+                guard case let .meta(0x58, d) = e.kind, d.count >= 2, d[0] > 0, d[1] <= 5 else { continue }
+                if e.tick <= sec.from { shape.beats = Int(d[0]); shape.beatUnit = 1 << Int(d[1]) } else if e.tick < sec.to {
+                    if (Int(d[0]), 1 << Int(d[1])) != (shape.beats, shape.beatUnit) { meterChange.append(first.title) }
+                }
+            }
+            guard (f.ppq * 4 * shape.beats) % shape.beatUnit == 0 else {
+                throw FormatError("The file's timing resolution is too coarse for a \(shape.beats)/\(shape.beatUnit) bar.")
+            }
+            let bar = shape.barTicks(f.ppq)
+            shape.bars = max(1, (sec.to - sec.from + bar - 1) / bar)
+            if shape.bars > 32 { long.append(first.title) }
+
+            for layout in layouts {
+                var cv = shape
+                cv.chords = layout.chords
+                for feed in layout.feeds {
+                    let t = feed.track, ch = feed.channel, drums = StyleTrack(rawValue: t)!.isDrums
+                    for n in inside where n.ch == ch {
+                        // On Mega Voice parts the top keys are strum and fret noises, not pitches.
+                        if megaVoice.contains(ch), !drums, n.key >= 96 { noises.insert(StyleTrack(rawValue: t)!.title); continue }
+                        cv.tracks[t].notes.append(StyleNote(tick: n.tick - sec.from, length: max(1, min(n.end, sec.to) - n.tick), key: n.key, velocity: n.vel))
+                    }
+                    guard feed.leads else { continue }
+                    cv.tracks[t].source = drums ? nil : layout.sources[t]
+                    // Yamaha sections stand alone, so one section's fade must not leak into the next.
+                    let s = isPlain ? Setup() : setup(ch, before: isYamaha ? setupEnd : sec.from)
+                    cv.tracks[t].bankMSB = s.msb; cv.tracks[t].bankLSB = s.lsb; cv.tracks[t].program = s.prog; cv.tracks[t].expression = s.expr
+                    var pedal = false, bent = false
+                    for e in f.events where e.tick >= sec.from && e.tick <= sec.to {
+                        guard case let .channel(st, a, b) = e.kind, Int(st & 15) == ch, st & 0xF0 != 0x90, st & 0xF0 != 0x80 else { continue }
+                        let kind = st & 0xF0, isBend = kind == 0xE0, isPedal = kind == 0xB0 && a == 64
+                        if e.tick == sec.to {
+                            // A release written exactly on the boundary belongs to the section that needs it.
+                            if (isPedal && pedal && b < 64) || (isBend && bent && a == 0 && b == 64) {
+                                cv.tracks[t].controls.append(MIDIEvent(max(0, cv.length(f.ppq) - 1), .channel(status: kind | UInt8(t + 8), d1: a, d2: b)))
+                            }
+                            continue
+                        }
+                        let tick = e.tick - sec.from, isStart = tick == 0
+                        if isStart, (isPedal && b < 64) || (isBend && a == 0 && b == 64) { continue }
+                        if isPedal { pedal = b >= 64 }
+                        if isBend { bent = !(a == 0 && b == 64) }
+                        if kind == 0xC0, isStart { cv.tracks[t].program = Int(a); continue }
+                        if kind == 0xB0, [0, 11, 32].contains(a), isStart {
+                            if a == 0 { cv.tracks[t].bankMSB = Int(b) } else if a == 32 { cv.tracks[t].bankLSB = Int(b) } else { cv.tracks[t].expression = Int(b) }
+                            continue
+                        }
+                        if kind == 0xB0, a == 7 { continue }
+                        // Yamaha bank numbers mean nothing on a Korg.
+                        if isYamaha, (kind == 0xB0 && (a == 0 || a == 32)) || (kind == 0xC0 && drums) { continue }
+                        cv.tracks[t].controls.append(MIDIEvent(tick, .channel(status: kind | UInt8(t + 8), d1: a, d2: b)))
+                    }
+                    if isYamaha {
+                        cv.tracks[t].bankMSB = drums ? 120 : 121
+                        cv.tracks[t].bankLSB = 0
+                        cv.tracks[t].program = drums ? 0 : cv.tracks[t].program ?? 0
+                        cv.tracks[t].expression = cv.tracks[t].expression ?? 127
+                    }
+                }
+                for t in cv.tracks.indices { cv.tracks[t].notes.sort { ($0.tick, $0.key) < ($1.tick, $1.key) } }
+                style.parts[layout.part] = cv
+            }
+        }
+        guard !style.parts.isEmpty else { throw FormatError("No style sections with any length were found.") }
+
+        func list(_ x: some Sequence<String>) -> String { var seen = Set<String>(); return x.filter { seen.insert($0).inserted }.joined(separator: ", ") }
+        if isPlain { notes.insert("No style markers were found, so the whole file was placed in Variation 1.", at: 0) }
+        if !unusable.isEmpty { notes.append("Left out, because Korg styles have no such section: \(list(unusable)).") }
+        if !otherText.isEmpty { notes.append("Ignored other markers: \(list(otherText)).") }
+        if !ignored.isEmpty { notes.append("Ignored MIDI channels \(ignored.sorted().map(String.init).joined(separator: ", ")): styles use channels 9–16 only.") }
+        if !meterChange.isEmpty { notes.append("The time signature changes inside \(list(meterChange)). Only the first was kept, so bar lines may be off.") }
+        if !long.isEmpty { notes.append("\(list(long)) is longer than 32 bars, the most a Pa5X accepts. Reduce the bar count before exporting.") }
+        if isYamaha {
+            notes.append("Yamaha sounds were replaced by the nearest General MIDI ones. Choose Korg sounds for each track.")
+            notes.append("Each track's original key and chord is shown in the mixer. Set the same Key/Chord on the keyboard.")
+            if casm!.sections.isEmpty { notes.append("The style has no channel table (CASM), so the standard Yamaha channel order was used.") }
+            if !noises.isEmpty { notes.append("Removed Mega Voice string noises from \(list(noises.sorted())). Check the velocities there: Mega Voices use them to pick playing techniques.") }
+            if !guitars.isEmpty { notes.append("\(list(guitars.sorted())) uses Yamaha's guitar mode, where notes stand for strings. Expect wrong notes; re-record or mute it.") }
         }
         return StyleImport(style: style, notes: notes)
     }
-
-    private static func shift(_ e: MIDIEvent, _ from: Int, _ t: Int) -> MIDIEvent {
-        guard case let .channel(s, a, b) = e.kind else { return e }
-        return MIDIEvent(e.tick - from, .channel(status: s & 0xF0 | UInt8(t + 8), d1: a, d2: b))
-    }
 }
 
-/// Yamaha's CASM section: which source channel feeds which style part, per section.
+/// Yamaha's CASM section: which source channel feeds which style part, for which chords.
+/// Layout from the public CASM description at jososoft.dk, cross-checked with the MIT-licensed JZZ-midi-STY.
 struct Casm {
-    struct Section { var names: [String]; var tracks: [(source: Int, dest: Int)] }
+    struct Record {
+        var source = 0, dest = 0, name = "", chords: UInt64 = 0, root = 0, type = 0, ntr = 0, ntt = 0
+    }
+    struct Section { var names: [String]; var records: [Record] }
+    struct Variation {
+        var feeds: [(channel: Int, track: Int, leads: Bool)] = []
+        var sources: [Int: SourceChord] = [:]
+        var chords: [String] = []
+        var guitar: [Int] = []
+    }
     var sections: [Section] = []
 
-    /// Yamaha part channel (zero-based 8...15) to Korg track index.
-    /// 9 sub rhythm, 10 rhythm, 11 bass, 12-13 chords, 14 pad, 15-16 phrases.
+    static let chordNames = ["Maj", "Maj6", "Maj7", "Maj7#11", "add9", "Maj7(9)", "6(9)", "aug", "m", "m6", "m7", "m7b5", "m(9)", "m7(9)",
+                             "m7(11)", "mM7", "mM7(9)", "dim", "dim7", "7", "7sus4", "7b5", "7(9)", "7#11", "7(13)", "7(b9)", "7(b13)", "7(#9)",
+                             "Maj7aug", "7aug", "1+8", "1+5", "sus4", "1+2+5"]
+    /// Yamaha part channel (zero-based) to Korg track: 8 sub rhythm, 9 rhythm, 10 bass, 11-12 chords, 13 pad, 14-15 phrases.
     static let korgTrack = [8: 2, 9: 1, 10: 0, 11: 3, 12: 4, 13: 5, 14: 6, 15: 7]
 
     init(_ bytes: [UInt8]) {
         var r = ByteReader(bytes)
-        while r.remaining >= 8, let id = try? r.tag(), let n = try? r.be32(), let body = try? r.take(n) {
+        while r.remaining >= 8, let id = try? r.tag(), let n = try? r.be32(), let body = try? r.take(min(n, r.remaining)) {
             guard id == "CASM" else { continue }
             var c = ByteReader(Array(body))
-            while c.remaining >= 8, (try? c.tag()) == "CSEG", let m = try? c.be32(), let seg = try? c.take(m) {
-                var s = ByteReader(Array(seg)), out = Section(names: [], tracks: [])
-                while s.remaining >= 8, let k = try? s.tag(), let l = try? s.be32(), let d = try? Array(s.take(l)) {
+            while c.remaining >= 8, let tag = try? c.tag(), let m = try? c.be32(), let seg = try? c.take(min(m, c.remaining)) {
+                guard tag == "CSEG" else { continue }
+                var s = ByteReader(Array(seg)), out = Section(names: [], records: []), refined: [Int: Int] = [:]
+                while s.remaining >= 8, let k = try? s.tag(), let l = try? s.be32(), let d = try? Array(s.take(min(l, s.remaining))) {
                     if k == "Sdec" {
                         out.names = (String(bytes: d, encoding: .isoLatin1) ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                    } else if k == "Ctab" || k == "Ctb2", d.count > 9 {
-                        out.tracks.append((Int(d[0]), Int(d[9])))
+                    } else if k == "Cntt", d.count >= 2 { refined[Int(d[0])] = Int(d[1] & 0x7F) } else if k == "Ctab" || k == "Ctb2", d.count >= 20 {
+                        var x = Record()
+                        x.source = Int(d[0]); x.dest = Int(d[9])
+                        x.name = (String(bytes: d[1..<9], encoding: .isoLatin1) ?? "").trimmingCharacters(in: .whitespaces)
+                        x.chords = d[13..<18].reduce(0) { $0 << 8 | UInt64($1) }
+                        x.root = Int(d[18]) % 12; x.type = Int(d[19])
+                        // Ctb2 describes three key zones; the middle one carries the music.
+                        let at = k == "Ctab" ? 20 : 28
+                        if d.count > at + 1 { x.ntr = Int(d[at]); x.ntt = Int(d[at + 1] & 0x7F) }
+                        out.records.append(x)
                     }
                 }
+                for i in out.records.indices { if let v = refined[out.records[i].source] { out.records[i].ntt = v } }
                 sections.append(out)
             }
         }
     }
 
-    var hasAlternates: Bool {
-        sections.contains { s in Set(s.tracks.map(\.dest)).count < s.tracks.count }
-    }
-
-    func routes(for section: String) -> [Int: Int] {
-        let tracks = sections.filter { $0.names.contains(section) }.flatMap(\.tracks)
-        guard !tracks.isEmpty else { return Self.korgTrack }
-        var out: [Int: Int] = [:], used = Set<Int>()
-        for t in tracks where used.insert(t.dest).inserted { out[t.source] = Self.korgTrack[t.dest] }
-        return out
+    /// Groups chords by the set of channels that play for them. Each group becomes one Korg chord variation.
+    func plan(for section: String, noteCounts: [Int: Int], limit: Int) -> (variations: [Variation], notes: [String]) {
+        let all = sections.filter { $0.names.contains(section) }.flatMap(\.records).filter { Self.korgTrack[$0.dest] != nil }
+        guard !all.isEmpty else {
+            return ([Variation(feeds: Self.korgTrack.sorted { $0.key < $1.key }.map { ($0.key, $0.value, true) })], [])
+        }
+        // Silent channels should not create extra chord variations.
+        let live = all.filter { noteCounts[$0.source, default: 0] > 0 }
+        var groups: [(records: [Int], chords: [Int])] = []
+        for chord in 0..<34 {
+            let on = live.indices.filter { live[$0].chords >> UInt64(chord) & 1 == 1 }
+            guard !on.isEmpty else { continue }
+            if let g = groups.firstIndex(where: { $0.records == on }) { groups[g].chords.append(chord) } else { groups.append((on, [chord])) }
+        }
+        guard !groups.isEmpty else { return ([Variation()], live.isEmpty ? [] : ["no part of this section plays on ordinary chords."]) }
+        func rank(_ g: (records: [Int], chords: [Int])) -> Int {
+            for (n, c) in [2, 0, 10, 8, 19].enumerated() where g.chords.contains(c) { return n }
+            return 100 - g.chords.count
+        }
+        groups.sort { rank($0) < rank($1) }
+        var notes: [String] = []
+        if groups.count > limit {
+            let extra = groups[limit...].flatMap(\.chords).map { Self.chordNames[$0] }
+            notes.append("separate patterns for \(extra.joined(separator: ", ")) were left out, because Korg allows \(limit) chord variations here.")
+            groups = Array(groups[..<limit])
+        }
+        var lost: [String] = []
+        let out = groups.map { g -> Variation in
+            var v = Variation(chords: groups.count > 1 ? g.chords.map { Self.chordNames[$0] } : [])
+            let byTrack = Dictionary(grouping: g.records.map { live[$0] }, by: { Self.korgTrack[$0.dest]! })
+            var free = [3, 4, 5, 6, 7].filter { byTrack[$0] == nil }
+            for (track, recs) in byTrack.sorted(by: { $0.key < $1.key }) {
+                var seen = Set<Int>()
+                let ranked = recs.filter { seen.insert($0.source).inserted }.sorted { noteCounts[$0.source, default: 0] > noteCounts[$1.source, default: 0] }
+                let main = ranked[0]
+                func put(_ r: Record, _ t: Int, _ leads: Bool) {
+                    v.feeds.append((r.source, t, leads))
+                    if leads { v.sources[t] = SourceChord(root: r.root, type: r.type < 34 ? Self.chordNames[r.type] : "Maj7") }
+                    if r.ntr == 2, t > 2 { v.guitar.append(t) }
+                }
+                put(main, track, true)
+                for r in ranked.dropFirst() {
+                    if track == 1 || track == 2 || (r.root, r.type, r.ntr, r.ntt) == (main.root, main.type, main.ntr, main.ntt) {
+                        put(r, track, false)
+                    } else if track != 0, let f = free.popLast() { put(r, f, true) } else { lost.append(r.name) }
+                }
+            }
+            return v
+        }
+        if !lost.isEmpty { notes.append("no free track for the extra layer \(Set(lost).sorted().joined(separator: ", ")).") }
+        return (out, notes)
     }
 }
 
 // MARK: - Export
 
 public extension Style {
-    /// Format 0 MIDI file separated by markers, ready for Style Record > Import SMF with SHIFT + Execute.
-    /// Pass `only` to export a single chord variation without a marker.
-    func midi(only: PartID? = nil, muted: Set<Int> = []) -> MIDIFile {
+    /// Format 0 MIDI file separated by markers, as Korg's whole-style import expects. Empty sections are left out,
+    /// so importing into an existing style does not overwrite good sections with silence.
+    /// Pass `only` for a single chord variation without a marker, and `model` to drop controllers it would ignore.
+    func midi(only: PartID? = nil, muted: Set<Int> = [], for model: KeyboardModel? = nil) -> MIDIFile {
         var out: [(tick: Int, order: Int, kind: MIDIEvent.Kind)] = []
         var base = 0
         func meta(_ tick: Int, _ order: Int, _ type: UInt8, _ d: [UInt8]) { out.append((tick, order, .meta(type: type, data: d))) }
         let us = Int((60_000_000 / clamp(bpm, 20, 400)).rounded())
         meta(0, 3, 0x51, [UInt8(us >> 16 & 255), UInt8(us >> 8 & 255), UInt8(us & 255)])
 
-        for id in parts.keys.sorted() where only == nil || only == id {
-            var cv = parts[id]!
+        for id in only.map({ [$0] }) ?? exportedParts {
+            guard var cv = parts[id] else { continue }
             cv.clip(ppq)
             // Note-offs of the previous part share this tick and must come first (order 0).
             if only == nil { meta(base, 1, 6, Array(id.marker.utf8)) }
-            meta(base, 2, 0x58, [UInt8(cv.beats), UInt8(cv.beatUnit.trailingZeroBitCount), 24, 8])
+            meta(base, 2, 0x58, [UInt8(clamp(cv.beats, 1, 255)), UInt8(cv.beatUnit.trailingZeroBitCount), 24, 8])
             for t in StyleTrack.allCases where !muted.contains(t.rawValue) {
                 let d = cv.tracks[t.rawValue], ch = UInt8(t.channel)
                 func add(_ tick: Int, _ order: Int, _ s: UInt8, _ a: Int, _ b: Int) {
@@ -310,8 +471,8 @@ public extension Style {
                 if let v = d.bankLSB { add(0, 5, 0xB0, 32, v) }
                 if let v = d.program { add(0, 6, 0xC0, v, 0) }
                 if let v = d.expression { add(0, 7, 0xB0, 11, v) }
-                for e in d.controls { out.append((base + e.tick, 8, e.kind)) }
-                for n in d.notes {
+                for e in d.controls where model.map({ e.isKept(by: $0) }) ?? true { out.append((base + e.tick, 8, e.kind)) }
+                for n in Self.withoutOverlaps(d.notes) {
                     add(n.tick, 9, 0x90, n.key, max(1, n.velocity))
                     add(n.tick + max(1, n.length), 0, 0x80, n.key, 0)
                 }
@@ -325,5 +486,126 @@ public extension Style {
             .sorted { ($0.element.tick, $0.element.order, $0.offset) < ($1.element.tick, $1.element.order, $1.offset) }
             .map { MIDIEvent($0.element.tick, $0.element.kind) }
         return f
+    }
+
+    var exportedParts: [PartID] { parts.keys.sorted().filter { !parts[$0]!.isEmpty } }
+
+    /// MIDI cannot tell two sounding notes of one key apart, so each ends where the next begins.
+    internal static func withoutOverlaps(_ notes: [StyleNote]) -> [StyleNote] {
+        var out: [StyleNote] = [], last: [Int: Int] = [:]
+        for n in notes.sorted(by: { ($0.tick, -$0.length) < ($1.tick, -$1.length) }) {
+            if let i = last[n.key] {
+                if out[i].tick == n.tick { continue }
+                out[i].length = min(out[i].length, n.tick - out[i].tick)
+            }
+            last[n.key] = out.count
+            out.append(n)
+        }
+        return out
+    }
+
+    /// The same notes with overlaps on one key removed.
+    static func tidied(_ notes: [StyleNote]) -> [StyleNote] { withoutOverlaps(notes) }
+
+    /// Everything the chosen keyboard will treat differently from what is on screen.
+    func exportNotes(for model: KeyboardModel) -> [String] {
+        guard model.isPa else { return ["\(model.rawValue) has no arranger styles. Choose a Pa model."] }
+        let used = exportedParts
+        guard !used.isEmpty else { return ["Every section is empty, so there is nothing to export."] }
+        var out: [String] = []
+        let long = used.filter { parts[$0]!.bars > 32 }
+        if !long.isEmpty { out.append("Longer than the 32 bars allowed: \(long.map(\.marker).joined(separator: ", ")).") }
+        var dropped = Set<String>()
+        for p in used { for t in parts[p]!.tracks { for e in t.controls where !e.isKept(by: model) { dropped.insert(e.label) } } }
+        if !dropped.isEmpty { out.append("Left out, because the \(model.rawValue) ignores them in styles: \(dropped.sorted().joined(separator: ", ")).") }
+        if model == .pa5x {
+            if Set(used.map { "\(parts[$0]!.beats)/\(parts[$0]!.beatUnit)" }).count > 1 {
+                out.append("Sections have different time signatures. The Pa5X uses the first one for the whole style.")
+            }
+            if used.contains(where: { parts[$0]!.tracks.contains { $0.notes.contains { $0.key < 12 } } }) {
+                out.append("Some notes lie below C0. The Pa5X may read them as chord changes instead of music.")
+            }
+        } else if used.contains(where: { ($0.element == .intro || $0.element == .ending || $0.element == .fill) && $0.number > 2 || $0.element == .breakdown }) {
+            out.append("Korg's manual is unclear on whether this model imports Intro 3, Fill 3–4, Break and Ending 3 from one file. If any are missing, use File > Export This Chord Variation and import them one at a time.")
+        }
+        let silent = used.flatMap { p in StyleTrack.allCases.filter { !parts[p]!.tracks[$0.rawValue].notes.isEmpty && parts[p]!.tracks[$0.rawValue].program == nil }.map(\.title) }
+        if !silent.isEmpty { out.append("No sound is chosen for \(Set(silent).sorted().joined(separator: ", ")) in at least one section.") }
+        return out
+    }
+
+    /// What a MIDI file cannot carry, written out to follow at the keyboard.
+    func sheet(for model: KeyboardModel) -> String {
+        var s = ["\(name): keyboard notes for \(model.rawValue)", "Written by Arranger Bench", "", "IMPORT"]
+        s += model.styleSteps.enumerated().map { "\($0 + 1). \($1)" }
+        s += ["", "SET BY HAND", "Tempo: \(bpm.formatted(.number.precision(.fractionLength(0...2)))) BPM"]
+        for id in exportedParts {
+            let cv = parts[id]!
+            s += ["", "\(id.title.uppercased()), CHORD VARIATION \(id.cv)  (\(cv.bars) bar\(cv.bars == 1 ? "" : "s"), \(cv.beats)/\(cv.beatUnit), marker \(id.marker))"]
+            if !cv.chords.isEmpty { s.append("  Use for chords: \(cv.chords.joined(separator: ", "))") }
+            for t in StyleTrack.allCases {
+                let d = cv.tracks[t.rawValue]
+                guard !d.notes.isEmpty else { continue }
+                var line = "  " + t.title.padding(toLength: 7, withPad: " ", startingAt: 0)
+                line += d.program.map { "sound \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\($0)" } ?? "no sound chosen"
+                if let k = d.source { line += ", Key/Chord \(k.name)" }
+                s.append(line)
+            }
+        }
+        let left = exportNotes(for: model)
+        if !left.isEmpty { s += ["", "CHECK"] + left.map { "- " + $0 } }
+        return s.joined(separator: "\n") + "\n"
+    }
+}
+
+extension MIDIEvent {
+    func isKept(by m: KeyboardModel) -> Bool {
+        guard case let .channel(st, a, _) = kind else { return false }
+        switch st & 0xF0 {
+        case 0xB0: return m.styleControllers.contains(Int(a))
+        case 0xE0, 0xD0: return true
+        default: return false
+        }
+    }
+    var label: String {
+        guard case let .channel(st, a, _) = kind else { return "text" }
+        return st & 0xF0 == 0xB0 ? "CC \(a)" : st & 0xF0 == 0xC0 ? "sound changes inside a section" : "key pressure"
+    }
+}
+
+// MARK: - Listening on a chord
+
+public extension Style {
+    static let previewChords = ["As written", "Maj", "m", "7", "m7", "Maj7", "dim", "sus4"]
+
+    /// Roughly how a track sounds on another chord. The keyboard's own chord tables will voice it differently.
+    static func follow(_ key: Int, from source: SourceChord?, root: Int, type: String) -> Int {
+        let from = source ?? SourceChord(root: 0, type: "Maj7")
+        let shift = ((root - from.root + 17) % 12) - 5     // nearest direction: down 5 to up 6
+        let minorBefore = from.type.hasPrefix("m") || from.type.hasPrefix("dim")
+        let minorAfter = type.hasPrefix("m") || type == "dim"
+        var k = key + shift
+        switch ((k - root) % 12 + 12) % 12 {
+        case 3 where minorBefore && !minorAfter: k += type == "sus4" ? 2 : 1
+        case 4 where !minorBefore && minorAfter: k -= 1
+        case 4 where type == "sus4": k += 1
+        case 7 where type == "dim": k -= 1
+        case 10 where type == "Maj" || type == "Maj7": k += 1
+        case 11 where type == "7" || type == "m7" || type == "m": k -= 1
+        case 11 where type == "dim": k -= 2
+        default: break
+        }
+        return clamp(k, 0, 127)
+    }
+
+    func following(root: Int, type: String, part: PartID) -> Style {
+        var s = self
+        guard type != Self.previewChords[0], s.parts[part] != nil else { return s }
+        for t in StyleTrack.allCases where !t.isDrums {
+            let src = s.parts[part]!.tracks[t.rawValue].source
+            for i in s.parts[part]!.tracks[t.rawValue].notes.indices {
+                s.parts[part]!.tracks[t.rawValue].notes[i].key = Self.follow(s.parts[part]!.tracks[t.rawValue].notes[i].key, from: src, root: root, type: type)
+            }
+        }
+        return s
     }
 }

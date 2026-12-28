@@ -1,8 +1,8 @@
 import Foundation
 
 /// Korg KMP / KSF / KSC, written from the format appendix in Korg's own manuals.
-/// All values are big-endian. Layout on disk:
-///   BANK.KSC, BANK/NAME000.KMP, BANK/NAME000/MS000000.KSF
+/// All values are big-endian. Each KMP sits beside a folder of the same name
+/// that holds its KSF samples. Triton-family workstations also use a KSC file listing the KMPs.
 public enum Korg {
     enum Attr { static let compressed = 0x10, noSecondStart = 0x20, reverse = 0x40, loopOff = 0x80 }
 
@@ -33,7 +33,7 @@ public enum Korg {
             $0.u8(Attr.noSecondStart | (loop == nil ? Attr.loopOff : 0))
             $0.u8(0); $0.u8(1); $0.u8(16)
             $0.be32(samples.count)
-            for s in samples { $0.be16(pcm16(s)) }
+            $0.pcm(samples, bigEndian: true)
         }
         w.beChunk("SNO1") { $0.be32(number) }
         w.beChunk("NAME") { $0.text(name, 24, pad: 32) }
@@ -48,7 +48,9 @@ public enum Korg {
         guard let smp = c["SMP1"] else { throw FormatError("\(file) is not a Korg sample.") }
         var p = ByteReader(smp)
         var name = try p.text(16)
-        try p.skip(8)
+        // One byte of default bank, then a three-byte start address.
+        let start = try p.be32() & 0xFFFFFF
+        try p.skip(4)
         let ls = try p.be32(), le = try p.be32()
         if let long = c["NAME"] {
             var n = ByteReader(long)
@@ -86,22 +88,22 @@ public enum Korg {
         if attr & Attr.reverse != 0 { audio.reverse() }
         var z = Zone(name: name, sampleRate: rate, channels: [audio])
         if attr & (Attr.loopOff | Attr.reverse) == 0 {
-            z.loop = SampleLoop(start: ls, end: le + 1)
-            if z.validLoop == nil { z.loop = nil }
+            z.setStoredLoop(SampleLoop(start: ls, end: le + 1))
         }
+        if start > 0, start < z.frames - 1, attr & Attr.reverse == 0 { z.trim(start..<z.frames) }
         return z
     }
 
     // MARK: KMP
 
     public static func kmp(name: String, number: Int,
-                           regions: [(root: Int, top: Int, tune: Int, level: Int, file: String)]) -> Data {
+                           regions: [(root: Int, top: Int, tune: Int, level: Int, fixed: Bool, file: String)]) -> Data {
         var w = ByteWriter()
         w.beChunk("MSP1") { $0.text(name, 16, pad: 32); $0.u8(regions.count); $0.u8(1) }
         w.beChunk("NAME") { $0.text(name, 24, pad: 32) }
         w.beChunk("RLP1") {
             for r in regions {
-                $0.u8(r.root & 0x7F); $0.u8(r.top & 0x7F)
+                $0.u8(r.root & 0x7F | (r.fixed ? 0x80 : 0)); $0.u8(r.top & 0x7F)
                 $0.u8(clamp(r.tune, -99, 99)); $0.u8(clamp(r.level, -99, 99))
                 $0.u8(64); $0.u8(0)
                 $0.text(r.file, 12, pad: 0)
@@ -143,7 +145,7 @@ public enum Korg {
             }
             do {
                 var z = try readKSF(u)
-                z.root = key & 0x7F; z.tune = tune; z.korgLevel = level
+                z.root = key & 0x7F; z.fixedPitch = key & 0x80 != 0; z.tune = tune; z.korgLevel = level; z.rootFromFile = true
                 z.low = min(low, top); z.high = top
                 out.zones.append(z)
             } catch { warnings.append(error.localizedDescription) }
@@ -169,7 +171,25 @@ public enum Korg {
         }
         if !loose.zones.isEmpty { out.append(loose) }
         guard !out.isEmpty else { throw FormatError("No multisamples could be opened from \(url.lastPathComponent).") }
-        return (out, warnings)
+        return (joinStereo(out), warnings)
+    }
+
+    /// Korg stores stereo as two mono multisamples. Rejoins a pair only when everything but the audio agrees.
+    public static func joinStereo(_ list: [Multisample]) -> [Multisample] {
+        var out: [Multisample] = []
+        for m in list {
+            if let last = out.last, last.name.count > 2, m.name.count > 2, last.name.dropLast(2) == m.name.dropLast(2),
+               ["-L", "_L"].contains(String(last.name.suffix(2))), ["-R", "_R"].contains(String(m.name.suffix(2))),
+               last.zones.count == m.zones.count, zip(last.zones, m.zones).allSatisfy({ a, b in
+                   [a.root, a.tune, a.low, a.high, a.frames, a.sampleRate, a.korgLevel] == [b.root, b.tune, b.low, b.high, b.frames, b.sampleRate, b.korgLevel]
+                       && a.loop == b.loop && a.fixedPitch == b.fixedPitch && !a.isStereo && !b.isStereo
+               }) {
+                var j = Multisample(name: String(m.name.dropLast(2)), zones: last.zones)
+                for i in j.zones.indices { j.zones[i].channels.append(m.zones[i].channels[0]) }
+                out[out.count - 1] = j
+            } else { out.append(m) }
+        }
+        return out
     }
 
     /// Case-insensitive lookup, limited to plain file names so a file cannot point outside its own folder.
@@ -184,51 +204,106 @@ public enum Korg {
 
     // MARK: Export
 
-    /// Builds every file of a KSC bank as relative path -> contents.
-    /// KMP has no velocity or stereo, so each layer and each side becomes its own multisample.
-    public static func bank(_ ms: Multisample, named bank: String) throws -> (files: [(path: String, data: Data)], notes: [String]) {
-        guard !ms.zones.isEmpty else { throw FormatError("There are no samples to export.") }
-        let stem = fileStem(bank, 8)
-        var files: [(String, Data)] = [], notes: [String] = [], list: [String] = []
-        let layers = ms.layers()
-        let stereo = ms.zones.contains(where: \.isStereo)
-        for (ln, layer) in layers.enumerated() {
-            let zones = layer.indices.map { ms.zones[$0] }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
-            guard zones.count <= 128, Set(zones.map(\.high)).count == zones.count else {
-                throw FormatError("Two samples end on the same key in one velocity layer. Use Auto map, or give them different velocity ranges.")
-            }
-            var next = 0
-            for z in zones {
-                if z.low > next { notes.append("Keys \(noteName(next))–\(noteName(z.low - 1)) had no sample; “\(z.name)” now covers them, because KMP cannot store gaps.") }
-                if z.low < next { notes.append("“\(z.name)” overlapped its neighbour and now starts at \(noteName(next)).") }
-                next = z.high + 1
-            }
-            for side in 0..<(stereo ? 2 : 1) {
-                let num = list.count
-                var name = ms.name
-                let suffix = (layers.count > 1 ? " v\(ln + 1)" : "") + (stereo ? (side == 0 ? "-L" : "-R") : "")
-                name = String(asciiFold(name).prefix(16 - suffix.count)) + suffix
-                let kmpStem = fileStem(ms.name, 5) + String(format: "%03d", num)
-                var regions: [(Int, Int, Int, Int, String)] = []
-                for (i, z) in zones.enumerated() {
-                    let f = String(format: "MS%03d%03d.KSF", num, i)
-                    files.append(("\(stem)/\(kmpStem)/\(f)",
-                                  ksf(name: z.name, samples: z.channels[min(side, z.channels.count - 1)],
-                                      sampleRate: z.sampleRate, loop: z.validLoop, number: i)))
-                    regions.append((z.root, z.high, z.tune, z.korgLevel, f))
+    public struct Export: Sendable {
+        /// Relative path and contents of every file.
+        public var files: [(path: String, data: Data)] = []
+        /// The multisamples to load on the keyboard, in order.
+        public var items: [(file: String, about: String)] = []
+        public var notes: [String] = []
+        public var audioBytes = 0
+    }
+
+    /// Writes multisamples for one keyboard model. KMP has no velocity, stereo or key gaps, so each layer and
+    /// each side becomes its own multisample, and gaps are filled with a silent sample.
+    public static func export(_ list: [Multisample], named bank: String, for model: KeyboardModel) throws -> Export {
+        let list = list.filter { !$0.zones.isEmpty }
+        guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
+        var out = Export(), stems = Set<String>(), number = 0, layered = false, stereoUsed = false
+        let folder = fileStem(bank, 8)
+        for ms in list {
+            let layers = ms.layers(), stereo = ms.zones.contains(where: \.isStereo)
+            layered = layered || layers.count > 1
+            stereoUsed = stereoUsed || stereo
+            for (ln, layer) in layers.enumerated() {
+                let zones = try layer.indices.map { try prepare(ms.zones[$0], &out.notes) }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
+                guard Set(zones.map(\.high)).count == zones.count else {
+                    throw FormatError("In “\(ms.name)”, two samples end on the same key in one velocity layer. Use Auto map, or give them different velocity ranges.")
                 }
-                files.append(("\(stem)/\(kmpStem).KMP", kmp(name: name, number: num, regions: regions)))
-                list.append(kmpStem + ".KMP")
+                let layerMark = layers.count > 1 ? "\(ln + 1)" : ""
+                // One stem for both sides, so a stereo pair shares its name. Eight characters is the format's limit.
+                var stem = "", n = 1
+                repeat {
+                    let tail = layerMark + (n > 1 ? "\(layerMark.isEmpty ? "" : "N")\(n)" : ""), room = (stereo ? 6 : 8) - tail.count
+                    stem = fileStem(ms.name, max(1, room)) + tail; n += 1
+                } while !stems.insert(stem).inserted
+                for side in 0..<(stereo ? 2 : 1) {
+                    let suffix = stereo ? model.stereoSuffixes[side] : ""
+                    let label = (layers.count > 1 ? " v\(ln + 1)" : "") + suffix
+                    let name = String(asciiFold(ms.name).prefix(16 - label.count)) + label, file = stem + suffix
+                    var regions: [(Int, Int, Int, Int, Bool, String)] = [], next = 0
+                    func add(_ z: Zone, _ audio: [Float], _ top: Int) {
+                        let f = String(format: "MS%03d%03d.KSF", number % 1000, regions.count)
+                        out.files.append(("\(folder)/\(file)/\(f)", ksf(name: z.name, samples: audio, sampleRate: z.sampleRate, loop: z.validLoop, number: regions.count)))
+                        out.audioBytes += audio.count * 2
+                        regions.append((z.root, top, z.tune, z.korgLevel, z.fixedPitch, f))
+                    }
+                    for z in zones {
+                        if z.low > next {
+                            var quiet = Zone(name: "Silence", sampleRate: z.sampleRate, channels: [[Float](repeating: 0, count: 64)])
+                            quiet.root = z.low - 1
+                            add(quiet, quiet.channels[0], z.low - 1)
+                        } else if z.low < next, side == 0 { out.notes.append("“\(z.name)” overlapped its neighbour and now starts at \(noteName(next)).") }
+                        add(z, z.channels[min(side, z.channels.count - 1)], z.high)
+                        next = z.high + 1
+                    }
+                    guard regions.count <= 128 else { throw FormatError("“\(ms.name)” needs \(regions.count) key zones in one layer; KMP allows 128.") }
+                    out.files.append(("\(folder)/\(file).KMP", kmp(name: name, number: number, regions: regions)))
+                    var about = ms.name
+                    if layers.count > 1 { about += ", velocity \(layer.range.lowerBound)–\(layer.range.upperBound)" }
+                    if stereo { about += side == 0 ? ", left" : ", right" }
+                    out.items.append(("\(folder)/\(file).KMP", about))
+                    number += 1
+                }
             }
         }
-        if layers.count > 1 { notes.append("Each velocity layer became its own multisample. Set the velocity ranges in the keyboard's Sound Edit.") }
-        if stereo { notes.append("Stereo samples were written as a -L and -R multisample pair.") }
-        files.append(("\(stem).KSC", Data((["#KORG Script Version 1.0"] + list).joined(separator: "\r\n").appending("\r\n").utf8)))
-        return (files.map { (path: $0.0, data: $0.1) }, notes)
+        if layered { out.notes.append("Each velocity layer is its own multisample. Set the velocity ranges below in the keyboard's Sound Edit.") }
+        if stereoUsed { out.notes.append("Stereo samples became left and right multisample pairs.") }
+        if let mb = model.sampleMemoryMB, out.audioBytes > mb * 1_048_576 {
+            out.notes.append("This needs \(out.audioBytes / 1_048_576) MB, more than the \(mb) MB of sample memory in a \(model.rawValue).")
+        }
+        if model.writesKSC {
+            let names = out.items.map { ($0.file as NSString).lastPathComponent }
+            out.files.append(("\(folder).KSC", Data((["#KORG Script Version 1.0"] + names).joined(separator: "\r\n").appending("\r\n").utf8)))
+        }
+        var seen = Set<String>()
+        out.notes = out.notes.filter { seen.insert($0).inserted }
+        return out
+    }
+
+    /// Brings a sample inside the limits every Pa manual states: 11,025 to 48,000 Hz and 1,048,576 frames.
+    static func prepare(_ zone: Zone, _ notes: inout [String]) throws -> Zone {
+        var z = zone
+        if !KeyboardModel.sampleRates.contains(z.sampleRate) {
+            let to = z.sampleRate == 88_200 || z.sampleRate == 176_400 ? 44_100 : z.sampleRate > 48_000 ? 48_000 : 22_050
+            notes.append("“\(z.name)” was converted from \(z.sampleRate) to \(to) Hz, because Korg accepts 11,025–48,000 Hz.")
+            z = try z.resampled(to: to)
+        }
+        if z.frames > KeyboardModel.maxSampleFrames {
+            let lost = z.validLoop.map { $0.end > KeyboardModel.maxSampleFrames } ?? false
+            z.trim(0..<KeyboardModel.maxSampleFrames)
+            z.fadeOutIfUnlooped()
+            notes.append("“\(z.name)” was shortened to \(String(format: "%.1f", z.duration)) seconds, Korg's longest sample.\(lost ? " Its loop lay beyond that and was removed." : "")")
+        }
+        if z.peak > 1 { notes.append("“\(z.name)” is louder than full scale and will distort. Use Process > Normalize.") }
+        return z
     }
 
     static func fileStem(_ s: String, _ n: Int) -> String {
         let ok = asciiFold(s).uppercased().filter { $0.isLetter || $0.isNumber }
         return String((ok.isEmpty ? "BANK" : ok).prefix(n))
     }
+}
+
+extension Zone {
+    mutating func fadeOutIfUnlooped() { if validLoop == nil { fadeOut(ms: 20) } }
 }

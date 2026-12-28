@@ -6,19 +6,27 @@ public enum SoundFont {
     private enum Gen {
         static let start = 0, end = 1, loopStart = 2, loopEnd = 3, startC = 4, endC = 12, pan = 17
         static let instrument = 41, keyRange = 43, velRange = 44, loopStartC = 45, attenuation = 48, loopEndC = 50
-        static let coarse = 51, fine = 52, sampleID = 53, sampleModes = 54, rootKey = 58
+        static let coarse = 51, fine = 52, sampleID = 53, sampleModes = 54, scaleTuning = 56, rootKey = 58
     }
 
     // MARK: Write
 
-    public static func write(_ ms: Multisample) throws -> Data {
-        guard !ms.zones.isEmpty else { throw FormatError("There are no samples to export.") }
-        var smpl = ByteWriter(), shdr = ByteWriter(), ibag = ByteWriter(), igen = ByteWriter()
+    public static func write(_ ms: Multisample) throws -> Data { try write([ms], name: ms.name) }
+
+    /// Each multisample becomes one instrument with its own preset.
+    public static func write(_ list: [Multisample], name title: String) throws -> Data {
+        let list = list.filter { !$0.zones.isEmpty }
+        guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
+        guard list.count <= 128 else { throw FormatError("A SoundFont bank holds 128 instruments; this would need \(list.count).") }
+        var smpl = ByteWriter(), shdr = ByteWriter(), ibag = ByteWriter(), igen = ByteWriter(), firstBag: [Int] = []
         var sampleCount = 0, genCount = 0
-        for z in ms.zones {
+        smpl.data.reserveCapacity(list.reduce(0) { $0 + $1.sampleBytes + $1.zones.count * 200 })
+        for ms in list {
+          firstBag.append(ibag.data.count / 4)
+          for z in ms.zones {
             for (side, audio) in z.channels.enumerated() {
                 let begin = smpl.data.count / 2
-                for s in audio { smpl.le16(pcm16(s)) }
+                smpl.pcm(audio, bigEndian: false)
                 let end = smpl.data.count / 2
                 for _ in 0..<46 { smpl.le16(0) }   // required guard points
                 let l = z.validLoop ?? SampleLoop(start: 0, end: audio.count)
@@ -35,17 +43,22 @@ public enum SoundFont {
                 igen.le16(Gen.velRange); igen.u8(z.velLow); igen.u8(z.velHigh)
                 var gens = [(Gen.rootKey, z.root), (Gen.coarse, z.tune / 100), (Gen.fine, z.tune % 100),
                             (Gen.sampleModes, z.validLoop == nil ? 0 : 1)]
+                if z.fixedPitch { gens.append((Gen.scaleTuning, 0)) }
                 if z.isStereo { gens.append((Gen.pan, side == 0 ? -500 : 500)) }
                 gens.append((Gen.sampleID, sampleCount))
                 for (g, v) in gens { igen.le16(g); igen.le16(v) }
                 genCount += 2 + gens.count
                 sampleCount += 1
             }
+          }
         }
+        guard smpl.data.count < Int(UInt32.max) / 2 else { throw FormatError("That is too much audio for one SoundFont.") }
         guard sampleCount < 65535, genCount < 65535 else { throw FormatError("That is too many samples for one SoundFont.") }
         shdr.text("EOS", 46, pad: 0)
+        let lastBag = ibag.data.count / 4
         ibag.le16(genCount); ibag.le16(0)
         igen.le32(0)
+        let names = list.map { String(asciiFold($0.name).prefix(19)) }
 
         var body = ByteWriter()
         body.tag("sfbk")
@@ -53,21 +66,25 @@ public enum SoundFont {
             $0.tag("INFO")
             $0.leChunk("ifil") { $0.le16(2); $0.le16(1) }
             $0.leChunk("isng") { $0.text("EMU8000", 8, pad: 0) }
-            $0.leChunk("INAM") { $0.text(String(ms.name.prefix(63)), 64, pad: 0) }
+            $0.leChunk("INAM") { $0.text(String(title.prefix(63)), 64, pad: 0) }
             $0.leChunk("ISFT") { $0.text("Arranger Bench", 16, pad: 0) }
         }
         body.leChunk("LIST") { $0.tag("sdta"); $0.leChunk("smpl") { $0.data.append(smpl.data) } }
-        let name = String(asciiFold(ms.name).prefix(19))
         body.leChunk("LIST") {
             $0.tag("pdta")
             $0.leChunk("phdr") {
-                $0.text(name, 20, pad: 0); $0.le16(0); $0.le16(0); $0.le16(0); $0.le32(0); $0.le32(0); $0.le32(0)
-                $0.text("EOP", 20, pad: 0); $0.le16(0); $0.le16(0); $0.le16(1); $0.le32(0); $0.le32(0); $0.le32(0)
+                for (i, n) in names.enumerated() {
+                    $0.text(n, 20, pad: 0); $0.le16(i); $0.le16(0); $0.le16(i); $0.le32(0); $0.le32(0); $0.le32(0)
+                }
+                $0.text("EOP", 20, pad: 0); $0.le16(0); $0.le16(0); $0.le16(names.count); $0.le32(0); $0.le32(0); $0.le32(0)
             }
-            $0.leChunk("pbag") { $0.le16(0); $0.le16(0); $0.le16(1); $0.le16(0) }
+            $0.leChunk("pbag") { for i in 0...names.count { $0.le16(i); $0.le16(0) } }
             $0.leChunk("pmod") { $0.text("", 10, pad: 0) }
-            $0.leChunk("pgen") { $0.le16(Gen.instrument); $0.le16(0); $0.le32(0) }
-            $0.leChunk("inst") { $0.text(name, 20, pad: 0); $0.le16(0); $0.text("EOI", 20, pad: 0); $0.le16(sampleCount) }
+            $0.leChunk("pgen") { for i in names.indices { $0.le16(Gen.instrument); $0.le16(i) }; $0.le32(0) }
+            $0.leChunk("inst") {
+                for (i, n) in names.enumerated() { $0.text(n, 20, pad: 0); $0.le16(firstBag[i]) }
+                $0.text("EOI", 20, pad: 0); $0.le16(lastBag)
+            }
             $0.leChunk("ibag") { $0.data.append(ibag.data) }
             $0.leChunk("imod") { $0.text("", 10, pad: 0) }
             $0.leChunk("igen") { $0.data.append(igen.data) }
@@ -123,12 +140,20 @@ public enum SoundFont {
         var gr = try table("igen"), gens: [(Int, Int)] = []
         while gr.remaining >= 4 { gens.append((try gr.le16(), try gr.le16())) }
 
-        func audio(_ a: Int, _ b: Int) -> [Float] {
+        // Zones often share one sample. Decoding it once lets them share the memory too.
+        struct Key: Hashable { var a: Int, b: Int, att: Int }
+        var cache: [Key: [Float]] = [:]
+        func audio(_ a: Int, _ b: Int, _ att: Int) -> [Float] {
+            let key = Key(a: a, b: b, att: att)
+            if let hit = cache[key] { return hit }
+            let gain = Float(pow(10, -Double(att) / 200))
             let base = pcm.lowerBound, total = pcm.count / 2
             let lo = clamp(a, 0, total), hi = clamp(b, lo, total)
-            return (lo..<hi).map {
-                Float(Int16(bitPattern: UInt16(r.bytes[base + $0 * 2]) | UInt16(r.bytes[base + $0 * 2 + 1]) << 8)) / 32768
+            let x = (lo..<hi).map {
+                Float(Int16(bitPattern: UInt16(r.bytes[base + $0 * 2]) | UInt16(r.bytes[base + $0 * 2 + 1]) << 8)) / 32768 * gain
             }
+            cache[key] = x
+            return x
         }
         var out: [Multisample] = []
         for i in 0..<max(0, insts.count - 1) {
@@ -147,12 +172,13 @@ public enum SoundFont {
                 func s(_ k: Int) -> Int { Int(Int16(truncatingIfNeeded: g[k] ?? 0)) }
                 let a = h.start + s(Gen.start) + 32768 * s(Gen.startC)
                 let e = h.end + s(Gen.end) + 32768 * s(Gen.endC)
-                let x = audio(a, e)
+                let x = audio(a, e, clamp(s(Gen.attenuation), 0, 1440))
                 guard x.count > 1, h.rate > 0 else { continue }
                 var z = Zone(name: h.name, sampleRate: h.rate, channels: [x])
                 let kr = g[Gen.keyRange] ?? 0x7F00, vr = g[Gen.velRange] ?? 0x7F00
                 z.low = min(kr & 0xFF, 127); z.high = clamp(kr >> 8, z.low, 127)
                 z.velLow = clamp(vr & 0xFF, 1, 127); z.velHigh = clamp(vr >> 8, z.velLow, 127)
+                z.fixedPitch = g[Gen.scaleTuning] == 0
                 let own = h.root <= 127 ? h.root : 60
                 let key = g[Gen.rootKey].map { Int(Int16(truncatingIfNeeded: $0)) } ?? -1
                 // Whole semitones of tuning fold into the root key, leaving only cents.
@@ -161,11 +187,9 @@ public enum SoundFont {
                 z.root = clamp(((0...127).contains(key) ? key : own) - semis, 0, 127)
                 z.tune = cents - semis * 100
                 if s(Gen.sampleModes) & 1 == 1 {
-                    z.loop = SampleLoop(start: h.ls + s(Gen.loopStart) + 32768 * s(Gen.loopStartC) - a,
-                                        end: h.le + s(Gen.loopEnd) + 32768 * s(Gen.loopEndC) - a)
-                    if z.validLoop == nil { z.loop = nil }
+                    z.setStoredLoop(SampleLoop(start: h.ls + s(Gen.loopStart) + 32768 * s(Gen.loopStartC) - a,
+                                               end: h.le + s(Gen.loopEnd) + 32768 * s(Gen.loopEndC) - a))
                 }
-                if let att = g[Gen.attenuation], att > 0 { z.gain(db: -Double(min(att, 1440)) / 10) }
                 // Join the second half of a stereo pair to the first.
                 if h.type == 2 || h.type == 4,
                    let k = sides.lastIndex(where: { side in

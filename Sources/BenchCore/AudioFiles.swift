@@ -1,6 +1,15 @@
 import AVFoundation
 import Foundation
 
+extension Zone {
+    /// Accepts a loop read from a file. Some writers count the end one frame too far, which is safe to correct.
+    mutating func setStoredLoop(_ l: SampleLoop?) {
+        loop = l
+        if let l, l.end > frames, l.end <= frames + 2 { loop = SampleLoop(start: l.start, end: frames) }
+        if validLoop == nil { loop = nil }
+    }
+}
+
 public enum AudioFiles {
     /// Reads anything Core Audio can decode. Root key and loop come from a WAV `smpl` chunk when there is one.
     public static func read(_ url: URL) throws -> Zone {
@@ -15,13 +24,14 @@ public enum AudioFiles {
         try file.read(into: buf)
         guard let p = buf.floatChannelData else { throw FormatError("\(url.lastPathComponent) could not be decoded.") }
         let chans = (0..<min(2, Int(buf.format.channelCount))).map {
-            Array(UnsafeBufferPointer(start: p[$0], count: Int(buf.frameLength)))
+            // A damaged float file can hold NaN or infinity, which would spoil every later calculation.
+            UnsafeBufferPointer(start: p[$0], count: Int(buf.frameLength)).map { $0.isFinite ? $0 : 0 }
         }
         var z = Zone(name: url.deletingPathExtension().lastPathComponent,
                      sampleRate: Int(file.fileFormat.sampleRate), channels: chans)
-        if let d = try? Data(contentsOf: url), let s = try? smpl(d) {
-            z.root = s.root; z.tune = s.tune; z.loop = s.loop; z.rootFromFile = true
-            if z.validLoop == nil { z.loop = nil }
+        if let d = try? Data(contentsOf: url, options: .mappedIfSafe), let s = try? smpl(d) ?? inst(d) {
+            z.root = s.root; z.tune = s.tune; z.rootFromFile = true
+            z.setStoredLoop(s.loop)
         }
         return z
     }
@@ -53,6 +63,36 @@ public enum AudioFiles {
         return nil
     }
 
+    /// AIFF keeps the root key in INST and the loop points as named positions in MARK.
+    private static func inst(_ data: Data) throws -> (root: Int, tune: Int, loop: SampleLoop?)? {
+        var r = ByteReader(data)
+        guard try r.tag() == "FORM" else { return nil }
+        try r.skip(4)
+        guard ["AIFF", "AIFC"].contains(try r.tag()) else { return nil }
+        var marks: [Int: Int] = [:], found: (root: Int, tune: Int, ends: (Int, Int)?)?
+        while r.remaining >= 8 {
+            let id = try r.tag(), size = try r.be32(), next = r.pos + size + size % 2
+            if id == "MARK" {
+                for _ in 0..<(try r.be16()) {
+                    let n = try r.be16(), at = try r.be32(), len = Int(try r.u8())
+                    try r.skip(len + (len + 1) % 2)
+                    marks[n] = at
+                }
+            } else if id == "INST" {
+                let root = Int(try r.u8()), detune = Int(try r.i8())
+                try r.skip(6)
+                let mode = try r.be16(), a = try r.be16(), b = try r.be16()
+                found = (clamp(root, 0, 127), detune, mode == 0 ? nil : (a, b))
+            }
+            guard next <= r.end else { break }
+            r.pos = next
+        }
+        guard let f = found else { return nil }
+        // Markers lie between frames, so the end marker is already the first frame after the loop.
+        let loop = f.ends.flatMap { e in marks[e.0].flatMap { s in marks[e.1].map { SampleLoop(start: s, end: $0) } } }
+        return (f.root, f.tune, loop)
+    }
+
     public static func wav(_ z: Zone) -> Data {
         var w = ByteWriter()
         let nc = max(1, z.channels.count)
@@ -73,7 +113,11 @@ public enum AudioFiles {
             }
         }
         body.leChunk("data") { d in
-            for i in 0..<z.frames { for c in z.channels { d.le16(pcm16(c[i])) } }
+            if z.isStereo {
+                var both = [Float](repeating: 0, count: z.frames * 2)
+                for i in 0..<z.frames { both[2 * i] = z.channels[0][i]; both[2 * i + 1] = z.channels[1][i] }
+                d.pcm(both, bigEndian: false)
+            } else { d.pcm(z.channels.first ?? [], bigEndian: false) }
         }
         w.tag("RIFF"); w.le32(body.data.count); w.data.append(body.data)
         return w.data

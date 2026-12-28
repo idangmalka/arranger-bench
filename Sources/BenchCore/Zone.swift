@@ -1,7 +1,9 @@
+import Accelerate
+import AVFoundation
 import Foundation
 
 /// Half-open frame range: `end` is the first frame after the loop.
-public struct SampleLoop: Equatable, Sendable {
+public struct SampleLoop: Equatable, Sendable, Codable {
     public var start: Int
     public var end: Int
     public init(start: Int, end: Int) { self.start = start; self.end = end }
@@ -9,12 +11,12 @@ public struct SampleLoop: Equatable, Sendable {
 }
 
 /// One sample placed on the keyboard.
-public struct Zone: Identifiable, Equatable, Sendable {
+public struct Zone: Identifiable, Equatable, Sendable, Codable {
     public var id = UUID()
     public var name: String
     public var sampleRate: Int
     /// One array (mono) or two of equal length (left, right).
-    public var channels: [[Float]]
+    public var channels: [[Float]] = []
     public var root = 60
     /// Playback correction in cents.
     public var tune = 0
@@ -24,10 +26,17 @@ public struct Zone: Identifiable, Equatable, Sendable {
     public var velHigh = 127
     /// Korg's own per-zone level offset, -99...99. Kept so KMP files survive a round trip.
     public var korgLevel = 0
+    /// Plays at its original pitch on every key it covers.
+    public var fixedPitch = false
     public var loop: SampleLoop?
     public var detected: PitchEstimate?
     /// The file itself named a root key, so detection should not override it.
     public var rootFromFile = false
+
+    /// Audio is stored beside the project file, not inside it.
+    enum CodingKeys: String, CodingKey {
+        case id, name, sampleRate, root, tune, low, high, velLow, velHigh, korgLevel, fixedPitch, loop, detected, rootFromFile
+    }
 
     public init(name: String, sampleRate: Int, channels: [[Float]]) {
         self.name = name; self.sampleRate = sampleRate; self.channels = channels
@@ -39,7 +48,7 @@ public struct Zone: Identifiable, Equatable, Sendable {
         guard isStereo else { return channels.first ?? [] }
         return zip(channels[0], channels[1]).map { ($0 + $1) / 2 }
     }
-    public var peak: Float { channels.joined().reduce(0) { max($0, abs($1)) } }
+    public var peak: Float { channels.map { $0.isEmpty ? 0 : vDSP.maximumMagnitude($0) }.max() ?? 0 }
 
     /// The loop if it lies inside the audio, else nil.
     public var validLoop: SampleLoop? {
@@ -48,7 +57,7 @@ public struct Zone: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct Multisample: Equatable, Sendable {
+public struct Multisample: Equatable, Sendable, Codable {
     public var name: String
     public var zones: [Zone]
     public init(name: String, zones: [Zone] = []) { self.name = name; self.zones = zones }
@@ -66,7 +75,7 @@ public extension Zone {
 
     mutating func gain(db: Double) {
         let g = Float(pow(10, db / 20))
-        for c in channels.indices { for i in channels[c].indices { channels[c][i] *= g } }
+        channels = channels.map { vDSP.multiply(g, $0) }
     }
 
     mutating func normalize(toDb target: Double = -0.3) {
@@ -81,7 +90,7 @@ public extension Zone {
         var best = 0.0, i = 0
         while i < x.count {
             let s = x[i..<min(i + w, x.count)]
-            best = max(best, s.reduce(0.0) { $0 + Double($1 * $1) } / Double(s.count))
+            best = max(best, Double(vDSP.meanSquare(s)))
             i += w
         }
         return best > 0 ? 10 * log10(best) : -.infinity
@@ -115,28 +124,59 @@ public extension Zone {
         }
     }
 
-    /// Finds a sustain loop whose two ends match best. Returns false if the sound is too short or too unlike itself.
+    /// Finds a sustain loop whose two ends match best, and returns the match (1 is perfect), or nil if nothing fits.
+    /// Imperfect joins are crossfaded, so the result does not click.
     @discardableResult
-    mutating func autoLoop() -> Bool {
-        let x = mono
-        let w = clamp(sampleRate / 100, 64, 1024)
-        let end = Int(Double(x.count) * 0.85)
-        let lo = max(w, Int(Double(x.count) * 0.25)), hi = end - max(w, sampleRate / 20)
-        guard hi > lo, end + w <= x.count else { return false }
-
-        func score(_ s: Int) -> Float {
-            var xy: Float = 0, xx: Float = 1e-9, yy: Float = 1e-9
-            for k in -w..<w { let a = x[s + k], b = x[end + k]; xy += a * b; xx += a * a; yy += b * b }
-            // Correlation alone would accept a level jump, so scale by how close the two levels are.
-            return xy / (xx * yy).squareRoot() * (min(xx, yy) / max(xx, yy)).squareRoot()
+    mutating func autoLoop() -> Double? {
+        let x = mono, w = clamp(sampleRate / 100, 64, 1024), hop = max(1, sampleRate / 100)
+        guard x.count > 8 * w else { return nil }
+        // The sustain runs from just after the loudest moment to where the sound starts to die away.
+        let env = stride(from: 0, to: x.count - hop, by: hop).map { Double(vDSP.rootMeanSquare(x[$0..<$0 + hop])) }
+        guard let top = env.max(), top > 1e-5, let peakAt = env.firstIndex(of: top) else { return nil }
+        let first = min(max(w, (peakAt + 3) * hop), x.count / 4)
+        let tail = env.lastIndex { $0 > top * 0.03 } ?? env.count - 1
+        var stop = min((tail + 1) * hop, x.count - w - 1)
+        // Step back over a release: the point where the level falls much faster than in the body.
+        if tail > 40 {
+            let mid = env[(tail / 2 - 5)..<(tail / 2 + 5)].reduce(0, +) / 10
+            let early = env[(tail / 4 - 5)..<(tail / 4 + 5)].reduce(0, +) / 10
+            let expected = min(1, mid / max(early, 1e-9)) * mid
+            if let ok = env[..<(tail + 1)].lastIndex(where: { $0 > expected * 0.7 }) { stop = min(stop, max(first + 4 * w, (ok - 1) * hop)) }
         }
-        var best = (s: lo, v: -Float.infinity)
-        let step = max(1, (hi - lo) / 4000)
-        for s in stride(from: lo, to: hi, by: step) { let v = score(s); if v > best.v { best = (s, v) } }
-        for s in max(lo, best.s - step)...min(hi, best.s + step) { let v = score(s); if v > best.v { best = (s, v) } }
-        guard best.v > 0.8 else { return false }
-        loop = SampleLoop(start: best.s, end: end)
-        return true
+        let shortest = max(2 * w, sampleRate / 20)
+        guard stop - first > shortest else { return nil }
+
+        return x.withUnsafeBufferPointer { p -> (Int, Int, Double)? in
+            let base = p.baseAddress!
+            func match(_ s: Int, _ e: Int) -> Float {
+                var xy: Float = 0, xx: Float = 0, yy: Float = 0
+                vDSP_dotpr(base + s - w, 1, base + e - w, 1, &xy, vDSP_Length(2 * w))
+                vDSP_svesq(base + s - w, 1, &xx, vDSP_Length(2 * w))
+                vDSP_svesq(base + e - w, 1, &yy, vDSP_Length(2 * w))
+                guard xx > 1e-9, yy > 1e-9 else { return 0 }
+                // Correlation alone would accept a level jump, so scale by how close the two levels are.
+                return xy / (xx * yy).squareRoot() * (min(xx, yy) / max(xx, yy)).squareRoot()
+            }
+            var best = (s: 0, e: 0, v: -Float.infinity, raw: Float(0))
+            for part in [1.0, 0.9, 0.75, 0.6] {
+                let e = first + Int(Double(stop - first) * part), hi = e - shortest
+                guard hi > first else { continue }
+                let step = max(1, (hi - first) / 3000)
+                func consider(_ s: Int) {
+                    let m = match(s, e)
+                    // Longer loops sound less static, so they win near-ties.
+                    let v = m + 0.03 * Float(e - s) / Float(stop - first)
+                    if v > best.v { best = (s, e, v, m) }
+                }
+                for s in stride(from: first, to: hi, by: step) { consider(s) }
+                if best.e == e { let c = best.s; for s in max(first, c - step)...min(hi, c + step) { consider(s) } }
+            }
+            return best.raw > 0.75 ? (best.s, best.e, Double(best.raw)) : nil
+        }.map { s, e, score in
+            loop = SampleLoop(start: s, end: e)
+            if score < 0.985 { crossfadeLoop(ms: 30) }
+            return score
+        }
     }
 
     /// Blends the audio before the loop start into the loop end, hiding the seam.
@@ -155,20 +195,66 @@ public extension Zone {
 }
 
 public extension Multisample {
-    /// Splits the keyboard halfway between neighbouring root keys, separately for each velocity layer.
+    /// Splits the keyboard halfway between neighbouring root keys.
+    /// Layers with separate velocity ranges are each split on their own; otherwise all zones share one split.
     mutating func autoMap() {
-        for (_, idx) in layers() {
-            let sorted = idx.sorted { zones[$0].root < zones[$1].root }
-            var low = 0
-            for (n, i) in sorted.enumerated() {
-                // Zones sharing a root cannot both be reached; stack them on successive keys.
-                let next = n + 1 < sorted.count ? (zones[i].root + zones[sorted[n + 1]].root) / 2 : 127
-                zones[i].low = min(low, 127)
-                zones[i].high = clamp(next, zones[i].low, 127)
-                low = zones[i].high + 1
-            }
-        }
+        let ls = layers()
+        let separate = zip(ls, ls.dropFirst()).allSatisfy { $0.range.upperBound < $1.range.lowerBound }
+        if separate { for l in ls { split(l.indices) } } else { splitByRoot() }
         zones.sort { ($0.velLow, $0.low) < ($1.velLow, $1.low) }
+    }
+
+    private mutating func split(_ idx: [Int]) {
+        let sorted = idx.sorted { zones[$0].root < zones[$1].root }
+        var low = 0
+        for (n, i) in sorted.enumerated() {
+            // Zones sharing a root cannot both be reached; stack them on successive keys.
+            let next = n + 1 < sorted.count ? (zones[i].root + zones[sorted[n + 1]].root) / 2 : 127
+            zones[i].low = min(low, 127)
+            zones[i].high = clamp(next, zones[i].low, 127)
+            low = zones[i].high + 1
+        }
+    }
+
+    /// Gives every zone with the same root the same keys.
+    private mutating func splitByRoot() {
+        let roots = Set(zones.map(\.root)).sorted()
+        var low = 0
+        for (n, r) in roots.enumerated() {
+            let high = n + 1 < roots.count ? (r + roots[n + 1]) / 2 : 127
+            for i in zones.indices where zones[i].root == r { zones[i].low = low; zones[i].high = high }
+            low = high + 1
+        }
+    }
+
+    /// True when the key ranges are exactly what `autoMap` would produce, so mapping again loses nothing.
+    var isAutoMapped: Bool { var m = self; m.autoMap(); return Set(m.zones.map { [$0.root, $0.low, $0.high] }) == Set(zones.map { [$0.root, $0.low, $0.high] }) }
+
+    /// Adds samples without disturbing a map made by hand. Returns those that found no room.
+    mutating func add(_ new: [Zone]) -> [Zone] {
+        guard !new.isEmpty else { return [] }
+        let pitched = new.filter { $0.detected != nil || $0.rootFromFile }
+        if zones.isEmpty {
+            zones = new
+            if pitched.count * 2 < new.count { mapDrums() } else { autoMap() }
+            return []
+        }
+        if pitched.count == new.count, isAutoMapped { zones += new; autoMap(); return [] }
+        var free = Set(0...127)
+        for z in zones { free.subtract(z.low...max(z.low, z.high)) }
+        var left: [Zone] = []
+        for var z in new {
+            let hasPitch = z.detected != nil || z.rootFromFile
+            if hasPitch, free.contains(z.root) {
+                while z.low < z.root, !Set(z.low...z.root).isSubset(of: free) { z.low += 1 }
+                while z.high > z.root, !Set(z.root...z.high).isSubset(of: free) { z.high -= 1 }
+            } else if !hasPitch, let k = (36...127).first(where: free.contains) ?? (0..<36).last(where: free.contains) {
+                z.low = k; z.high = k; z.root = k
+            } else { left.append(z); continue }
+            free.subtract(z.low...z.high)
+            zones.append(z)
+        }
+        return left
     }
 
     /// Drum mode: one sample per key, upwards from `start`, each at its original pitch.
@@ -191,15 +277,59 @@ public extension Multisample {
     }
 
     /// Turns samples that share a root key into velocity layers, ordered quietest to loudest.
-    mutating func layerByLoudness() {
+    mutating func layerByLoudness() throws {
         let groups = Dictionary(grouping: zones.indices, by: { zones[$0].root })
+        if let big = groups.first(where: { $0.value.count > 127 }) {
+            throw FormatError("\(big.value.count) samples share the root key \(noteName(big.key)). At most 127 can be layered; set their root keys first.")
+        }
         for idx in groups.values {
-            let s = idx.sorted { zones[$0].loudnessDb < zones[$1].loudnessDb }
-            for (n, i) in s.enumerated() {
-                zones[i].velLow = n * 127 / s.count + 1
-                zones[i].velHigh = (n + 1) * 127 / s.count
+            let loud = Dictionary(uniqueKeysWithValues: idx.map { ($0, zones[$0].loudnessDb) })
+            for (n, i) in idx.sorted(by: { loud[$0]! < loud[$1]! }).enumerated() {
+                zones[i].velLow = n * 127 / idx.count + 1
+                zones[i].velHigh = (n + 1) * 127 / idx.count
             }
         }
-        autoMap()
+        splitByRoot()
+        zones.sort { ($0.low, $0.velLow) < ($1.low, $1.velLow) }
+    }
+
+    /// Bytes of 16-bit audio this will use in the keyboard.
+    var sampleBytes: Int { zones.reduce(0) { $0 + $1.frames * $1.channels.count * 2 } }
+}
+
+public extension Zone {
+    /// Converts to another sample rate, moving the loop with the audio.
+    func resampled(to rate: Int) throws -> Zone {
+        guard rate != sampleRate, frames > 0 else { return self }
+        guard let from = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
+              let to = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1) else {
+            throw FormatError("“\(name)” has an unusable sample rate of \(sampleRate) Hz.")
+        }
+        var out = self
+        let ratio = Double(rate) / Double(sampleRate), count = Int((Double(frames) * ratio).rounded())
+        out.channels = try channels.map { x in
+            guard let c = AVAudioConverter(from: from, to: to),
+                  let src = AVAudioPCMBuffer(pcmFormat: from, frameCapacity: AVAudioFrameCount(x.count)),
+                  let dst = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: AVAudioFrameCount(count + 4096)) else {
+                throw FormatError("“\(name)” could not be converted to \(rate) Hz.")
+            }
+            c.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+            src.frameLength = AVAudioFrameCount(x.count)
+            x.withUnsafeBufferPointer { src.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
+            var fed = false, err: NSError?
+            c.convert(to: dst, error: &err) { _, status in
+                if fed { status.pointee = .endOfStream; return nil }
+                fed = true; status.pointee = .haveData; return src
+            }
+            if let err { throw err }
+            var y = Array(UnsafeBufferPointer(start: dst.floatChannelData![0], count: Int(dst.frameLength)).prefix(count))
+            y += [Float](repeating: 0, count: count - y.count)
+            return y
+        }
+        out.sampleRate = rate
+        if let l = loop {
+            out.loop = SampleLoop(start: Int((Double(l.start) * ratio).rounded()), end: min(count, Int((Double(l.end) * ratio).rounded())))
+        }
+        return out
     }
 }

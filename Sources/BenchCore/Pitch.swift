@@ -1,13 +1,15 @@
 import Accelerate
 import Foundation
 
-public struct PitchEstimate: Equatable, Sendable {
+public struct PitchEstimate: Equatable, Sendable, Codable {
     public var frequency: Double
     /// 0...1. Below `PitchDetector.threshold` the sound has no clear pitch and no estimate is returned.
     public var confidence: Double
     public init(frequency: Double, confidence: Double) { self.frequency = frequency; self.confidence = confidence }
     private var exact: Double { 69 + 12 * log2(frequency / 440) }
     public var note: Int { clamp(Int(exact.rounded()), 0, 127) }
+    /// Worth checking by ear: bells, toms and noisy sounds can fool any detector.
+    public var isUncertain: Bool { confidence < 0.9 }
     /// How far the sound is from `note`; positive is sharp.
     public var cents: Int { clamp(Int(((exact - exact.rounded()) * 100).rounded()), -50, 50) }
 }
@@ -23,7 +25,12 @@ public enum PitchDetector {
         // Skip the attack: hammer and pluck noise has no stable pitch.
         let peakAt = Int(vDSP.indexOfMaximum(vDSP.absolute(x)).0)
         let begin = min(peakAt + Int(sr * 0.03), x.count / 3)
-        let body = x.count - begin
+        // Ignore the silence after a short note, or most windows would have nothing to measure.
+        let hop = max(1, sampleRate / 100)
+        let env = stride(from: 0, to: x.count, by: hop).map { vDSP.rootMeanSquare(x[$0..<min($0 + hop, x.count)]) }
+        let floor = (env.max() ?? 0) * 0.01
+        let finish = min(x.count, ((env.lastIndex { $0 > floor } ?? env.count - 1) + 1) * hop)
+        let body = finish - begin
         let maxTau = min(Int(sr / minHz), body / 3)
         let window = min(max(2 * maxTau, 2048), body - maxTau - 1)
         guard maxTau > 8, window > 64 else { return nil }
@@ -60,10 +67,20 @@ public enum PitchDetector {
 
         let minTau = max(2, Int(sr / maxHz))
         guard minTau < maxTau - 1 else { return nil }
-        var tau = minTau
+        var tau = minTau, trust = 1.0
         while tau < maxTau, norm[tau] >= 0.12 { tau += 1 }
-        if tau >= maxTau { tau = (minTau..<maxTau).min { norm[$0] < norm[$1] }! }
-        while tau + 1 < maxTau, norm[tau + 1] < norm[tau] { tau += 1 }
+        if tau < maxTau {
+            // Take the bottom of the whole dip; noise makes small false bottoms on the way down.
+            var end = tau
+            while end + 1 < maxTau, norm[end + 1] < 0.15 { end += 1 }
+            tau = (tau...end).min { norm[$0] < norm[$1] }!
+        } else {
+            // No clean dip. Among similar candidates the shortest period is the likeliest: longer ones are its multiples.
+            let low = norm[minTau..<maxTau].min()!
+            tau = (minTau..<maxTau).first { norm[$0] <= low + 0.1 && norm[$0] <= norm[$0 - 1] && norm[$0] <= norm[$0 + 1] }
+                ?? (minTau..<maxTau).min { norm[$0] < norm[$1] }!
+            trust = 0.93
+        }
 
         func refine(_ t: Int) -> Double {
             guard t > 1, t < maxTau else { return Double(t) }
@@ -80,6 +97,6 @@ public enum PitchDetector {
             period = refine(near) / mult
             mult *= 2
         }
-        return PitchEstimate(frequency: sr / period, confidence: Double(clamp(1 - norm[tau], 0, 1)))
+        return PitchEstimate(frequency: sr / period, confidence: trust * Double(clamp(1 - norm[tau], 0, 1)))
     }
 }

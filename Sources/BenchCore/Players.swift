@@ -13,7 +13,9 @@ public final class SamplePlayer: @unchecked Sendable {
     private let file = FileManager.default.temporaryDirectory.appendingPathComponent("bench-\(UUID().uuidString).sf2")
 
     public init() { engine.attach(sampler) }
-    deinit { try? FileManager.default.removeItem(at: file) }
+    deinit { cleanUp() }
+    /// Call before quitting; the preview copy can be large.
+    public func cleanUp() { try? FileManager.default.removeItem(at: file) }
 
     /// `done` is called on the player's queue once the note has started, or with the error that stopped it.
     public func on(_ key: Int, velocity: Int = 100, in ms: Multisample, done: @escaping @Sendable (Error?) -> Void) {
@@ -22,6 +24,10 @@ public final class SamplePlayer: @unchecked Sendable {
                 guard !ms.zones.isEmpty else { return done(nil) }
                 if !connected { engine.connect(sampler, to: engine.mainMixerNode, format: nil); connected = true }
                 if !engine.isRunning { try engine.start() }
+                // Names do not affect the sound, so renaming must not reload a large bank.
+                var ms = ms
+                ms.name = "Preview"
+                for i in ms.zones.indices { ms.zones[i].name = "S\(i)"; ms.zones[i].detected = nil }
                 if loaded != ms {
                     try SoundFont.write(ms).write(to: file)
                     try sampler.loadSoundBankInstrument(at: file, program: 0, bankMSB: 0x79, bankLSB: 0)
@@ -44,6 +50,8 @@ public final class StylePlayer: @unchecked Sendable {
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
     private var connected = false
     private var sequencer: AVAudioSequencer?
+    /// Every key the running loop can be holding, by channel.
+    private var sounding: [UInt8: Set<UInt8>] = [:]
     private struct Clock { var start: Date, offset: Double, seconds: Double }
     private let lock = NSLock()
     private var clock: Clock?
@@ -61,20 +69,20 @@ public final class StylePlayer: @unchecked Sendable {
     }
 
     /// Restarts at the same place in the loop if already playing, so edits are heard at once.
-    public func play(_ style: Style, part: PartID, muted: Set<Int> = [], done: @escaping @Sendable (Error?) -> Void) {
+    public func play(_ style: Style, part: PartID, muted: Set<Int> = [], click: Bool = false, done: @escaping @Sendable (Error?) -> Void) {
         queue.async { [self] in
-            do { try start(style, part, muted); done(nil) } catch { halt(); done(error) }
+            do { try start(style, part, muted, click); done(nil) } catch { halt(); done(error) }
         }
     }
 
-    private func start(_ style: Style, _ part: PartID, _ muted: Set<Int>) throws {
+    private func start(_ style: Style, _ part: PartID, _ muted: Set<Int>, _ click: Bool) throws {
         guard let cv = style.parts[part] else { return }
         try prepare()
         let resume = progress ?? 0
         halt()
         let beats = Double(cv.length(style.ppq)) / Double(style.ppq)
         let s = AVAudioSequencer(audioEngine: engine)
-        try s.load(from: Self.preview(style, part, muted).data(), options: [])
+        try s.load(from: Self.preview(style, part, muted, click).data(), options: [])
         for t in s.tracks {
             t.destinationAudioUnit = synth
             t.loopRange = AVBeatRange(start: 0, length: beats)
@@ -91,26 +99,74 @@ public final class StylePlayer: @unchecked Sendable {
         s.prepareToPlay()
         try s.start()
         sequencer = s
+        for t in StyleTrack.allCases where !muted.contains(t.rawValue) {
+            sounding[UInt8(t.channel)] = Set(cv.tracks[t.rawValue].notes.map { UInt8(clamp($0.key, 0, 127)) })
+        }
+        // Notes already sounding at this point would otherwise stay silent until the loop comes round.
+        let now = Int(resume * Double(cv.length(style.ppq)))
+        // They start a moment after the release above: at the same instant the synth drops them.
+        if now > 0 {
+            for t in StyleTrack.allCases where !muted.contains(t.rawValue) && !t.isDrums {
+                for n in cv.tracks[t.rawValue].notes where n.tick < now && n.tick + n.length > now + 1 {
+                    MusicDeviceMIDIEvent(synth.audioUnit, UInt32(0x90 | t.channel), UInt32(clamp(n.key, 0, 127)), UInt32(clamp(n.velocity, 1, 127)), 100)
+                }
+            }
+        }
         lock.withLock { clock = Clock(start: Date(), offset: resume, seconds: beats * 60 / clamp(style.bpm, 20, 400)) }
     }
 
     private func halt() {
         lock.withLock { clock = nil }
         guard connected else { return }
-        sequencer?.stop()
+        // Only silence what was playing: a needless All Notes Off can land after the next start and cut its first notes.
+        guard let running = sequencer else { return }
+        running.stop()
         sequencer = nil
-        for t in StyleTrack.allCases { synth.sendController(123, withValue: 0, onChannel: UInt8(t.channel)) }
+        // Release each note by name. All Notes Off is handled late by the synth and would also cut the notes that follow it.
+        for (ch, keys) in sounding { for k in keys { synth.stopNote(k, onChannel: ch) } }
+        sounding = [:]
     }
     public func stop() { queue.async { [self] in halt() } }
 
     /// macOS only has the GM bank, so Korg-specific banks fall back to it for listening.
-    private static func preview(_ style: Style, _ part: PartID, _ muted: Set<Int>) -> MIDIFile {
+    private static func preview(_ style: Style, _ part: PartID, _ muted: Set<Int>, _ click: Bool) -> MIDIFile {
         var s = style
         for t in StyleTrack.allCases {
             s.parts[part]?.tracks[t.rawValue].bankMSB = t.isDrums ? 120 : 121
             s.parts[part]?.tracks[t.rawValue].bankLSB = 0
+            s.parts[part]?.tracks[t.rawValue].controls.removeAll {
+                if case let .channel(st, a, _) = $0.kind { return st & 0xF0 == 0xB0 && (a == 0 || a == 32) }
+                return true
+            }
         }
-        return s.midi(only: part, muted: muted)
+        var f = s.midi(only: part, muted: muted)
+        if click, let cv = s.parts[part] {
+            let beat = max(1, cv.barTicks(s.ppq) / cv.beats)
+            for (n, t) in stride(from: 0, to: cv.length(s.ppq), by: beat).enumerated() {
+                let key: UInt8 = n % cv.beats == 0 ? 76 : 77
+                f.events.append(MIDIEvent(t, .channel(status: 0x99, d1: key, d2: 100)))
+                f.events.append(MIDIEvent(t + beat / 4, .channel(status: 0x89, d1: key, d2: 0)))
+            }
+            f.events = f.events.enumerated().sorted { ($0.element.tick, $0.offset) < ($1.element.tick, $1.offset) }.map(\.element)
+        }
+        return f
+    }
+
+    /// Live playing from a MIDI keyboard.
+    public func live(_ key: Int, velocity: Int, track: StyleTrack, program: Int?) {
+        let ch = UInt8(track.channel), k = UInt8(clamp(key, 0, 127))
+        queue.async { [self] in
+            guard (try? prepare()) != nil else { return }
+            if velocity > 0 {
+                if sequencer == nil { synth.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
+                synth.startNote(k, withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: ch)
+            } else { synth.stopNote(k, onChannel: ch) }
+        }
+    }
+
+    /// Changes a track's expression at once, without rebuilding the loop.
+    public func setExpression(_ value: Int, track: StyleTrack) {
+        queue.async { [self] in if sequencer != nil { synth.sendController(11, withValue: UInt8(clamp(value, 0, 127)), onChannel: UInt8(track.channel)) } }
     }
 
     public func audition(_ key: Int, track: StyleTrack, program: Int?) {
