@@ -52,3 +52,7 @@ swift test
 ```
 
 `Sources/BenchCore` holds the file formats, pitch detection and playback. `Sources/ArrangerBench` holds the interface.
+
+## License
+
+[MIT](LICENSE)
