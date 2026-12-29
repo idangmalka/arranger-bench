@@ -867,11 +867,11 @@ final class AppModel: ObservableObject {
         afterWork { [weak self] in self?.endReading(id, unopened: asked) }
     }
     /// Puts samples that found no key into multisamples of their own.
-    private static func insert(_ zones: [Zone], named name: String, into b: inout [Multisample], at: Int) {
+    private static func insert(_ zones: [Zone], named name: String, into b: inout [Multisample], at: Int, byName: Bool = true) {
         var rest = zones, i = 0
         while !rest.isEmpty {
             var m = Multisample(name: i == 0 ? name : "\(name) \(i + 1)")
-            rest = m.add(rest)
+            rest = m.add(rest, byName: byName)
             b.insert(m, at: at + i); i += 1
         }
     }
@@ -1314,7 +1314,7 @@ final class AppModel: ObservableObject {
         func several() -> [Multisample] {
             numbered(stride(from: 0, to: zones.count, by: 128).map { Array(zones[$0..<min($0 + 128, zones.count)]) }, name).map {
                 var m = Multisample(name: $0.name)
-                if request.place == .newDrumKit { m.zones = $0.zones; m.mapDrums() } else { _ = m.add($0.zones) }
+                if request.place == .newDrumKit { m.zones = $0.zones; m.mapDrums(byName: !request.isLoop) } else { _ = m.add($0.zones, byName: !request.isLoop) }
                 return m
             }
         }
@@ -1340,12 +1340,12 @@ final class AppModel: ObservableObject {
                 lines.append("“\(old.name)” already uses some of the same keys. \(zones.count == 1 ? "The recording kept its" : "The \(zones.count) recordings kept their") own keys in “\(new[0].name)”\(new.count > 1 ? " and \(many(new.count - 1, "more multisample"))" : "").")
             } else {
                 // A multisample made by adding has at most 128 samples, but one from a key map may already hold more.
-                let room = max(0, 128 - old.zones.count), rest = b[at].add(Array(zones.prefix(room))) + zones.dropFirst(room)
+                let room = max(0, 128 - old.zones.count), rest = b[at].add(Array(zones.prefix(room)), byName: !request.isLoop) + zones.dropFirst(room)
                 if zones.count > room {
                     let more = (rest.count + 127) / 128
                     guard question(.init(title: "Make \(many(more, "more multisample"))?", text: "A multisample holds up to 128 recordings. “\(old.name)” has room for \(room), and you chose \(zones.count).", buttons: ["Make \(more) More", "Cancel"])) == 0 else { return }
                 } else if !rest.isEmpty { lines.append("The key map of “\(old.name)” was left as it is. \(many(rest.count, "recording")) found no free keys and went into “\(old.name) 2”.") }
-                Self.insert(rest, named: "\(old.name) 2", into: &b, at: at + 1)
+                Self.insert(rest, named: "\(old.name) 2", into: &b, at: at + 1, byName: !request.isLoop)
                 if rest.count == zones.count { at += 1 }
             }
         } else {

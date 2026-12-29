@@ -23,7 +23,7 @@ struct LibraryProposal: Identifiable {
     private let catalog: Catalog, clips: [SampleRef: Clip]
     private var group: RecordingGroup?
     /// The slices of a loop keep their order, whatever it is called.
-    private let isLoop: Bool
+    let isLoop: Bool
 
     init(place: AddRequest.Place, catalog: Catalog, group: RecordingGroup?, clips: [SampleRef: Clip], failures: [LibraryExport.Failure], bankNames: [String], marked: (Recording) -> Bool, order: [Recording]) {
         isLoop = group?.kind == .slices

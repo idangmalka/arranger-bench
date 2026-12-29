@@ -5,6 +5,8 @@ import SwiftUI
 struct AddRequest {
     enum Place { case newMultisample, currentMultisample, newDrumKit }
     var place: Place, name: String
+    /// The slices of a loop, which stay in their order.
+    var isLoop = false
 }
 
 /// The open sample folder. Kept apart from `AppModel`, because every change there redraws all screens, and because nothing
@@ -855,7 +857,7 @@ struct AddRequest {
     func add(_ p: LibraryProposal) {
         proposal = nil
         // Several multisamples come out only where a key map says so. Each has its own keys.
-        for m in p.multisamples where !m.zones.isEmpty { onAdd?(m.zones, AddRequest(place: p.place, name: m.name)) }
+        for m in p.multisamples where !m.zones.isEmpty { onAdd?(m.zones, AddRequest(place: p.place, name: m.name, isLoop: p.isLoop)) }
     }
 
     /// Asks about an export of the chosen recordings, or of all that are shown if none is chosen.

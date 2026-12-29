@@ -336,20 +336,21 @@ public extension Multisample {
     /// True when the key ranges are exactly what `autoMap` would produce, so mapping again loses nothing.
     var isAutoMapped: Bool { var m = self; m.autoMap(); return Set(m.zones.map { [$0.root, $0.low, $0.high] }) == Set(zones.map { [$0.root, $0.low, $0.high] }) }
 
-    /// Adds samples without disturbing a map made by hand. Returns those that found no room.
-    mutating func add(_ new: [Zone]) -> [Zone] {
+    /// Adds samples without disturbing a map made by hand. Returns those that found no room. The slices of a loop are added without regard
+    /// to their names, so that they keep their order.
+    mutating func add(_ new: [Zone], byName: Bool = true) -> [Zone] {
         guard !new.isEmpty else { return [] }
         let pitched = new.filter(\.hasPitch)
         if zones.isEmpty {
             zones = new
-            return Self.isKit(new) ? mapDrums() : mapPitched()
+            return byName && Self.isKit(new) || Self.isMostlyUnpitched(new) ? mapDrums(byName: byName) : mapPitched()
         }
-        if pitched.count == new.count, isAutoMapped { zones += new; layerByName(); autoMap(); return [] }
+        if pitched.count == new.count, isAutoMapped { zones += new; if byName { layerByName() }; autoMap(); return [] }
         var free = Set(0...127)
         for z in zones { free.subtract(z.low...max(z.low, z.high)) }
         var left: [Zone] = [], keys: [Int: Int] = [:]
         // In a drum kit a new drum goes by its name, whatever pitch was found in it, and soft and hard hits of it share a key.
-        let isKit = zones.allSatisfy { $0.low == $0.high }
+        let isKit = byName && zones.allSatisfy { $0.low == $0.high }
         func isDrum(_ z: Zone) -> Bool { !z.hasPitch || isKit && Self.isNamedAsDrum(z) }
         var lead = Array(new.indices), given = new
         for g in isKit ? Self.takePlaces(new, drums: true) : [] where g.allSatisfy({ isDrum(new[$0]) && new[$0].velLow == 1 && new[$0].velHigh == 127 }) {
@@ -361,7 +362,7 @@ public extension Multisample {
             if !isDrum, free.contains(z.root) {
                 while z.low < z.root, !Set(z.low...z.root).isSubset(of: free) { z.low += 1 }
                 while z.high > z.root, !Set(z.root...z.high).isSubset(of: free) { z.high -= 1 }
-            } else if isDrum, let k = SampleNames.drumKeys(z.name).first(where: free.contains) ?? (36...127).first(where: free.contains) ?? (0..<36).last(where: free.contains) {
+            } else if isDrum, let k = (byName ? SampleNames.drumKeys(z.name) : []).first(where: free.contains) ?? (36...127).first(where: free.contains) ?? (0..<36).last(where: free.contains) {
                 z.low = k; z.high = k; z.root = k; z.tune = 0; keys[lead[i]] = k
             } else { left.append(new[i]); continue }
             free.subtract(z.low...z.high)

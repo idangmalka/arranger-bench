@@ -91,4 +91,10 @@ final class SampleNameTests: XCTestCase {
         let k = keys(m); XCTAssertEqual([k["Tom Low"], k["Crash soft"], k["Crash hard"], k["Zap"]], [41, 49, 49, 37])
         XCTAssertEqual(["Crash soft", "Crash hard"].map { n in let z = m.zones.first { $0.name == n }!; return [z.low, z.high, z.root, z.velLow, z.velHigh] }, [[49, 49, 49, 1, 63], [49, 49, 49, 64, 127]])
     }
+    func testSlicesAddedToAKitKeepTheirOrder() {
+        var m = Multisample(name: "k"); _ = m.add([zone("Kick"), zone("Snare"), zone("Hat")])
+        XCTAssertTrue(m.add((0..<4).map { zone("Ride Loop(0\($0))") }, byName: false).isEmpty)
+        XCTAssertEqual(m.zones.dropFirst(3).map(\.low), [37, 39, 40, 41])
+        var n = Multisample(name: "n"); _ = n.add((0..<4).map { zone("Ride Loop(0\($0))") }, byName: false); XCTAssertEqual(n.zones.map(\.low), [36, 37, 38, 39])
+    }
 }
