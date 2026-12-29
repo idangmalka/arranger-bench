@@ -151,7 +151,7 @@ public struct KorgTree {
     /// half-understood music would be worse than none.
     public func style() throws -> (style: Style, notes: [String]) {
         guard let core = find(".stc"), let session = core.child("Main.ssn") else { throw FormatError("This Pa5X file contains no style.") }
-        var out = Style(name: Self.bare(core.name)), log = KorgSet.Log(), ppq: Int?
+        var out = Style(name: Self.bare(core.name)), ppq: Int?, unknownChord = false
         var strange: [PartID: ChordVariation] = [:], tables: [PartID] = [], lost: [PartID] = [], silent: [PartID: [String]] = [:], uneven: [PartID] = [], unmetered: [PartID] = []
         let tempo = Self.xml(root.first { $0.name == "StageDescription.xml" })?.first { $0.name == "Tempo" }?.attributes["value"].flatMap(Double.init)
         // Microseconds per quarter note in owners' files.
@@ -172,23 +172,15 @@ public struct KorgTree {
                 ppq = ppq ?? s.ppq
                 for (k, cv) in s.played { out.parts[PartID(id.element, id.number, k + 1)] = cv }
                 if s.played.isEmpty { out.parts[id] = s.empty }
-                if !s.guitar.isEmpty { log.guitar[id] = s.guitar; log.hasMusic = true }
-                if meter == nil, !s.played.isEmpty || !s.guitar.isEmpty { unmetered.append(id) }
-                if s.unknownChord { log.addChord(nil) }
+                if meter == nil, !s.played.isEmpty { unmetered.append(id) }
+                if s.unknownChord { unknownChord = true }
                 if s.lostTable { lost.append(id) } else if s.mixedTables { tables.append(id) }
                 for (i, n) in s.table.enumerated() where s.played[n - 1] == nil && !s.played.isEmpty { silent[PartID(id.element, id.number, n), default: []].append(KorgSet.chordTypes[i]) }
                 if s.uneven { uneven.append(id) }
                 let used = Set(s.table)
                 for k in s.played.keys where s.played.count > 1 && !used.isEmpty {
                     let part = PartID(id.element, id.number, k + 1)
-                    if !used.contains(k + 1) { log.unused.insert(part) } else if used.count > 1 { log.hasChordTable = true }
-                }
-                for cv in s.played.values {
-                    for t in StyleTrack.allCases where !cv.tracks[t.rawValue].notes.isEmpty {
-                        log.hasMusic = true
-                        log.addSound(cv.tracks[t.rawValue].bankMSB, cv.tracks[t.rawValue].bankLSB, t)
-                        if let c = cv.tracks[t.rawValue].source { log.addChord(c) }
-                    }
+                    if !used.contains(k + 1) { out.parts[part]!.neverChosen = true }
                 }
             } catch { strange[id] = blank }
         }
@@ -198,16 +190,17 @@ public struct KorgTree {
         func names(_ x: some Sequence<PartID>) -> String { x.sorted().map(\.title).joined(separator: ", ") }
         var notes = ["Opening Pa5X styles is experimental. Compare this one with the keyboard before you rely on it."]
         if !strange.isEmpty { notes.append("These sections are stored in a way this app does not know, so they are not complete: \(names(strange.keys)).") }
-        if !log.hasMusic, strange.isEmpty { notes.append("This style contains no patterns.") }
+        if !out.hasNotes, strange.isEmpty { notes.append("This style contains no patterns.") }
         if !uneven.isEmpty { notes.append("In these sections some tracks are shorter than others. The keyboard may repeat them; here they fall silent: \(names(uneven)).") }
         if !tables.isEmpty { notes.append("The tracks of these sections do not agree on which chord variation plays which chord, so the chords are not shown: \(names(tables)).") }
         if !lost.isEmpty { notes.append("The Chord Table of these sections could not be read, so the chords of their chord variations are not shown: \(names(lost)).") }
         if !silent.isEmpty {
-            let all = silent.sorted { $0.key < $1.key }.map { "\($0.key.marker) (\($0.value.joined(separator: ", ")))" }
-            notes.append("The Chord Table gives some chords to chord variations that have no notes here: \(log.list(all)).")
+            let all = silent.sorted { $0.key < $1.key }.map { "\($0.key.name) (\($0.value.joined(separator: ", ")))" }
+            notes.append("The Chord Table gives some chords to chord variations that have no notes here: \(all.joined(separator: "; ")).")
         }
         if !unmetered.isEmpty { notes.append("These sections do not say their time signature, so 4/4 is assumed: \(names(unmetered)).") }
-        return (out, notes + log.notes())
+        if unknownChord { notes.append(KorgSet.unknownChordNote) }
+        return (out, notes)
     }
 
     private static let odd = FormatError("This section is stored in an unknown way.")
@@ -216,7 +209,7 @@ public struct KorgTree {
         var ppq: Int?
         /// By chord variation, from 0. Only those with notes.
         var played: [Int: ChordVariation] = [:], empty: ChordVariation
-        var guitar = Set<StyleTrack>(), unknownChord = false, mixedTables = false, lostTable = false, uneven = false
+        var unknownChord = false, mixedTables = false, lostTable = false, uneven = false
         /// The chord variation, from 1, for each of `KorgSet.chordTypes`.
         var table: [Int] = []
     }
@@ -241,10 +234,7 @@ public struct KorgTree {
             func setUp(_ d: inout TrackData) { d.bankMSB = s.msb; d.bankLSB = s.lsb; d.program = s.program; d.volume = s.volume; d.expression = s.expression }
             setUp(&out.empty.tracks[i])
             for k in 0..<limit { setUp(&cvs[k].tracks[i]) }
-            if text.first(where: { $0.name == "Pattern" })?.attributes["type"]?.lowercased() == "guitar" {
-                if hasNotes.contains(true) { out.guitar.insert(t) }
-                continue
-            }
+            let isGuitar = text.first { $0.name == "Pattern" }?.attributes["type"]?.lowercased() == "guitar"
             let table = chordNames.compactMap { n in text.first { $0.name == n }?.attributes["cv"].flatMap(Int.init) }
             // Only the entries of a Chord Table have a "cv". A name or a number this app does not know makes the rest doubtful too.
             if hasNotes.contains(true), text.contains(where: { $0.attributes["cv"] != nil }) {
@@ -257,6 +247,7 @@ public struct KorgTree {
                 if !t.isDrums, let c = text.first(where: { $0.name == "CV\(k + 1)" })?.attributes {
                     if let root = c["root"].flatMap(Int.init), (0..<12).contains(root), let type = chord(c["chord"]) { cvs[k].tracks[i].source = SourceChord(root: root, type: type) } else { out.unknownChord = true }
                 }
+                cvs[k].tracks[i].isGuitar = isGuitar
                 var open: [UInt8: NoteQueue] = [:]
                 for e in music.events {
                     guard case let .channel(st, a, b) = e.kind else { continue }

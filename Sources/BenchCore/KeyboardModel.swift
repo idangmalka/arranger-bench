@@ -55,24 +55,50 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
     private var chordTablePage: String {
         self == .pa5x ? "Style Edit > Menu > Chord/Variation Table > Chord Table" : isRecent ? "Style Record > Chord Table & Variation > Chord Table" : "Style Record > Style Element Chord Table"
     }
+    private var trackTypePage: String { "\(self == .pa5x ? "Style Edit > Menu > Track Type" : "Style Record > Style Track Controls") > Type/Trigger/Tension" }
     private func copyStep(_ what: String) -> String { "Copy the \(what) to a USB stick formatted as FAT32 and plug it into the keyboard." }
+
+    /// A Pa keeps imported samples in its internal memory. A KRONOS or Triton holds them only until it is switched off.
+    public var losesSamplesAtPowerOff: Bool { !isPa }
+    /// To be said wherever samples are loaded, because the silence afterwards looks like a bad export.
+    static let powerOffWarning = "The keyboard forgets loaded samples when you switch it off. Finish before you do, or load the files again afterwards."
+
+    /// How to keep a copy first. No copy holds everything, so what it leaves out is named, and so is the price of loading it.
+    public func backupSteps() -> [String] {
+        switch self {
+        case .pa5x:
+            return ["Plug in a USB stick and press FILE. Touch Internal, and with the All folder selected choose Save from the page menu.",
+                    "Touch the Select button beside the target, choose Create New .KST from the page menu, and press EXIT. Leave Replace All unticked, then touch Save.",
+                    "Keep that folder as it is. Load it only if you must go back: loading a whole .KST deletes all user samples in the keyboard first."]
+        case .workstation:
+            return ["Save everything you want to keep to a disk or USB stick, with Save All where the keyboard has it.", "Load it again only if you must go back, because loading replaces what is in the keyboard."]
+        default:
+            // The Pa700, Pa1000 and Pa4X manuals say what the backup leaves out. The others do not, and none of them mentions samples.
+            let songs = "the songs on the drives", own = "your own samples"
+            return ["Plug in a USB stick with enough free space. Go to Media > Utility, choose Full \(self == .pa3x ? "Resources" : "Resource") Backup, and save it to the stick.",
+                    (isRecent ? "That backup leaves out \(songs) and the Direct banks, and Korg's manual does not say that it holds \(own)." : "Korg's manual does not say that this backup holds \(own) or \(songs).")
+                        + " Copy the songs\(isRecent ? " and banks" : "") separately. For the samples, go to Media > Save, save All to a New SET, and tick \([.pa700, .pa1000].contains(self) ? "User Sample" : "PCM").",
+                    "Restore the backup only if you must go back, because restoring deletes \(self == .pa3x ? "all changed data in the keyboard" : "every type of data you tick, your own included"). Loading a whole SET that holds samples deletes the samples in the keyboard first."]
+        }
+    }
 
     // MARK: Styles
 
     /// How to bring a whole style in. The first two arguments leave out steps the style does not need.
     /// Without `chordsKnown`, the style does not say for every chord variation which chords it is for.
-    public func styleSteps(setChords: Bool = true, chordTable: Bool = true, chordsKnown: Bool = true) -> [String] {
+    public func styleSteps(setChords: Bool = true, chordTable: Bool = true, chordsKnown: Bool = true, trackTypes: Bool = false) -> [String] {
         guard isPa else { return ["This keyboard has no arranger styles. Choose a Pa model."] }
         let hand = "listed in the keyboard notes"
         let table = chordTable ? ["Go to \(chordTablePage) and choose which chords play which chord variation" + (chordsKnown ? ", as \(hand)." : ". The style does not name the chords for all of them, so choose by ear where the keyboard notes list none.")] : []
+        let types = trackTypes ? ["Go to \(trackTypePage) and set the Track Type where the keyboard notes name one. Do this in every section."] : []
         if self == .pa5x {
             return [copyStep("file"),
                     "Go to Style Edit. For a new style, touch New Style in the menu. For a style that came from the keyboard, open that same style first. A Factory style must be copied to the User area before you can change it.",
                     "Choose Menu > Import/Export > Import SMF. Set the file type to “MIDI file of an exported style”, then select the file.",
                     "Tick “Import track parameter (initialization)” only for a new style, because it resets the settings of every section in the file. Then touch Execute. Sounds are imported only into empty tracks."]
                 + (setChords ? ["In Style Edit > Main, set each track's Chord Root and Type as \(hand)."] : [])
-                + table
-                + ["Choose Save Style from the page menu.",
+                + types + table
+                + ["Choose Save Style from the page menu. For a new style, touch To and open the folder it should go to. Do not touch a style in that folder, because it would be replaced.",
                    "For a new style, or if you changed them, go back to the Home page, set the tempo and track volumes \(hand), and save the style again. The import leaves both out."]
         }
         return [copyStep("file"),
@@ -80,16 +106,17 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
                 "Go to \(importPage) and select the file. Tick Initialize only for a new Style.",
                 "Hold SHIFT and touch Execute, so that every section is imported."]
             + (setChords ? ["In the Record pages, set each track's Key/Chord as \(hand), or the track will follow chords from the wrong key."] : [])
-            + table
+            + types + table
             + ["Write the Style. Pick an empty User location for a new one.",
                "For a new style, or if you changed them, set the tempo and track volumes \(hand)."
                 + (isRecent ? " If you still hear other sounds than you chose, tick Original Sound Set on the Main > Volume page." : "") + " Then write the Style Settings."]
     }
-    /// How to bring in a file that holds one chord variation.
-    public func singleSteps(_ part: PartID) -> [String] {
+    /// How to bring in a file that holds one chord variation. No keyboard notes come with it, so `trackTypes` names each track, as in "Acc 1 to Guitar".
+    public func singleSteps(_ part: PartID, trackTypes: [String] = []) -> [String] {
         guard isPa else { return styleSteps() }
         let target = "\(part.title), chord variation \(part.cv)"
-        let table = "Go to \(chordTablePage) and choose which chords play this chord variation."
+        let last = (trackTypes.isEmpty ? [] : ["Go to \(trackTypePage) and set the Track Type for \(part.title): \(trackTypes.joined(separator: ", "))."])
+            + ["Go to \(chordTablePage) and choose which chords play this chord variation."]
         if self == .pa5x {
             return [copyStep("file"),
                     "Open the style in Style Edit. A Factory style must be copied to the User area first.",
@@ -97,16 +124,16 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
                     "Set Element/CV to \(target). All 8 tracks of that chord variation are replaced, also those that are empty in the file.",
                     "Tick “Import track parameter (initialization)” if this is the first chord variation you import into \(part.title). It brings the track volumes and resets the other settings of \(part.title). Leave it clear for the next ones.",
                     "Touch Execute.",
-                    "In Style Edit > Main, set each track's Chord Root and Type by hand. The mixer in Arranger Bench shows them, if the style came with them.",
-                    table, "Choose Save Style from the page menu."]
+                    "In Style Edit > Main, set each track's Chord Root and Type by hand. The mixer in Arranger Bench shows them, if the style came with them."]
+                + last + ["Choose Save Style from the page menu."]
         }
         return [copyStep("file"),
                 "Select the style and press RECORD to edit it. A Factory style must be copied to a User location first.",
                 "Go to \(importPage) and select the file. Tick Initialize if this is the first chord variation you import into \(part.title), and leave it clear for the next ones, because it resets the settings of \(part.title).",
                 "Set To E/CV to \(target).",
                 "Touch Execute without holding SHIFT.",
-                "In the Record pages, set each track's Key/Chord by hand. The mixer in Arranger Bench shows them, if the style came with them.",
-                table, "Write the Style."]
+                "In the Record pages, set each track's Key/Chord by hand. The mixer in Arranger Bench shows them, if the style came with them."]
+            + last + ["Write the Style."]
     }
     /// How to get a style off the keyboard, for editing here.
     public func exportFromKorg() -> String {
@@ -132,7 +159,7 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
                 + [compression + " Do the same for every KMP file listed in the export."]
                 + (stereo ? ["For a stereo pair, import the _L file first and look at the new multisample. If the keyboard already shows it as stereo, leave out the _R file and use one oscillator for both sides. Korg's manual does not say which you will see."] : [])
                 + pa5xSound(perLayer: stereo ? 2 : 1, stereo: stereo, layered: layered)
-        case .workstation: return ["Copy the export to a USB stick or disk.", "Load the KSC file from the Disk or Media page. It loads every multisample in the export.", "Build a Program from the multisamples."]
+        case .workstation: return ["Copy the export to a USB stick or disk.", "Load the KSC file from the Disk or Media page. It loads every multisample in the export. If the keyboard asks where the samples go, choose Append, because Clear deletes the samples now in memory.", "Build a Program from the multisamples.", Self.powerOffWarning]
         default:
             return [copyStep("exported folder"),
                     "Press SOUND, then RECORD to enter Sampling mode. Choose Import from the page menu, and import each KMP file in the export."] + olderSound(stereo: stereo, layered: layered)
@@ -160,15 +187,15 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
                     "Touch Path, open the exported folder and press EXIT. Choose “Drum Sample (Family from filename prefix)”, untick Compression, and touch Execute. All the files come in at once, each in its drum family.",
                     "Go to Sound Edit. Choose a Drum Kit like the one you want, or start from a blank one with Initialize Sound in the page menu.",
                     "Go to Menu > Drum Kit > Drumkit. Press a key, and choose its sample from the USR bank. The number and note at the start of each file name say which key it is for.\(layers)",
-                    "Save the Drum Kit to a User location from the page menu."]
+                    "Choose Save Sound from the page menu. \(emptyPlace)"]
         case .workstation:
-            return ["Copy the folder to a USB stick and load the WAV files in Sampling mode.", "Create a Drum Kit, and give each key below its sample.\(layers)"]
+            return ["Copy the folder to a USB stick and load the WAV files in Sampling mode.", "Create a Drum Kit, and give each key below its sample.\(layers)", Self.powerOffWarning]
         default:
             return [copyStep("exported folder"),
                     "Press SOUND, then RECORD to enter Sampling mode. For each file, choose Load Sample from the page menu, then write it as a new Sample.",
                     "Leave Sampling mode, and select a Drum Kit like the one you want.",
                     "Go to the \(isRecent ? "DrumKit > DrumKit" : "DrumKit: Sample Setup") page. Press a key, and choose its sample from the RAM bank. The number and note at the start of each file name say which key it is for.\(layers)",
-                    "Write the Drum Kit to a User location."]
+                    "Write the Drum Kit to an empty User location for Drum Kits. \(dashes)"]
         }
     }
     /// How to import a TX16Wx program, which arrives as a finished Sound.
@@ -177,7 +204,7 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
         return ["Check that the keyboard has system version 1.3 or later. Older versions cannot read this format.",
                 copyStep("exported folder") + " Keep the Samples folder beside the TXPROG file.",
                 importStep("TX Sound (.txprog)", "the TXPROG file"),
-                "Type a name and choose an empty User location. " + compression,
+                "Type a name and choose an empty User location. \(dashes) " + compression,
                 "Play the new Sound on every key and at every strength. This format has not been tried on a real keyboard yet. If something is wrong, export Korg multisamples instead."]
     }
 
@@ -193,8 +220,11 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
                 "Go to Menu > Basic > Oscillator. For each oscillator, choose its multisample by name from the USR bank as the High one, and set Vel SW L->H to 1."]
             + (layered ? ["In Menu > Basic > Velocity/Range, set each oscillator's Velocity Zone to the range listed for its layer."] : [])
             + (stereo ? ["In Menu > Amp > Level/Pan, pan the \(stereoSuffixes[0]) oscillators fully left and the \(stereoSuffixes[1]) oscillators fully right."] : [])
-            + ["Save the Sound to a User location from the page menu."]
+            + ["Save the Sound from the page menu. \(emptyPlace)"]
     }
+    private var dashes: String { "Empty ones are shown as dashes. Anything already in the location you choose is deleted." }
+    /// A Pa5X offers the place of the Sound that editing began with.
+    private var emptyPlace: String { "Touch Browse and choose an empty User location. \(dashes)" }
     private func olderSound(stereo: Bool, layered: Bool) -> [String] {
         // From the Sound chapter of every Pa manual: each oscillator has a High and a Low multisample.
         let assign = "Choose the multisample by name as the High one of oscillator 1, and set Velocity SW L->H to 001."
@@ -202,7 +232,7 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
             + (stereo && layered ? " Left and right sides need separate oscillators too, panned fully left (\(stereoSuffixes[0])) and right (\(stereoSuffixes[1]))." : "")
             + (stereo && !layered ? " Do the same for the right side (\(stereoSuffixes[1])) on oscillator 2, and pan the two fully left and right." : "")
         return ["Leave Sampling mode, and start a new Sound" + (isRecent ? " with Initialize Sound in the page menu" : "") + ". Set Oscillators Count to the number of oscillators you need.",
-                "Go to the Sound's Basic > OSC page and choose the RAM bank. \(assign) Then write the Sound."]
+                "Go to the Sound's Basic > OSC page and choose the RAM bank. \(assign) Then write the Sound to an empty User location. \(dashes)"]
     }
 }
 
@@ -248,9 +278,10 @@ public enum DrumFamily: String, CaseIterable, Sendable {
 }
 
 public extension Style {
-    /// What File > Export This Chord Variation writes, and the steps that go with it.
-    func partExport(_ part: PartID, for model: KeyboardModel) throws -> (data: Data, steps: [String]) {
-        (try singleMIDI(part, for: model).data(), model.singleSteps(part))
+    /// What File > Export This Chord Variation writes, the steps that go with it, and what goes wrong without them.
+    func partExport(_ part: PartID, for model: KeyboardModel) throws -> (data: Data, steps: [String], warning: String?) {
+        let types = tracks(of: [part]) { $0.trackType != nil }.map { "\($0.title) to \(parts[part]!.tracks[$0.rawValue].trackType!)" }
+        return (try singleMIDI(part, for: model).data(), model.singleSteps(part, trackTypes: types), guitarNote([part]))
     }
     /// One chord variation as a file of its own. Where the keyboard takes volumes from it, each track that plays starts with its volume.
     func singleMIDI(_ part: PartID, for model: KeyboardModel) throws -> MIDIFile {

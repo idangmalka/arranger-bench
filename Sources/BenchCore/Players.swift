@@ -162,9 +162,10 @@ public final class StylePlayer: @unchecked Sendable {
     }
 
     private func start(_ style: Style, _ part: PartID, _ muted: Set<Int>, _ click: Bool) throws {
-        // RX noises would be wrong notes on the Mac's instruments. Without them here, no later step can play one.
+        // RX noises and guitar commands would be wrong notes on the Mac's instruments. Without them here, no later step can play one.
+        // Of two hits on one key at one moment one is enough: stopping a key once must be sure to silence it.
         var style = style
-        for t in StyleTrack.allCases { style.parts[part]?.tracks[t.rawValue].notes.removeAll(where: \.isNoise) }
+        for t in StyleTrack.allCases { if let d = style.parts[part]?.tracks[t.rawValue] { style.parts[part]!.tracks[t.rawValue].notes = Style.tidied(d.notes.filter(d.isHeard)) } }
         guard let cv = style.parts[part] else { return }
         try prepare()
         let resume = progress ?? 0

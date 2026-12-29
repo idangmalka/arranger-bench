@@ -208,7 +208,9 @@ final class StyleReviewTests: XCTestCase {
         s.parts[v]!.tracks[1].notes = [90, 127, 80].map { StyleNote(tick: 0, length: 100, key: 36, velocity: $0) }
         s.fileNotes = ["Set the Track Type to Drum: Acc 5."]
         XCTAssertTrue(s.sheet(for: .pa700).contains("FROM THE ORIGINAL FILE\n- Set the Track Type"))
-        XCTAssertTrue(s.exportNotes(for: .pa700).contains { $0.hasPrefix("2 doubled notes") && $0.contains("Drum.") })
+        // Korg's styles hold such notes and play them all, so all three stay, and the text file says how to thin them out.
+        XCTAssertFalse(s.exportNotes(for: .pa700).contains { $0.contains("doubled") }); XCTAssertTrue(s.sheet(for: .pa700).contains("Duplicate Notes"))
+        XCTAssertEqual(try Style.read(s.midi().data(), name: "x").style.parts[v]!.tracks[1].notes.map(\.velocity).sorted(), [80, 90, 127])
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).abench"); defer { try? FileManager.default.removeItem(at: url) }
         try Project(banks: [], style: s, model: .pa700).save(to: url)
         XCTAssertEqual(try Project.open(url).project.style.fileNotes, s.fileNotes)

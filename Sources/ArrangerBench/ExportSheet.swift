@@ -174,6 +174,10 @@ struct SamplePlan: Sendable {
     }
 }
 
+extension KorgStyleWriter.Output {
+    var files: [(path: String, data: Data)] { [("\(SamplePlan.clean(name)).SET/\(path)", bank)] }
+}
+
 extension Style {
     /// The sections an export will hold, in the words used on screen: "Variation 1 (3 chord variations), Break".
     var exportedSections: [String] {
@@ -191,6 +195,9 @@ struct ExportSheet: View {
     @State private var plan: Result<SamplePlan, Error>?
     @State private var showsContents = false
     @State private var showsSteps = false
+    /// Off, the style goes out as a MIDI file. Only a style from a .STY bank has the choice.
+    @State var asBank = false
+    @State private var bank: Result<KorgStyleWriter.Output, Error>?
 
     private var target: KeyboardModel { kind == .style && !model.keyboard.isPa ? .pa5x : model.keyboard }
     /// The chosen format, or the usual one where this keyboard cannot read it. The choice itself is kept.
@@ -204,6 +211,9 @@ struct ExportSheet: View {
             Form {
                 Picker("Keyboard", selection: Binding(get: { target }, set: { model.choose($0) })) {
                     ForEach(KeyboardModel.allCases.filter { kind == .samples || $0.isPa }) { Text($0.rawValue).tag($0) }
+                }
+                if kind == .style, model.style.korg != nil {
+                    Picker("Format", selection: $asBank) { Text("MIDI file").tag(false); Text("Korg style bank, experimental").tag(true) }
                 }
                 if kind == .samples {
                     Picker("Format", selection: Binding(get: { active }, set: { format = $0 })) { ForEach(SampleFormat.offered(for: target)) { Text($0.rawValue).tag($0) } }
@@ -225,10 +235,11 @@ struct ExportSheet: View {
             }
         }
         .padding(20).frame(width: 560)
-        .task(id: "\(target.rawValue)\(active.rawValue)\(everything)") { await prepare() }
+        .task(id: "\(target.rawValue)\(active.rawValue)\(everything)\(asBank)") { await prepare() }
     }
 
     private var ready: Bool {
+        if asBank { return (try? bank?.get())?.isReady == true }
         if kind == .style { return !model.style.exportedParts.isEmpty }
         if case .success = plan { return true }
         return false
@@ -241,7 +252,7 @@ struct ExportSheet: View {
 
     /// Problems first, then one line on what is written. The rest opens on request.
     @ViewBuilder private var details: some View {
-        if kind == .samples, plan == nil {
+        if asBank { bankDetails } else if kind == .samples, plan == nil {
             ProgressView("Preparing…").controlSize(.small)
         } else if case .failure(let e) = plan, kind == .samples {
             Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -255,7 +266,16 @@ struct ExportSheet: View {
                 Text("1 MIDI file and a text file: \(model.style.exportedSections.joined(separator: ", ")). Any other section already in the style on the keyboard stays as it is.").fixedSize(horizontal: false, vertical: true)
             }
             ForEach(done?.info ?? [], id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
-            let fileNotes = kind == .style ? model.style.fileNotes ?? [] : []
+            let list = kind == .style ? model.checks : [], fileNotes = kind == .style ? model.style.fileNotes ?? [] : []
+            // Guitar tracks are named among the problems above.
+            ForEach([StyleCheck.Group.byHand, .lost], id: \.self) { g in
+                let here = list.filter { $0.kind.group == g }
+                if !here.isEmpty {
+                    Text(g.rawValue).font(.headline).padding(.top, 4)
+                    ForEach(here) { c in (Text(c.title).fontWeight(.medium) + Text("  \(c.advice)").foregroundStyle(.secondary)).fixedSize(horizontal: false, vertical: true) }
+                }
+            }
+            if !list.isEmpty { Text("The text file lists every section and track.").font(.callout).foregroundStyle(.secondary) }
             if !fileNotes.isEmpty {
                 Text("From the original file").font(.headline).padding(.top, 4)
                 ForEach(fileNotes, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
@@ -273,9 +293,27 @@ struct ExportSheet: View {
             }
         }
     }
+    @ViewBuilder private var bankDetails: some View {
+        Label(KorgStyleWriter.warning, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true)
+        switch bank {
+        case nil: ProgressView("Preparing…").controlSize(.small)
+        case .failure(let e): Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+        case .success(let b):
+            ForEach(b.problems, id: \.self) { Label($0, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+            ForEach(b.notes, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+            ForEach(target.styleBankFacts(model.style.korg), id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
+            if b.isReady {
+                Text("A new .SET folder with only this style, and a text file. " + (b.changed.isEmpty ? "Nothing was changed, so it is the original style, byte for byte." : "Everything not changed here stays as it was in the original file."))
+                    .fixedSize(horizontal: false, vertical: true)
+                if !b.changed.isEmpty { DisclosureGroup("Changed", isExpanded: $showsContents) { lines(b.changed) } }
+                DisclosureGroup("On the keyboard", isExpanded: $showsSteps) { lines(steps.enumerated().map { "\($0 + 1). \($1)" }) }
+                Text("The steps appear again after the export, and are saved as a text file beside it.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
     /// Without steps there is no text file, so nothing may be left out here.
     private var most: Int { steps.isEmpty ? .max : 12 }
-    private var steps: [String] { kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
+    private var steps: [String] { asBank ? target.styleBankSteps(file: model.style.korg?.file ?? "") : kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
     private func lines(_ text: [String]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(text.enumerated()), id: \.offset) { Text($0.element).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
@@ -283,6 +321,11 @@ struct ExportSheet: View {
     }
 
     private func prepare() async {
+        if asBank {
+            let s = model.style
+            let r = await Task.detached(priority: .userInitiated) { Result { try KorgStyleWriter.write(s) } }.value
+            if !Task.isCancelled { bank = r }
+        }
         guard kind == .samples else { return }
         plan = nil
         let list = list, format = active, keyboard = target, name = name
@@ -297,7 +340,9 @@ struct ExportSheet: View {
         guard p.runModal() == .OK, let folder = p.url else { return }
         do {
             let written: URL
-            if kind == .style {
+            if asBank, let b = try bank?.get() {
+                written = try Exporter.write(b.files, sheet: KorgStyleWriter.sheet(b, for: model.style, target), into: folder)
+            } else if kind == .style {
                 let s = model.style
                 written = try Exporter.write([("\(SamplePlan.clean(s.name)).mid", s.midi(for: target).data())], sheet: s.sheet(for: target), into: folder)
             } else {
@@ -318,6 +363,8 @@ enum Exporter {
     /// Writes files whose paths share one top-level name. If that name is taken, a number is added, so nothing is replaced.
     static func write(_ files: [(path: String, data: Data)], sheet: String?, into folder: URL) throws -> URL {
         let fm = FileManager.default
+        // Only the first name is checked against what is there, so no path may climb out from under it.
+        guard files.allSatisfy({ f in let p = f.path.split(separator: "/"); return !p.isEmpty && !p.contains { $0 == ".." || $0 == "." } }) else { throw FormatError("A file name in this export is not safe, so nothing was written.") }
         let tops = Set(files.map { $0.path.split(separator: "/").first.map(String.init) ?? $0.path })
         func stem(_ t: String) -> String { (t as NSString).deletingPathExtension }
         func ext(_ t: String) -> String { let e = (t as NSString).pathExtension; return e.isEmpty ? "" : "." + e }
@@ -328,7 +375,7 @@ enum Exporter {
             return (isKorg && !mark.isEmpty ? String(stem(t).prefix(8 - mark.count)) + mark : stem(t) + (mark.isEmpty ? "" : " " + mark)) + ext(t)
         }
         while tops.contains(where: { fm.fileExists(atPath: folder.appendingPathComponent(renamed($0)).path) }) { mark = "\(n)"; n += 1 }
-        var main = folder, made: [URL] = []
+        var main = folder, made: [URL] = [], folders = Set<String>()
         // These names were free, so everything under them is ours. Half an export must not pass for a whole one.
         do {
         for f in files {
@@ -338,7 +385,9 @@ enum Exporter {
             if !made.contains(top) { made.append(top) }
             let u = folder.appendingPathComponent(parts.joined(separator: "/"))
             try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            for i in parts.indices.dropLast() { let d = parts[...i].joined(separator: "/"); if folders.insert(d).inserted { Companion.remove(for: folder.appendingPathComponent(d)) } }
             try f.data.write(to: u, options: .atomic)
+            Companion.remove(for: u)
             main = folder.appendingPathComponent(parts[0])
         }
         if let sheet {
@@ -348,8 +397,9 @@ enum Exporter {
             let text = tops.reduce(sheet) { $0.replacingOccurrences(of: "- \($1)/", with: "- \(renamed($1))/") }
             made.append(u)
             try Data(text.utf8).write(to: u, options: .atomic)
+            Companion.remove(for: u)
         }
-        } catch { for u in made { try? fm.removeItem(at: u) }; throw error }
+        } catch { for u in made { try? fm.removeItem(at: u); Companion.remove(for: u) }; throw error }
         return main
     }
 }

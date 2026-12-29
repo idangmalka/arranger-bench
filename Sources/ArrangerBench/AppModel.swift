@@ -21,7 +21,7 @@ final class AppModel: ObservableObject {
     }
     /// Something only the person can decide. The first button is the default.
     struct Question { var title: String, text: String, buttons: [String]; var destructive: Int? = nil }
-    enum ExportKind: Identifiable { case samples, style; var id: Self { self } }
+    enum ExportKind: Identifiable { case samples, style, testKit; var id: Self { self } }
     private struct Snapshot {
         var banks: [Multisample], bank: Int, selection: Set<UUID>, style: Style, part: PartID, track: StyleTrack
         var workspace: Workspace, revision: Int, name: String
@@ -35,9 +35,16 @@ final class AppModel: ObservableObject {
     // Text still being typed belongs to what is on screen now, so it is applied before anything else is shown.
     @Published var bank = 0 { willSet { if newValue != bank { commitEdits() } } }
     @Published var selection = Set<UUID>() { willSet { if newValue != selection { commitEdits(); if workspace == .samples { library.auditioner.stop() } } } }
+    /// What was added last. Only the first of it is selected, because typing changes every selected sample.
+    @Published private(set) var added = Set<UUID>()
     /// Words that hide the samples without them. Empty shows all.
     @Published var sampleFilter = ""
-    @Published var style = Style.template()
+    @Published var style = Style.template() { didSet { knownChecks = nil } }
+    private var knownChecks: [StyleCheck]?
+    /// What the style on screen says to check. Worked out once for each change, because many views ask.
+    var checks: [StyleCheck] { if let c = knownChecks { return c }; let c = style.checks; knownChecks = c; return c }
+    /// The track whose bank and program numbers are open.
+    @Published var numbersFor: StyleTrack?
     @Published var part = PartID(.variation, 1) { willSet { if newValue != part { commitEdits() } } }
     @Published var track = StyleTrack.drum
     @Published var muted = Set<Int>()
@@ -113,6 +120,7 @@ final class AppModel: ObservableObject {
         library.cacheFile = supportFolder.map(LibraryModel.cacheFile(in:))
         library.onOpen = { [weak self] in self?.open($0, toLibrary: true) }
         library.onAdd = { [weak self] in self?.addFromLibrary($0, $1) }
+        library.onDecision = { [weak self] in self?.objectWillChange.send() }
         library.onMessage = { [weak self] in self?.announce($0, $1, reveal: $2) }
     }
     func choose(_ k: KeyboardModel) { keyboard = k; defaults.set(k.rawValue, forKey: "keyboard") }
@@ -192,6 +200,13 @@ final class AppModel: ObservableObject {
         if n == 0 { return "no samples" }
         if selectedZones.isEmpty, n < current.zones.count { return "the \(n) shown" }
         return n == current.zones.count ? (n == 1 ? "1 sample" : "all \(n) samples") : "\(n) selected"
+    }
+    /// The samples added last, if they are more than one, not selected already, and in the multisample on show.
+    var newIDs: Set<UUID> { let n = added.intersection(current.zones.map(\.id)); return n.count > 1 && n != selection ? n : [] }
+    func selectNew() { let n = newIDs; if !n.isEmpty { sampleFilter = ""; selection = n } }
+    private func selectFirst(of new: [Zone]) {
+        added = Set(new.map(\.id))
+        selection = Set(current.zones.filter { added.contains($0.id) }.prefix(1).map(\.id))
     }
     var hasSamples: Bool { banks.contains { !$0.zones.isEmpty } }
     var isDirty: Bool { revision != savedRevision || keyboard != savedKeyboard && (hasSamples || projectURL != nil || revision > 0) }
@@ -287,11 +302,14 @@ final class AppModel: ObservableObject {
         change(&c)
         editStyle(name, merge: merge.map { "\($0) \(part.marker)" }, refresh: refresh) { $0.parts[part] = c }
     }
-    var undoTitle: String { undoStack.last.map { "Undo \($0.name)" } ?? "Undo" }
+    var undoTitle: String { libraryUndo ?? undoStack.last.map { "Undo \($0.name)" } ?? "Undo" }
     var redoTitle: String { redoStack.last.map { "Redo \($0.name)" } ?? "Redo" }
+    /// In the Library the last decision about a sound comes first.
+    var libraryUndo: String? { workspace == .library ? library.undoTitle : nil }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     func undo() {
+        if libraryUndo != nil { return library.undoDecision() }
         guard !busy else { return }
         let before = revision
         // Text that means nothing changed nothing, so there is only the field to put right.
@@ -337,7 +355,7 @@ final class AppModel: ObservableObject {
         stop(); endWelcome()
         banks = p.banks; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url; projectID = nil
         keptStyle = keepRecovery ? nil : p.style; opened += 1
-        selection = Set(banks[0].zones.prefix(1).map(\.id))
+        selection = Set(banks[0].zones.prefix(1).map(\.id)); added = []
         let parts = p.style.exportedParts
         part = parts.first ?? PartID(.variation, 1); track = firstTrack; muted = []; solo = nil
         // A warning nobody has read yet outlives the project, such as the one that no safety copies can be kept.
@@ -517,6 +535,8 @@ final class AppModel: ObservableObject {
         var korg = KorgFolder(), title = ""
         /// For the Samples workspace.
         var audio: [URL] = [], banks: [URL] = []
+        /// From the headers of the recordings.
+        var facts: [URL: AudioFiles.Facts] = [:]
         var styles: [URL] = [], skipped: [String] = []
         /// The folder of the recordings, which is usually named after the instrument.
         var folder: String?
@@ -560,13 +580,18 @@ final class AppModel: ObservableObject {
         var rest: [URL] = []
         for u in out.korg.other {
             let given = direct.contains(u.standardizedFileURL), t = type(u)
-            if types.contains(t), t != "pcg", t != "pcm" { if given || !used.contains(u.standardizedFileURL.path.lowercased()) { rest.append(u) } } else if given { out.skipped.append("“\(u.lastPathComponent)” is not a supported format.") } else if t == "pcm" { out.skipped.append("“\(u.lastPathComponent)” is not a Korg sample bank.") }
+            if types.contains(t), (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) == 0 { out.skipped.append("“\(u.lastPathComponent)” is empty: the file holds 0 bytes."); continue }
+            if types.contains(t), t != "pcg", t != "pcm" { if given || !used.contains(u.standardizedFileURL.path.lowercased()) { rest.append(u) } } else if t == "pcm" || t == "pcg" && given {
+                out.skipped.append("“\(u.lastPathComponent)” can't be read as a Korg \(t == "pcm" ? "sample" : "Sound") bank. Either it is damaged, or it is another kind of file with the same ending. If it came from the keyboard, copy it from there again.")
+            } else if given { out.skipped.append("“\(u.lastPathComponent)” is not a supported format.") }
         }
         rest = inOrder(rest)
         if rest.count > 2000 { out.skipped.append("\((rest.count - 2000).formatted()) more files were left out. At most 2,000 can be opened at once."); rest = Array(rest.prefix(2000)) }
         out.styles = inOrder(out.korg.styles) + rest.filter { styleTypes.contains(type($0)) && !out.korg.pads.contains($0) } + inOrder(out.korg.pads)
         out.audio = rest.filter { (audioTypes + ["ksf"]).contains(type($0)) }
         out.banks = rest.filter { ["ksc", "kmp", "sf2"].contains(type($0)) }
+        let recordings = out.audio.filter { type($0) != "ksf" }
+        for (u, x) in zip(recordings, parallelMap(recordings) { AudioFiles.facts($0) }) { out.facts[u] = x }
         if urls.count == 1, isFolder(urls[0]) {
             let homes = Set(out.audio.map { $0.deletingLastPathComponent().lastPathComponent })
             out.folder = homes.count == 1 ? homes.first : urls[0].lastPathComponent
@@ -613,8 +638,11 @@ final class AppModel: ObservableObject {
                         entries.append(.init(url: u, index: nil, name: name, isPad: pads.contains(u)))
                     } else if pads.contains(u) || u.pathExtension.lowercased() == "pad" {
                         entries += try KorgSet.padNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element, isPad: true) }
+                    } else if !KorgSet.isContainer(data) {
+                        let isMIDI = ["mid", "midi", "kar"].contains(u.pathExtension.lowercased())
+                        throw FormatError("This is not a \(isMIDI ? "MIDI file" : "style this app can read"). Either it is damaged, or it is another kind of file with the same ending.")
                     } else { entries += try KorgSet.styleNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element) } }
-                } catch { problems.append("\(u.lastPathComponent): \(error.localizedDescription)") }
+                } catch { problems.append(error.naming(u)) }
                 job.step()
             }
             for i in entries.indices { entries[i].sounds = f.korg.sounds }
@@ -645,7 +673,10 @@ final class AppModel: ObservableObject {
                 guard all.indices.contains(i), !all[i].style.parts.isEmpty else {
                     throw FormatError(all.indices.contains(i) ? all[i].notes.first ?? "The style is damaged." : "The file changed on disk.")
                 }
-                return all[i]
+                var x = all[i]
+                // A bank that can't be written back can still be opened and edited.
+                if !e.isPad { x.style.korg = try? KorgStyleSource(bank: data, file: e.url.lastPathComponent, index: i) }
+                return x
             }
             return Result {
                 var x = try read()
@@ -671,13 +702,35 @@ final class AppModel: ObservableObject {
         track = firstTrack; muted = []; solo = nil; workspace = .styles
         keptStyle = s; opened += 1
         let offer = libraryOffer(set), more = set.map { ["The set also holds \($0.bankCount)."] } ?? []
-        if !notes.isEmpty || !aside.isEmpty || offer != nil { announce("Opened “\(s.name)”", keyboard.openingNotes(notes) + aside + more, warning: !notes.isEmpty, action: offer) }
+        let list = checks, line = Style.summary(list), serious = !notes.isEmpty || list.contains { $0.kind.needsALook || $0.kind == .sounds || $0.kind == .unknown }
+        guard serious || line != nil || !aside.isEmpty || offer != nil else { return }
+        let checklist = line == nil ? nil : Notice.Action(title: "Show Checklist") { UserDefaults.standard.set(true, forKey: "showChecklist") }
+        announce("Opened “\(s.name)”", keyboard.openingNotes(notes) + aside + more, summary: line, warning: serious, action: offer ?? checklist)
     }
 
+    /// Longer than this is hardly a sample, so it opens only if the person says so.
+    nonisolated static let longSeconds = 300.0
+    /// The recordings to open, and what to say about the others. Nil if the person thought better of it.
+    private func askAboutLong(_ f: Found) -> (audio: [URL], left: [String])? {
+        let long = f.audio.filter { u in f.facts[u].map { $0.canOpen && $0.seconds > Self.longSeconds } ?? false }
+        guard let first = long.first else { return (f.audio, []) }
+        func minutes(_ u: URL) -> String { "\(Int((f.facts[u]!.seconds / 60).rounded())) minutes long" }
+        let one = long.count == 1, size = ByteCountFormatter.string(fromByteCount: Int64(long.reduce(0) { $0 + f.facts[$1]!.bytes }), countStyle: .memory)
+        let mixed = f.audio.count + f.banks.count > long.count, open = mixed ? "Open All" : "Open Anyway"
+        let title = one ? "“\(first.lastPathComponent)” is \(minutes(first))" : "\(long.count) recordings are longer than \(Int(Self.longSeconds / 60)) minutes"
+        let text = "\(one ? "It" : "Together they") would take about \(size) of memory, and twice that while opening. A Korg keyboard keeps at most about 24 seconds of a sample at 44.1 kHz, so \(one ? "this is" : "these are") best cut into single notes first."
+        switch question(.init(title: title, text: text, buttons: mixed ? ["Leave \(one ? "It" : "Them") Out", open, "Cancel"] : ["Cancel", open])) {
+        case 0 where mixed: return (f.audio.filter { !long.contains($0) }, long.map { "“\($0.lastPathComponent)” was left out, because it is \(minutes($0))." })
+        case 1: return (f.audio, [])
+        default: return nil
+        }
+    }
     private func openSamples(_ f: Found, _ skipped: [String], beside: Bool = false) {
+        guard let (audio, left) = askAboutLong(f) else { return }
+        let skipped = skipped + left, facts = f.facts
         if !beside { workspace = .samples }
-        let files = f.audio.count + f.banks.count, room = openLimit - openBytes, isFirst = !self.hasSamples
-        run("Reading and detecting pitch…", total: files, canStop: true) { Self.load(f.audio, f.banks, room: room, isFirst: isFirst, $0) } then: { [self] r in
+        let files = audio.count + f.banks.count, room = openLimit - openBytes, isFirst = !self.hasSamples
+        run("Reading and detecting pitch…", total: files, canStop: true) { Self.load(audio, f.banks, facts, room: room, isFirst: isFirst, $0) } then: { [self] r in
             var lines = r.warnings + skipped, aside: [String] = []
             let before = current.zones
             var overflow: [Zone] = []
@@ -690,7 +743,7 @@ final class AppModel: ObservableObject {
                 if !r.sets.isEmpty { b = b.filter { !$0.zones.isEmpty || $0.name != Multisample.unnamed } + r.sets }
             }
             if !r.sets.isEmpty { bank = banks.count - r.sets.count } else if !overflow.isEmpty, overflow.count == r.zones.count { bank += 1 }
-            selection = Set(r.sets.isEmpty ? r.zones.map(\.id).filter(Set(current.zones.map(\.id)).contains) : current.zones.prefix(1).map(\.id))
+            selectFirst(of: r.zones + r.sets.flatMap(\.zones))
             if !overflow.isEmpty { aside.append("\(before.isEmpty ? "" : "Your key map was left as it is. ")\(overflow.count) sample\(overflow.count == 1 ? "" : "s") found no free keys and went into “Added Samples”.") }
             let mystery = r.zones.filter { $0.detected == nil && !$0.rootFromFile }
             if !mystery.isEmpty, mystery.count < r.zones.count { lines.append("No clear pitch in \(Self.names(mystery)). Set the root by hand, or use Drum map.") }
@@ -718,7 +771,7 @@ final class AppModel: ObservableObject {
 
     /// Audio open at once, in bytes. What is already open counts.
     var openLimit = 3 << 30
-    nonisolated private static func load(_ audio: [URL], _ bankFiles: [URL], room: Int, isFirst: Bool, _ job: Job) -> (zones: [Zone], sets: [Multisample], warnings: [String], failed: Int) {
+    nonisolated private static func load(_ audio: [URL], _ bankFiles: [URL], _ facts: [URL: AudioFiles.Facts], room: Int, isFirst: Bool, _ job: Job) -> (zones: [Zone], sets: [Multisample], warnings: [String], failed: Int) {
         var warnings: [String] = [], sets: [Multisample] = [], failed = 0, over = 0
         // Checked before decoding: a folder of songs would otherwise fill all memory at once.
         var room = room
@@ -738,10 +791,10 @@ final class AppModel: ObservableObject {
                 default: sets += try SoundFont.read(try Data(contentsOf: u))
                 }
                 room -= sets[n...].reduce(0) { $0 + $1.sampleBytes * 2 }
-            } catch { failed += 1; warnings.append("\(u.lastPathComponent): \(error.localizedDescription)") }
+            } catch { failed += 1; warnings.append(error.naming(u)) }
         }
         var fits: [URL] = []
-        for u in audio { let n = AudioFiles.decodedBytes(u); if n <= room { room -= n; fits.append(u) } else { over += 1; job.step() } }
+        for u in audio { let n = facts[u]?.bytes ?? AudioFiles.decodedBytes(u); if n <= room { room -= n; fits.append(u) } else { over += 1; job.step() } }
         if over > 0 { warnings.append("\(over) file\(over == 1 ? " was" : "s were") left out, because more than 3 GB of audio\(isFirst ? "" : ", with what is already open,") is too much to have open at once.") }
         let results = parallelMap(fits) { u -> Result<Zone, Error> in
             Result {
@@ -754,7 +807,11 @@ final class AppModel: ObservableObject {
             }
         }
         var zones: [Zone] = []
-        for r in results { switch r { case .success(let z): zones.append(z); case .failure(let e): failed += 1; warnings.append(e.localizedDescription) } }
+        for (u, r) in zip(fits, results) { switch r { case .success(let z): zones.append(z); case .failure(let e): failed += 1; warnings.append(e.naming(u)) } }
+        for (u, r) in zip(fits, results) {
+            guard let n = facts[u]?.channels, n > 2, case .success = r else { continue }
+            warnings.append("“\(u.lastPathComponent)” has \(n) channels. Only the first two were opened, as left and right. To use others, save them as mono or stereo files first.")
+        }
         return (zones, Korg.joinStereo(sets.filter { !$0.zones.isEmpty }), warnings, failed + over)
     }
 
@@ -896,7 +953,9 @@ final class AppModel: ObservableObject {
             return
         }
         if velocity > 0 { heldKeys.insert(key) } else { heldKeys.remove(key) }
-        if !isSilent { stylePlayer.live(key, velocity: velocity, track: from.track, program: cv?.tracks[from.track.rawValue].program) }
+        // A key that is a strumming command sounds as a wrong low note on the Mac.
+        let commands = cv?.tracks[from.track.rawValue].isGuitar == true && !GuitarMode.melody.contains(key)
+        if !isSilent, !commands { stylePlayer.live(key, velocity: velocity, track: from.track, program: cv?.tracks[from.track.rawValue].program) }
         guard recording else { return }
         if velocity == 0 { return finishNote(key) }
         guard let cv, let p = stylePlayer.progress else { return }
@@ -934,6 +993,7 @@ final class AppModel: ObservableObject {
     }
 
     var canExport: Bool { switch workspace { case .library: false; case .samples: hasSamples; case .styles: !style.exportedParts.isEmpty } }
+    func showTestKit() { guard !busy, export == nil else { return }; commitEdits(); export = .testKit }
     func showExport() { guard !busy, canExport else { return }; commitEdits(); export = workspace == .samples ? .samples : .style }
     /// Writes the chord variation on screen as a MIDI file of its own.
     func exportPart() {
@@ -948,8 +1008,9 @@ final class AppModel: ObservableObject {
         do {
             let x = try style.partExport(part, for: keyboard)
             try x.data.write(to: u, options: .atomic)
+            Companion.remove(for: u)
             let lost = late == 0 ? [] : ["\(late) note\(late == 1 ? "" : "s") past the last bar \(late == 1 ? "was" : "were") left out."]
-            announce("Exported “\(u.lastPathComponent)”", lost + x.steps.enumerated().map { "\($0 + 1). \($1)" }, reveal: u, warning: late > 0)
+            announce("Exported “\(u.lastPathComponent)”", lost + x.steps.enumerated().map { "\($0 + 1). \($1)" }, summary: x.warning, reveal: u, warning: late > 0 || x.warning != nil)
         } catch { fail("Export failed", error) }
     }
     /// Asks where to write one chord variation. Tests put their answer here.
@@ -967,7 +1028,16 @@ final class AppModel: ObservableObject {
         guard let i = all.firstIndex(of: PartID(part.element, part.number)), all.indices.contains(i + by) else { return }
         select(PartID(all[i + by].element, all[i + by].number, min(part.cv, all[i + by].element.chordVariations)))
     }
+    /// The current track holds Guitar Mode commands. Each key is a command of its own, so transposing would mix them up.
+    var isGuitarTrack: Bool { cv?.tracks[track.rawValue].isGuitar == true }
+    /// The same, here or in any section. The track carries no mark where it is empty.
+    func holdsCommands(everywhere: Bool) -> Bool { everywhere ? style.parts.values.contains { $0.tracks[track.rawValue].isGuitar } : isGuitarTrack }
+    /// Moves the notes that stay on the keyboard. Sections with commands stay as they are.
+    func shiftTrack(_ by: Int, everywhere: Bool) {
+        editTrack("Transpose", everywhere: everywhere, commands: false) { for i in $0.indices where (0...127).contains($0[i].key + by) { $0[i].key += by } }
+    }
     func transposeTrack(_ by: Int) {
+        guard !isGuitarTrack else { return }
         editTrack("Transpose", everywhere: false) { n in
             // All or nothing, so that the notes keep their distances.
             if n.allSatisfy({ (0...127).contains($0.key + by) }) { for i in n.indices { n[i].key += by } }
@@ -1074,7 +1144,7 @@ final class AppModel: ObservableObject {
             b += new
         }
         editBanks("Add from Library") { $0 = b }
-        bank = at; selection = Set(zones.map(\.id)).intersection(current.zones.map(\.id)); workspace = .samples
+        bank = at; selectFirst(of: zones); workspace = .samples
         let mystery = maps != nil || request.place == .newDrumKit ? [] : zones.filter { $0.detected == nil && !$0.rootFromFile }
         if !mystery.isEmpty, mystery.count < zones.count { lines.append("No clear pitch in \(Self.names(mystery)). Set the root by hand, or use Drum Map.") }
         if !lines.isEmpty { announce("Added \(many(zones.count, "recording"))", lines, warning: true) }
@@ -1083,8 +1153,8 @@ final class AppModel: ObservableObject {
     // MARK: News
 
     /// News that must not interrupt. News with nothing to show in Finder counts as a warning unless told otherwise.
-    func announce(_ title: String, _ lines: [String] = [], reveal: URL? = nil, warning: Bool? = nil, action: Notice.Action? = nil) {
-        var n = Notice(title: title, lines: lines, reveal: reveal, warning: warning, action: action)
+    func announce(_ title: String, _ lines: [String] = [], summary: String? = nil, reveal: URL? = nil, warning: Bool? = nil, action: Notice.Action? = nil) {
+        var n = Notice(title: title, lines: lines, summary: summary, reveal: reveal, warning: warning, action: action)
         // Without this, news of a second file would wipe out the warnings about the first.
         if var old = notice {
             n.earlier = old.earlier
@@ -1119,7 +1189,7 @@ final class AppModel: ObservableObject {
         notice = n
     }
     func fail(_ title: String, _ error: Error) { announce(title, [error.localizedDescription], warning: true) }
-    private func speak(_ n: Notice) { if !isTest { AccessibilityNotification.Announcement(([n.title] + n.lines.prefix(1)).joined(separator: ". ")).post() } }
+    private func speak(_ n: Notice) { if !isTest { AccessibilityNotification.Announcement(([n.title] + (n.summary.map { [$0] } ?? Array(n.lines.prefix(1)))).joined(separator: ". ")).post() } }
 }
 
 private final class Slots<R>: @unchecked Sendable {

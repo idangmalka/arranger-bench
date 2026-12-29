@@ -428,7 +428,7 @@ final class StyleTests: XCTestCase {
         cv.tracks[3].notes = [StyleNote(tick: 0, length: 960, key: 60, velocity: 90), StyleNote(tick: 240, length: 240, key: 60, velocity: 80), StyleNote(tick: 240, length: 100, key: 60, velocity: 70)]
         s.parts[PartID(.variation, 1)] = cv
         let n = try Style.read(s.midi().data(), name: "o").style.parts[PartID(.variation, 1)]!.tracks[3].notes
-        XCTAssertEqual(n.map { [$0.tick, $0.length, $0.velocity] }, [[0, 240, 90], [240, 240, 80]])
+        XCTAssertEqual(n.map { [$0.tick, $0.length, $0.velocity] }, [[0, 240, 90], [240, 100, 70], [240, 240, 80]], "Notes that begin together all stay, with their lengths")
     }
     func testEmptySectionsAreNotExported() {
         XCTAssertTrue(Style.template().exportedParts.isEmpty)
@@ -527,21 +527,26 @@ final class PlayerTests: XCTestCase {
         XCTAssertGreaterThan(heard.first, 0.01); XCTAssertGreaterThan(heard.later, 0.01, "should still sound on the third pass")
         XCTAssertLessThan(silent.first, 0.001)
     }
-    /// The import note promises that RX noises are not heard: not from the start, and not when an edit starts the loop again in the middle.
-    func testNoisesAreNotHeard() throws {
-        for noise in [true, false] {
+    /// RX noises and the strumming commands of a guitar track are not heard: not from the start, and not when an edit starts the loop again in the middle.
+    /// All in one run, because each engine made in one process adds to the risk of a crash inside CoreAudio.
+    func testNoisesAndGuitarCommandsAreNotHeard() throws {
+        for silent in [true, false] {
             var s = Style.template(); s.bpm = 240
             var cv = s.parts[PartID(.variation, 1)]!; cv.bars = 2
-            cv.tracks[3].program = 19; cv.tracks[3].notes = [StyleNote(tick: 0, length: 3840, key: 60, velocity: 110, isNoise: noise)]
-            cv.tracks[1].notes = [StyleNote(tick: 0, length: 200, key: 38, velocity: 120, isNoise: noise)]
-            s.parts[PartID(.variation, 1)] = cv
+            cv.tracks[4].program = 19; cv.tracks[4].notes = [StyleNote(tick: 0, length: 3840, key: 36, velocity: 110)]; cv.tracks[4].isGuitar = silent
+            let commands = cv
+            cv.tracks[3].program = 19; cv.tracks[3].notes = [StyleNote(tick: 0, length: 3840, key: 60, velocity: 110)]
+            cv.tracks[1].notes = [StyleNote(tick: 0, length: 200, key: 38, velocity: 120)]
+            for t in [1, 3] { cv.tracks[t].notes[0].isNoise = silent }
             let p = StylePlayer(), fmt = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!, buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 512)!
             try p.engine.enableManualRenderingMode(.offline, format: fmt, maximumFrameCount: 512)
             for pass in ["start", "restart"] {
+                // Unmarked, the commands alone can be heard too, so their silence says something.
+                s.parts[PartID(.variation, 1)] = !silent && pass == "start" ? commands : cv
                 let e = expectation(description: "on"); p.play(s, part: PartID(.variation, 1)) { XCTAssertNil($0); e.fulfill() }; wait(for: [e], timeout: 10)
                 var top: Float = 0
                 for _ in 0..<40 { _ = try p.engine.renderOffline(512, to: buf); for k in 0..<Int(buf.frameLength) { top = max(top, abs(buf.floatChannelData![0][k])) } }
-                if noise { XCTAssertLessThan(top, 0.001, pass) } else { XCTAssertGreaterThan(top, 0.005, pass) }
+                if silent { XCTAssertLessThan(top, 0.001, pass) } else { XCTAssertGreaterThan(top, 0.005, pass) }
                 Thread.sleep(forTimeInterval: 0.3)
             }
             p.stop()

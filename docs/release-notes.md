@@ -11,12 +11,21 @@ You only need to do this once per version.
 
 - **Open a whole `.KST` or `.SET` folder, or its `PCM` folder.** Every recording is listed, with search, filters, waveforms and listening.
 - **Stereo recordings** are put back together, also across banks.
-- **Compressed recordings** can be heard. The app uses the numbers in the set's `RAM.KMP` when it is there (not yet tried with one from a real keyboard). Otherwise it works the sound out, and marks the ones to check by ear. The answers you choose are remembered.
+- **Compressed recordings** can be heard. The app uses the numbers in the set's `RAM.KMP` when it is there (not yet tried with one from a real keyboard). Otherwise it works the sound out, and marks the ones to check by ear. An uncompressed copy in the same folder settles it. The answers you choose are remembered. The list starts with the most doubtful, Return keeps a sound and goes on, and the best guess can be kept for many at once, with undo. A guess kept without listening stays marked as one. A recording that is not on the list can still be wrong: none of 822 was that could be compared with an uncompressed copy, all from one set, but about 1 in 500 made-up sounds was.
 - **Make a multisample or a drum kit** from the key maps in the set, from a suggested group, or from any selection. Or export everything as WAV files.
+
+## Opening files
+
+- **Only the first new sample is selected**, so typing changes one sample. **Select New** picks all the new ones at once.
+- **Drums and loops** in a new multisample are recognized, and a drum kit is offered instead.
+- **Files that cannot be opened** are named, with the reason. Recordings longer than 5 minutes are asked about first, and a file with more than two channels says that only the first two were opened.
 
 ## Styles and the app
 
 - **Pads** from `.PAD` files open like styles, and sounds are shown by the names in the set's `.PCG` files.
+- **One line instead of a wall of codes** when a Korg style opens. A checklist beside the editor has the details, and the mixer shows the NTT, key range and Track Type of each track.
+- **Guitar Mode tracks** no longer open empty. You see their strumming commands by name, and they are exported. Only the keyboard can play them.
+- **Doubled notes** of a Korg style are no longer merged in the export.
 - **RX noises** of a Korg style are kept and exported. You don't hear them in the preview.
 - **First start:** choose your keyboard once. Exports and their steps follow it.
 - **Messages** appear in a bar and no longer stop your work.
@@ -25,14 +34,17 @@ You only need to do this once per version.
 
 ## Going to the keyboard
 
+- **Help > Try It on Your Keyboard** makes a small test kit for your model: the app's own sounds, a short style for a Pa, and a one-page checklist of what you should see and hear.
+- **USB sticks stay clean:** exports no longer leave hidden “._” files, which a keyboard can show as broken samples.
 - **Pa5X steps are rewritten from its manual:** file types, the Import menu, the USR bank, Compression, the Chord Table, and a FAT32 stick. Older models have their own steps.
 - **One chord variation** now takes its track volumes along to a Pa5X.
 - **Drum kits** keep their velocity layers: every file name says its key and velocity range. For a Pa5X it also says the drum family, so one import brings in a whole folder. Several kits each get a folder of their own.
 - **SoundFont** steps now go as far as a finished Sound.
+- **Experimental:** *Korg style bank* saves a style you opened from a `.STY` bank in that format again, in a new `.SET` folder. Everything you did not change is kept. Changed strumming commands can't be saved, and a guitar does not come along when you copy a section to a place without one. The app says so. Nobody has loaded one on a keyboard yet. Make a backup, and load the one style, not the whole folder. A Pa5X has to convert the folder first, and Korg promises that only for data from a Pa4X.
 - **Experimental:** *Pa5X Sound (TX16Wx)* writes a file that a Pa5X with system 1.3 or later imports as a finished Sound, with key map, velocity layers and stereo. Nobody has tried it on a keyboard yet.
 - The export window names problems first. New checks: loops too short to compress, more than 24 oscillators, velocities at which nothing plays, too many layers on a drum key, and more samples than a Pa1000 or Pa700 can hold.
 
-**Be careful with `.KST` folders:** on a Pa5X, loading a whole `.KST` that holds samples deletes every user sample already in the keyboard. This app never writes such a folder. Its exports are imported, which adds to what is there.
+**Be careful with `.KST` folders:** on a Pa5X, loading a whole `.KST` that holds samples deletes every user sample already in the keyboard. This app never writes a `.KST`. Its exports are imported, which adds to what is there. The one exception is the experimental style bank, from which you load a single style.
 
 ## Not yet proved
 

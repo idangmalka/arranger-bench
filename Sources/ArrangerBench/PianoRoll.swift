@@ -19,7 +19,11 @@ struct PianoRoll: View {
     init(selected: Set<UUID> = []) { _selected = State(initialValue: selected) }
 
     private struct Drag { var ids: Set<UUID>; var resize: Bool; var ticks = 0; var keys = 0; var copy = false }
-    private let rowH: CGFloat = 14, gutter: CGFloat = 74
+    private let rowH: CGFloat = 14
+    /// The names of strumming commands are long.
+    private var gutter: CGFloat { guitar ? 112 : 74 }
+    private var guitar: Bool { model.isGuitarTrack }
+    private func keyName(_ k: Int) -> String { (model.track.isDrums ? GM.drums[k] : guitar ? GuitarMode.name(k) : nil) ?? noteName(k) }
 
     private var cv: ChordVariation { model.cv ?? ChordVariation() }
     private var notes: [StyleNote] { paint ?? stored }
@@ -110,7 +114,7 @@ struct PianoRoll: View {
                     }
                 }.frame(width: 110).accessibilityLabel("Velocity")
                 Button("Delete") { deleteSelected() }
-            } else { Text("Click to add. Shift-drag to select, Option-drag to copy.").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            } else { Text(guitar ? "Strumming commands. Silent here, played by the keyboard's guitar." : "Click to add. Shift-drag to select, Option-drag to copy.").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             Spacer(minLength: 0)
             Toggle(isOn: $showVelocity) { Image(systemName: "chart.bar.fill") }.toggleStyle(.button).help("Show the velocity of each note below the roll").accessibilityLabel("Show velocity")
             Button { view.zoom(1.5, total: Double(length), minSpan: Double(ppq)) } label: { Image(systemName: "minus.magnifyingglass") }.accessibilityLabel("Zoom out")
@@ -122,12 +126,18 @@ struct PianoRoll: View {
         Menu("Track") {
             if model.track.isDrums { Button("Remap Drums…") { remapping = true }.disabled(model.style.keysUsed(by: model.track).isEmpty); Divider() }
             Toggle("Apply to Every Section", isOn: $everywhere)
+            if !model.track.isDrums, model.track != .bass {
+                // A track has one type in the whole style. A MIDI file from a Korg does not say which.
+                Toggle("Guitar Mode Track", isOn: Binding(get: { guitar }, set: { on in let t = model.track.rawValue; model.editStyle("Track Type") { s in for p in s.parts.keys { s.parts[p]!.tracks[t].isGuitar = on } } }))
+            }
             Divider()
             Group {
-                Button("Octave Up") { shift(12) }
-                Button("Octave Down") { shift(-12) }
-                Button("Semitone Up") { shift(1) }
-                Button("Semitone Down") { shift(-1) }
+                Group {
+                    Button("Octave Up") { shift(12) }
+                    Button("Octave Down") { shift(-12) }
+                    Button("Semitone Up") { shift(1) }
+                    Button("Semitone Down") { shift(-1) }
+                }.disabled(model.holdsCommands(everywhere: everywhere))
                 Divider()
                 Button("Louder (+10%)") { scale(1.1) }
                 Button("Softer (−10%)") { scale(0.9) }
@@ -142,7 +152,7 @@ struct PianoRoll: View {
         }.fixedSize()
     }
     private func shift(_ by: Int) {
-        model.editTrack("Transpose", everywhere: everywhere) { for i in $0.indices where (0...127).contains($0[i].key + by) { $0[i].key += by } }
+        model.shiftTrack(by, everywhere: everywhere)
     }
     private func scale(_ by: Double) {
         model.editTrack("Change Loudness", everywhere: everywhere) { for i in $0.indices { $0[i].velocity = min(127, max(1, Int((Double($0[i].velocity) * by).rounded()))) } }
@@ -163,7 +173,7 @@ struct PianoRoll: View {
     private var labels: some View {
         VStack(spacing: 0) {
             ForEach((0...127).reversed(), id: \.self) { k in
-                let drum = model.track.isDrums ? GM.drums[k] : nil
+                let drum = model.track.isDrums ? GM.drums[k] : guitar && (!(96...127).contains(k) || k == 96) ? GuitarMode.name(k) : nil
                 Text(drum ?? (k % 12 == 0 || model.track.isDrums ? noteName(k) : ""))
                     .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.8).padding(.trailing, 5)
                     .frame(width: gutter, height: rowH, alignment: .trailing)
@@ -175,7 +185,7 @@ struct PianoRoll: View {
     }
 
     private func roll(_ w: CGFloat) -> some View {
-        let k = w / view.span, h = rowH * 128, by = dragOffset, landed = notes.map { moved($0, by) }
+        let track = cv.tracks[model.track.rawValue], k = w / view.span, h = rowH * 128, by = dragOffset, landed = notes.map { moved($0, by) }
         let shown = drag?.copy == true ? notes + landed.filter { drag!.ids.contains($0.id) } : landed
         func px(_ t: Int) -> CGFloat { (Double(t) - view.start) * k }
         func rect(_ n: StyleNote) -> CGRect { CGRect(x: px(n.tick), y: y(n.key) + 1, width: max(4, CGFloat(n.length) * k - 1), height: rowH - 2) }
@@ -198,7 +208,9 @@ struct PianoRoll: View {
                     let r = rect(n)
                     guard r.maxX > 0, r.minX < size.width, n.tick < length else { continue }
                     let p = Path(roundedRect: r, cornerRadius: 2.5)
-                    ctx.fill(p, with: .color(.accentColor.opacity(0.65 + 0.35 * Double(n.velocity) / 127)))
+                    // What only the keyboard can play is grey.
+                    ctx.fill(p, with: .color((track.isHeard(n) ? Color.accentColor : .secondary).opacity(0.65 + 0.35 * Double(n.velocity) / 127)))
+                    if guitar, let d = GuitarMode.detail(key: n.key, velocity: n.velocity) { ctx.draw(Text(d).font(.system(size: 10, weight: .medium)), at: CGPoint(x: r.maxX + 3, y: r.midY), anchor: .leading) }
                     if selected.contains(n.id) { ctx.stroke(Path(roundedRect: r, cornerRadius: 2.5), with: .color(.primary), lineWidth: 2) } else { ctx.stroke(p, with: .color(.primary.opacity(0.35)), lineWidth: 0.5) }
                 }
                 if let b = box { ctx.fill(Path(b), with: .color(.accentColor.opacity(0.15))); ctx.stroke(Path(b), with: .color(.accentColor), lineWidth: 1) }
@@ -270,7 +282,7 @@ struct PianoRoll: View {
         VStack {
             ForEach(notes.sorted { ($0.tick, $0.key) < ($1.tick, $1.key) }) { n in
                 let bar = cv.barTicks(ppq), beat = max(1, bar / max(1, cv.beats))
-                Text("\(model.track.isDrums ? GM.drums[n.key] ?? noteName(n.key) : noteName(n.key)), bar \(n.tick / bar + 1), beat \(n.tick % bar / beat + 1)")
+                Text("\(guitar ? GuitarMode.detail(key: n.key, velocity: n.velocity).map { "\(keyName(n.key)), \($0)" } ?? keyName(n.key) : keyName(n.key)), bar \(n.tick / bar + 1), beat \(n.tick % bar / beat + 1)")
                     .accessibilityValue("Velocity \(n.velocity)")
                     .accessibilityAdjustableAction { d in change("Change Pitch", [n.id]) { $0.key = min(127, max(0, $0.key + (d == .increment ? 1 : -1))) } }
                     .accessibilityAction(named: "Louder") { change("Change Velocity", [n.id]) { $0.velocity = min(127, $0.velocity + 10) } }
@@ -364,13 +376,14 @@ struct PianoRoll: View {
         selected = Set(new.map(\.id))
     }
     private func audition(_ k: Int) {
-        guard !model.playing else { return }
+        guard !model.playing, !guitar || GuitarMode.melody.contains(k) else { return }
         model.stylePlayer.audition(k, track: model.track, program: model.cv?.tracks[model.track.rawValue].program)
     }
     /// Shows up to four bars, or the whole section if it is shorter.
     private func fit(_ w: CGFloat) { view = Viewport(start: 0, span: Double(min(length, cv.barTicks(ppq) * 4))) }
     private func reveal(_ sv: ScrollViewProxy) {
-        let keys = notes.map(\.key).sorted()
+        // The commands matter more than the noises above them.
+        let commands = guitar ? notes.map(\.key).filter { (12..<48).contains($0) }.sorted() : [], keys = commands.isEmpty ? notes.map(\.key).sorted() : commands
         let middle = keys.isEmpty ? (model.track.isDrums ? 42 : model.track == .bass ? 40 : 60)
             : keys.last! - keys.first! > 20 ? keys[keys.count / 2] : (keys.first! + keys.last!) / 2
         sv.scrollTo(middle, anchor: .center)
@@ -424,7 +437,7 @@ struct DrumRemapSheet: View {
                         }
                         if let others = merged[u.key] {
                             GridRow {
-                                HStack(spacing: 5) { WarningMark(); Text("Also used by \(Self.names(others)). Hits at the same time become one.") }
+                                HStack(spacing: 5) { WarningMark(); Text("Also used by \(Self.names(others)). Hits at the same time will double.") }
                                     .font(.caption).fixedSize(horizontal: false, vertical: true).gridCellColumns(6)
                             }
                         }

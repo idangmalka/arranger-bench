@@ -293,6 +293,123 @@ private final class KeyWindow: NSWindow {
         d.program = nil; XCTAssertEqual(MixerView.title(.drum, d) { _ in nil }, "Not set")
     }
 
+
+    /// A style as a Korg file gives it: strumming on Acc 1, drums on Acc 2 and settings no MIDI file can carry.
+    private func korg() -> AppModel {
+        let m = filled()
+        m.editStyle("t") { s in
+            for cv in 1...2 {
+                var p = s.parts[PartID(.variation, 1)]!
+                p.tracks[StyleTrack.acc1.rawValue].notes = [StyleNote(tick: 0, length: 100, key: 24, velocity: 90), StyleNote(tick: 480, length: 100, key: 7, velocity: 11), StyleNote(tick: 960, length: 100, key: 60, velocity: 90)]
+                p.tracks[StyleTrack.acc1.rawValue].isGuitar = true
+                p.tracks[StyleTrack.acc2.rawValue].notes = [StyleNote(tick: 0, length: 100, key: 36, velocity: 90)]
+                p.tracks[StyleTrack.acc2.rawValue].isDrumPattern = true
+                p.tracks[0].ntt = 3; p.tracks[0].lowKey = 28; p.tracks[0].highKey = 48
+                p.tracks[0].bankMSB = 121; p.tracks[0].bankLSB = 64; p.tracks[0].program = 5
+                s.parts[PartID(.variation, 1, cv)] = p
+            }
+        }
+        return m
+    }
+    private func checklist(_ on: Bool) { UserDefaults.standard.setVolatileDomain(["showChecklist": on, "showMixer": true], forName: UserDefaults.argumentDomain) }
+    private func frame(_ w: NSWindow, _ found: (Node) -> Bool) -> NSRect? {
+        tree(w).first(where: found).flatMap { ($0.element.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue }
+    }
+
+    func testAKorgStyleOpensWithOneLine() throws {
+        let m = korg(), s = m.style
+        m.show(s, notes: []); m.showsDetails = false
+        let n = try XCTUnwrap(m.notice)
+        XCTAssertEqual(n.summary, "1 of 8 tracks is a guitar track, silent here. 1 of 8 tracks needs the set's own sounds. 3 things to set on the keyboard.")
+        XCTAssertEqual(n.warning, true); XCTAssertEqual(n.action?.title, "Show Checklist")
+        XCTAssertFalse(n.lines.contains { $0.contains("cv1") || $0.contains("Acc 1") }, "\(n.lines)")
+        let w = host(MessageBar(notice: n).environmentObject(m), NSSize(width: 1000, height: 200)); defer { w.close() }
+        XCTAssertTrue(said(w).contains(n.summary!), "the line is on screen without opening anything")
+        // A plain style has nothing to say.
+        m.notice = nil; m.show(filled().style, notes: []); XCTAssertNil(m.notice?.summary)
+    }
+    private func said(_ w: NSWindow) -> [String] {
+        tree(w).flatMap { n in [n.label] + (n.element.responds(to: NSSelectorFromString("accessibilityValue")) ? [n.element.value(forKey: "accessibilityValue") as? String ?? ""] : []) }
+    }
+
+    func testTheChecklistStandsBesideTheEditor() throws {
+        checklist(true); defer { UserDefaults.standard.setVolatileDomain([:], forName: UserDefaults.argumentDomain) }
+        for size in [NSSize(width: 1240, height: 748), NSSize(width: 1000, height: 628)] {
+            let w = host(StylesView().environmentObject(korg()), size); defer { w.close() }
+            let close = try XCTUnwrap(frame(w) { $0.label == "Close checklist" }), roll = try XCTUnwrap(frame(w) { $0.label.hasPrefix("Notes of") }), inside = w.frame
+            XCTAssertLessThanOrEqual(roll.maxX, close.minX, "the panel covers no part of the piano roll")
+            XCTAssertLessThanOrEqual(close.maxX, inside.maxX, "the panel fits the window")
+            XCTAssertGreaterThan(roll.width, 300); XCTAssertGreaterThan(roll.height, 120)
+            for f in tree(w).filter({ Self.controls.contains($0.role) && !["Scroller", "StepperArrow"].contains(where: String(describing: type(of: $0.element)).contains) }) where f.label.isEmpty { XCTFail("\(f.role) has no label") }
+        }
+    }
+    func testAPlaceInTheChecklistOpensItsSection() throws {
+        let m = korg(); m.select(PartID(.fill, 1)); m.track = .drum
+        let w = host(ChecklistPanel(open: [.guitar]).environmentObject(m), NSSize(width: 280, height: 700)); defer { w.close() }
+        let row = try XCTUnwrap(tree(w).first { $0.label == "Variation 1, Chord variations 1, 2: Acc 1" }, tree(w).map(\.label).joined(separator: "|"))
+        _ = row.element.perform(NSSelectorFromString("accessibilityPerformPress")); RunLoop.main.run(until: Date() + 0.2)
+        XCTAssertEqual(m.part, PartID(.variation, 1)); XCTAssertEqual(m.track, .acc1)
+    }
+    func testSectionsAreMarked() {
+        let m = korg(), here = SectionMarks.marking(m.checks) { $0.element == .variation && $0.number == 1 }
+        XCTAssertEqual(here.map(\.kind), [.guitar, .trackType, .ntt, .keyRange]); XCTAssertEqual(SectionMarks.symbols(here), ["guitars.fill", "slider.horizontal.3"])
+        XCTAssertEqual(SectionMarks.marking(m.checks) { $0.element == .variation && $0.number == 2 }.count, 0)
+        checklist(false); defer { UserDefaults.standard.setVolatileDomain([:], forName: UserDefaults.argumentDomain) }
+        let w = host(StylesView().environmentObject(m), NSSize(width: 1240, height: 748)); defer { w.close() }
+        XCTAssertEqual(said(w).filter { $0.hasPrefix("Strumming on Acc 1") }.count, 2, "both chord variations say it")
+        let mark = host(SectionMarks(checks: here), NSSize(width: 80, height: 20)); defer { mark.close() }
+        XCTAssertTrue(said(mark).contains { $0.hasPrefix("Strumming on Acc 1") })
+    }
+    func testTheMixerShowsWhatTheKeyboardNeeds() {
+        let m = korg(), t = m.cv!.tracks
+        XCTAssertEqual(MixerView.settings(t[0]), ["Parallel/No Transpose", "E1 to C3"]); XCTAssertEqual(MixerView.settings(t[StyleTrack.acc1.rawValue]), ["Guitar track"])
+        XCTAssertEqual(MixerView.settings(t[StyleTrack.acc2.rawValue]), ["Drum track"]); XCTAssertEqual(MixerView.settings(TrackData()), [])
+        let w = host(MixerView().environmentObject(m), NSSize(width: 900, height: 260)); defer { w.close() }
+        XCTAssertTrue(said(w).contains("Bass on the keyboard: Parallel/No Transpose, E1 to C3"))
+        XCTAssertFalse(tree(w).contains { $0.role == "AXTextField" && $0.label.contains("Program") }, "raw numbers stay behind the sound")
+        let p = host(SoundNumbers(track: .bass).environmentObject(m), NSSize(width: 260, height: 200)); defer { p.close() }
+        XCTAssertEqual(tree(p).filter { $0.role == "AXTextField" }.map(\.label), ["Bass Bank", "Bass Bank LSB", "Bass Program"])
+    }
+    func testStrummingCommandsAreNamedAndNeverMoved() {
+        let m = korg(); m.track = .acc1
+        let w = host(PianoRoll().environmentObject(m), NSSize(width: 900, height: 400)); defer { w.close() }
+        let all = said(w).joined(separator: "|")
+        for name in ["Full Down, bar", "Chord on G", "Gm7b5, bar"] { XCTAssertTrue(all.contains(name), "\(name): \(all)") }
+        let before = m.cv!.tracks[m.track.rawValue].notes
+        m.transposeTrack(1); XCTAssertEqual(m.cv!.tracks[m.track.rawValue].notes, before)
+        m.track = .bass; let bass = m.cv!.tracks[0].notes[0].key
+        m.transposeTrack(1); XCTAssertEqual(m.cv!.tracks[0].notes[0].key, bass + 1)
+    }
+
+    /// The track is empty and unmarked in most sections of a real guitar style, and Apply to Every Section reaches the others from there.
+    func testStrummingCommandsStayWhenEverySectionMoves() {
+        let m = korg(), empty = PartID(.variation, 2); m.track = .acc1; m.select(empty)
+        let t = m.track.rawValue; m.editStyle("t") { $0.parts[empty] = ChordVariation() }
+        XCTAssertFalse(m.isGuitarTrack); XCTAssertTrue(m.holdsCommands(everywhere: true)); XCTAssertFalse(m.holdsCommands(everywhere: false))
+        func keys() -> [[Int]] { (1...2).map { m.style.parts[PartID(.variation, 1, $0)]!.tracks[t].notes.map(\.key) } }
+        let before = keys()
+        m.shiftTrack(1, everywhere: true); XCTAssertEqual(keys(), before)
+        // Ordinary notes in the other sections still move.
+        m.editTrack("t", everywhere: false) { $0 = [StyleNote(tick: 0, length: 100, key: 60, velocity: 90)] }
+        m.shiftTrack(12, everywhere: true); XCTAssertEqual(keys(), before); XCTAssertEqual(m.cv!.tracks[t].notes.map(\.key), [72])
+        m.track = .bass; m.select(PartID(.variation, 1)); let bass = m.style.parts[PartID(.variation, 1, 2)]!.tracks[0].notes[0].key
+        m.shiftTrack(1, everywhere: true); XCTAssertEqual(m.style.parts[PartID(.variation, 1, 2)]!.tracks[0].notes[0].key, bass + 1)
+    }
+    func testExportingAGuitarPartWarns() throws {
+        let m = korg(), out = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mid"); defer { try? FileManager.default.removeItem(at: out) }
+        m.pickPartURL = { out }; m.workspace = .styles; m.select(PartID(.variation, 1)); m.notice = nil
+        m.editPart("t") { cv in let end = cv.length(480); for t in cv.tracks.indices { cv.tracks[t].notes.removeAll { $0.tick >= end } } }
+        m.exportPart()
+        let n = try XCTUnwrap(m.notice)
+        XCTAssertTrue(n.isWarning); XCTAssertTrue(n.areSteps, "\(n.lines)"); XCTAssertTrue(n.lines.contains { $0.contains("Acc 1 to Guitar, Acc 2 to Drum") })
+        let w = host(MessageBar(notice: n).environmentObject(m), NSSize(width: 1000, height: 200)); defer { w.close() }
+        XCTAssertTrue(said(w).contains { $0.hasPrefix("Acc 1: Set the Track Type to Guitar") }, "the warning is on screen without opening anything")
+    }
+    func testTheChecklistSaysWhichExportHasTheTextFile() {
+        let w = host(ChecklistPanel(open: []).environmentObject(korg()), NSSize(width: 280, height: 700)); defer { w.close() }
+        XCTAssertTrue(said(w).contains("Saved as a text file when you export the whole style.")); XCTAssertFalse(said(w).contains { $0.contains("every export") })
+    }
+
     /// `BENCH_SHOTS=<folder>` draws the screens to look at.
     func testDrawScreens() throws {
         guard let dir = ProcessInfo.processInfo.environment["BENCH_SHOTS"] else { throw XCTSkip("needs BENCH_SHOTS") }
@@ -320,6 +437,13 @@ private final class KeyWindow: NSWindow {
         try shot("roll-chosen", PianoRoll(selected: Set(roll.cv!.tracks[1].notes[2..<6].map(\.id))).environmentObject(roll), NSSize(width: 900, height: 400))
         roll.track = .bass; roll.muted = [0]; roll.solo = 1
         try shot("mixer-on", MixerView().environmentObject(roll), NSSize(width: 900, height: 240))
+        for dark in [false, true] { try shot("checklist-open-\(dark ? "dark" : "light")", ChecklistPanel(open: [.guitar, .ntt, .trackType]).environmentObject(korg()), NSSize(width: 280, height: 700), dark: dark) }
+        for (tag, width, dark) in [("light", 1240.0, false), ("dark", 1240, true), ("small", 1000, false)] {
+            let m = korg(), u = FileManager.default.temporaryDirectory.appendingPathComponent("Modern Pop V1cv1.mid"); defer { try? FileManager.default.removeItem(at: u) }
+            m.workspace = .styles; m.pickPartURL = { u }; m.notice = nil; m.exportPart(); m.showsDetails = true
+            try shot("exported-part-\(tag)", MessageBar(notice: XCTUnwrap(m.notice)).environmentObject(m), NSSize(width: width, height: 260), dark: dark)
+        }
+        try shot("sound-numbers", SoundNumbers(track: .bass).environmentObject(korg()), NSSize(width: 280, height: 200))
         let one = filled(); one.banks.removeLast()
         try shot("samples-one", SamplesView().environmentObject(one))
         try shot("samples-empty", SamplesView().environmentObject(AppModel()))

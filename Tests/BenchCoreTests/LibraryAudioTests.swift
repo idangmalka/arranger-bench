@@ -1,6 +1,10 @@
 import XCTest
 @testable import BenchCore
 
+private extension LibraryAudio {
+    func prepare(_ rows: [Recording], _ progress: @escaping @Sendable (Int, [SampleRef: KorgCompression.Certainty]) -> Void) async throws { try await prepare(rows, progress: { progress($0.done, $0.found.mapValues(\.certainty)) }) }
+}
+
 /// Banks made on the spot from made-up sounds.
 final class LibraryAudioTests: XCTestCase {
     private typealias Pair = KorgKeyMap.Coefficients
@@ -161,6 +165,127 @@ final class LibraryAudioTests: XCTestCase {
         XCTAssertTrue(answers.allSatisfy { $0.zone.channels[1] == pair.zone.channels[1] })
     }
 
+    func testOneCompressedSideHelpsTheOther() async throws {
+        // Two sides alike, both compressed. Silence at its end proves the right one of the first pair. In the second one it is right but unsure.
+        func like(_ seed: Int, _ hiss: Double, _ frames: Int) -> [Double] { var g = FakeKorg.Random(seed); return Self.unsure.prefix(frames).map { ($0 * 0.8 + hiss * (g.next() - 0.5)).rounded() } }
+        let x = Self.unsure, l = try await library([[S(name: "Hit L", codes: FakeKorg.encode(x)), S(name: "Hit R", codes: FakeKorg.encode(like(23, 1500, 2200) + [Double](repeating: 0, count: 1500))), S(name: "Hit too R", codes: FakeKorg.encode(like(23, 1500, 2200)))]])
+        let all = audio(l), alone = try await all.clip(recording(l, 0)), other = try await all.clip(recording(l, 1)), pair = recording(l, 0, 1), both = try await all.clip(pair)
+        XCTAssertEqual(alone.certainty, .check); XCTAssertEqual(other.certainty, .proved); XCTAssertLessThan(FakeKorg.quality(x, alone.zone.channels[0]), 20)
+        XCTAssertGreaterThan(FakeKorg.quality(x, both.zone.channels[0]), 20); XCTAssertEqual(both.certainty, .check, "It keeps the mark")
+        XCTAssertGreaterThan(alone.standing!.doubt, 0.1); XCTAssertEqual(both.standing!.doubt, alone.standing!.doubt / 2, accuracy: 1e-9)
+        XCTAssertEqual(both.zone.channels[1], other.zone.channels[0])
+        // A side chosen by ear is sure enough to help. One that was kept without listening is not, and nor is one that nobody has kept.
+        let second = recording(l, 0, 2), right = recording(l, 2)
+        let before = try await all.clip(right)
+        XCTAssertEqual(before.certainty, .check); XCTAssertGreaterThan(FakeKorg.quality(like(23, 1500, 2200), before.zone.channels[0]), 20)
+        for (keep, helps) in [(nil, false), (false, false), (true, true)] as [(Bool?, Bool)] {
+            let all = audio(l)
+            if let keep { _ = await all.accept([right], byEar: keep) }
+            let c = try await all.clip(second), left = c.zone.channels[0], now = await all.standing([second])[second.left]
+            XCTAssertEqual(FakeKorg.quality(x, left) > 20, helps, "\(String(describing: keep))"); XCTAssertEqual(left == alone.zone.channels[0], !helps)
+            XCTAssertEqual(now?.certainty, .check); XCTAssertEqual(now!.doubt, alone.standing!.doubt / (helps ? 2 : 1), accuracy: 1e-9)
+        }
+    }
+
+    func testAKeptGuessGivesWayToProof() async throws {
+        let x = Self.unsure, codes = FakeKorg.encode(x), alone = try await library([[S(name: "Hit One", codes: codes)]]), both = try await library([[S(name: "Hit One", codes: codes)], [S(name: "Hit One", plain: x)]])
+        let first = audio(alone, cache: true), r = recording(alone, 0), guess = try await first.clip(r)
+        _ = await first.accept([r], byEar: false)
+        // The copy proves the numbers, from then on also in the folder without it, without a new search.
+        for l in [both, alone] {
+            let a = audio(l, cache: true), c = try await a.clip(recording(l, 0))
+            try await a.prepare([recording(l, 0)]) { _, _ in }
+            XCTAssertEqual(c.standing, .init(.proved)); XCTAssertGreaterThan(FakeKorg.quality(x, c.zone.channels[0]), 30)
+        }
+        // What was chosen by ear stays, whatever the copy says.
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("cache"))
+        let heard = audio(alone, cache: true); _ = await heard.accept([r], byEar: true)
+        let c = try await audio(both, cache: true).clip(recording(both, 0))
+        XCTAssertEqual(c.standing, .init(.recovered, pick: .byEar)); XCTAssertEqual(c.zone.channels, guess.zone.channels)
+    }
+
+    func testAKeptGuessGivesWayToTheKeyMapAndABetterSearch() async throws {
+        let x = Self.unsure, codes = FakeKorg.encode(x), l = try await library([[S(name: "Hit", codes: codes, id: 7)]]), r = recording(l, 0), cache = dir.appendingPathComponent("cache/numbers.plist")
+        _ = await audio(l, cache: true).accept([r], byEar: false)
+        // A Pa5X key map that is too small to check: what fits one of the other answers makes that the best guess.
+        var map = KorgKeyMap(layout: .pa5x)
+        map.samples = [.init(id: 7, name: "", root: 60, rate: 44100, compressed: true, coefficients: FakeKorg.numbers(x))]
+        let c = try await audio(l, map, cache: true).clip(r)
+        XCTAssertGreaterThan(FakeKorg.quality(x, c.zone.channels[0]), 20); XCTAssertEqual(c.certainty, .check); XCTAssertNil(c.standing?.pick)
+        // A later version finds the answer by itself.
+        var saved = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: cache), format: nil) as? [String: Any]), all = saved["solutions"] as! [String: [String: Any]]
+        for h in all.keys { all[h]!["doubt"] = 0.0; all[h]!["certainty"] = KorgCompression.Certainty.recovered.rawValue; all[h]!["coefficients"] = ["c0": FakeKorg.numbers(x).c0, "c1": FakeKorg.numbers(x).c1] }
+        saved["solutions"] = all
+        try PropertyListSerialization.data(fromPropertyList: saved, format: .binary, options: 0).write(to: cache)
+        let better = try await audio(l, cache: true).clip(r)
+        XCTAssertEqual(better.standing, .init(.recovered)); XCTAssertGreaterThan(FakeKorg.quality(x, better.zone.channels[0]), 20)
+    }
+
+    func testAnUndoLeavesWhatIsOnOffer() async throws {
+        let l = try await library([[S(name: "Hit", codes: FakeKorg.encode(Self.unsure)), S(name: "Hit 2", codes: FakeKorg.encode(Self.burst(31)))]]), all = audio(l, cache: true), r = recording(l, 0)
+        let kept = await all.accept([recording(l, 1)], byEar: false), offered = try await all.answers(r)
+        await all.undo(kept); await all.choose(1, for: r)
+        let c = try await all.clip(r)
+        XCTAssertEqual(c.standing, .init(.recovered, pick: .byEar)); XCTAssertEqual(c.zone.channels, offered[1].zone.channels)
+    }
+
+    func testAnUncompressedCopySettlesIt() async throws {
+        let x = Self.unsure, codes = FakeKorg.encode(x)
+        func folder(_ others: [S]) async throws -> (LibraryAudio, Recording) { let l = try await library([[S(name: "Hit One", codes: codes)], others]); return (audio(l), recording(l, 0)) }
+        // Named in another way, at half the level and two frames longer.
+        let (all, r) = try await folder([S(name: "hit one ", plain: x.map { ($0 / 2).rounded() } + [0, 0])]), clip = try await all.clip(r)
+        XCTAssertEqual(clip.certainty, .proved); XCTAssertGreaterThan(FakeKorg.quality(x, clip.zone.channels[0]), 20)
+        // One name for two sounds, one sound at another rate, or upside down, proves nothing.
+        for other in [S(name: "Hit One", plain: Self.burst(77)), S(name: "Hit One", plain: x, rate: 48000), S(name: "Hit One", plain: x.map { -$0 })] {
+            let (all, r) = try await folder([other]), clip = try await all.clip(r)
+            XCTAssertEqual(clip.certainty, .check)
+        }
+        // It also helps when only the compressed one was there on an earlier visit.
+        let alone = try await library([[S(name: "Hit One", codes: codes)]]), both = try await library([[S(name: "Hit One", codes: codes)], [S(name: "Hit One", plain: x)]])
+        try await audio(alone, cache: true).prepare([recording(alone, 0)]) { _, _ in }
+        let found = try await audio(both, cache: true).clip(recording(both, 0))
+        XCTAssertEqual(found.certainty, .proved)
+    }
+
+    func testTheBestGuessCanBeKeptAndTakenBack() async throws {
+        let s = [23, 31].map { S(name: "H\($0)", codes: FakeKorg.encode(Self.burst($0))) } + [S(name: "Sure", codes: FakeKorg.encode(Self.sure))], l = try await library([s]), all = audio(l, cache: true)
+        // Left and right, and one that needs nothing.
+        let pair = recording(l, 0, 1), sure = recording(l, 2), before = try await all.clip(pair), other = try await all.clip(sure)
+        XCTAssertEqual(before.certainty, .check); XCTAssertGreaterThan(before.standing!.doubt, 0); XCTAssertEqual(other.standing, .init(.recovered))
+        func now(_ a: LibraryAudio, _ i: Int) async throws -> LibraryAudio.Standing? { try await a.clip(recording(l, i)).standing }
+        let undo = await all.accept([pair, sure], byEar: false)
+        for a in [all, audio(l, cache: true)] {
+            for i in 0..<2 { let s = try await now(a, i); XCTAssertEqual(s?.certainty, .recovered); XCTAssertEqual(s?.pick, .unheard) }
+            let clip = try await a.clip(pair), s = try await now(a, 2)
+            XCTAssertEqual(clip.zone.channels, before.zone.channels); XCTAssertNil(s?.pick)
+        }
+        // By ear on top of that, then back step by step, on the disk too.
+        _ = try await all.answers(recording(l, 0)); let second = await all.choose(1, for: recording(l, 0))
+        var top = try await now(audio(l, cache: true), 0)
+        XCTAssertEqual(top?.pick, .byEar)
+        await all.undo(second); top = try await now(audio(l, cache: true), 0); XCTAssertEqual(top?.pick, .unheard)
+        await all.undo(undo)
+        for a in [all, audio(l, cache: true)] { for i in 0..<2 { let s = try await now(a, i); XCTAssertEqual(s?.certainty, .check); XCTAssertNil(s?.pick) } }
+        // Taken back while another one is being saved.
+        let first = await all.accept([recording(l, 0)], byEar: true)
+        async let next = all.accept([recording(l, 1)], byEar: true)
+        await all.undo(first); _ = await next
+        for (i, c) in [(0, KorgCompression.Certainty.check), (1, .recovered)] { for a in [all, audio(l, cache: true)] { let s = try await now(a, i); XCTAssertEqual(s?.certainty, c) } }
+    }
+
+    func testWhatIsWantedGoesFirst() async throws {
+        let n = 500, s = (0..<n).map { S(name: "P\($0)", codes: FakeKorg.encode(Self.burst(400 + $0, 2100))) }, l = try await library([Array(s[..<250]), Array(s[250...])]), all = audio(l), rows = (0..<n).map { recording(l, $0 % 250, bank: $0 / 250) }
+        final class Reports: @unchecked Sendable { private let lock = NSLock(); private var all: [LibraryAudio.Progress] = []; func add(_ p: LibraryAudio.Progress) { lock.withLock { all.append(p) } }; var list: [LibraryAudio.Progress] { lock.withLock { all } } }
+        let told = Reports(), last = rows.suffix(3).map(\.left)
+        await all.prefer(last)
+        let job = Task { try await all.prepare(rows, progress: { told.add($0) }) }
+        // As many as there are cores run side by side, so not every early one is done first.
+        while told.list.allSatisfy({ $0.done < 80 }) { try await Task.sleep(for: .milliseconds(2)) }
+        job.cancel(); _ = try? await job.value
+        let first = told.list.first { $0.done >= 80 }!
+        XCTAssertLessThan(first.done, n - 20); XCTAssertTrue(last.allSatisfy { first.found[$0] != nil }); XCTAssertEqual(first.share, Double(first.done) / Double(n), accuracy: 0.001, "they are all as long")
+    }
+
     func testTheChoiceByEarStays() async throws {
         let x = Self.unsure, l = try await library([[S(name: "Hit", codes: FakeKorg.encode(x)), S(name: "Hit 2", codes: FakeKorg.encode(Self.burst(31)))]]), r = recording(l, 0), all = audio(l, cache: true)
         let before = try await all.answers(r), clip = try await all.clip(r)
@@ -254,10 +379,10 @@ final class LibraryAudioTests: XCTestCase {
     }
 
     func testStopsCleanly() async throws {
-        let s = (0..<40).map { S(name: "P\($0)", codes: FakeKorg.encode(Self.burst(300 + $0, 9000))) }
+        let s = (0..<240).map { S(name: "P\($0)", codes: FakeKorg.encode(Self.burst(300 + $0, 9000))) }
         let l = try await library([s]), all = audio(l, cache: true)
-        let job = Task { try await all.prepare((0..<40).map { recording(l, $0) }) { _, _ in } }
-        try await Task.sleep(for: .milliseconds(300))
+        let job = Task { try await all.prepare((0..<240).map { recording(l, $0) }) { _, _ in } }
+        try await Task.sleep(for: .milliseconds(30))
         let start = Date()
         job.cancel()
         do { try await job.value; XCTFail("It was cancelled") } catch { XCTAssertTrue(error is CancellationError) }
@@ -292,7 +417,7 @@ final class LibraryAudioTests: XCTestCase {
         try await work
         let count = Dictionary(grouping: log.state.found.values) { $0 }.mapValues(\.count)
         print(String(format: "BANKS all %d rows in %.0f s, first sound meanwhile: median %.0f ms, slowest %.0f ms", log.state.done, -t.timeIntervalSinceNow, busy.sorted()[25], busy.max()!))
-        print("BANKS compressed \(packed.count): proved \(count[.proved] ?? 0) recovered \(count[.recovered] ?? 0) check \(count[.check] ?? 0)")
-        XCTAssertEqual(log.state.done, rows.count); XCTAssertEqual(log.state.found.count, packed.count)
+        print("BANKS compressed \(packed.count) rows, by sides: proved \(count[.proved] ?? 0) recovered \(count[.recovered] ?? 0) check \(count[.check] ?? 0)")
+        XCTAssertEqual(log.state.done, rows.count); XCTAssertEqual(Set(log.state.found.keys), Set(packed.flatMap { [$0.left] + ($0.right.map { [$0] } ?? []) }.filter { l[$0].encoding == .compressed8 }))
     }
 }

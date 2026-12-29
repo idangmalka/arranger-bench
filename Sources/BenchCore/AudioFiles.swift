@@ -23,13 +23,25 @@ extension Zone {
 }
 
 public enum AudioFiles {
-    /// Memory a recording will take, from its header alone. Zero if it cannot be read.
-    public static func decodedBytes(_ url: URL) -> Int {
-        guard let f = try? AVAudioFile(forReading: url), f.length > 0, f.length <= 1 << 26 else { return 0 }
-        return Int(f.length) * min(2, Int(f.processingFormat.channelCount)) * 4
+    /// What the header of a recording says, without reading the audio.
+    public struct Facts: Sendable, Equatable {
+        public var frames: Int, rate: Double, channels: Int
+        public var seconds: Double { Double(frames) / max(rate, 1) }
+        /// `read` refuses anything longer.
+        public var canOpen: Bool { frames <= mostFrames }
+        /// Memory it will take once it is open.
+        public var bytes: Int { canOpen ? frames * min(2, channels) * 4 : 0 }
     }
+    static let mostFrames = 1 << 26
+    /// Nil if it cannot be read or holds nothing.
+    public static func facts(_ url: URL) -> Facts? {
+        guard let f = try? AVAudioFile(forReading: url), f.length > 0 else { return nil }
+        return Facts(frames: Int(f.length), rate: f.fileFormat.sampleRate, channels: Int(f.processingFormat.channelCount))
+    }
+    /// Memory a recording will take, from its header alone. Zero if it cannot be read.
+    public static func decodedBytes(_ url: URL) -> Int { facts(url)?.bytes ?? 0 }
 
-    /// Reads anything Core Audio can decode. Root key and loop come from a WAV `smpl` chunk when there is one.
+    /// Reads anything Core Audio can decode, and of more than two channels only the first two. Root key and loop come from a WAV `smpl` chunk when there is one.
     public static func read(_ url: URL) throws -> Zone {
         let file: AVAudioFile
         do { file = try AVAudioFile(forReading: url) } catch {
@@ -40,7 +52,7 @@ public enum AudioFiles {
             throw FormatError("\(url.lastPathComponent) contains no audio.")
         }
         // Compressed silence can unpack to gigabytes. Korg's longest sample is about a million frames.
-        guard file.length <= 1 << 26 else {
+        guard file.length <= mostFrames else {
             throw FormatError("\(url.lastPathComponent) is \(Int(Double(file.length) / Double(rate) / 60)) minutes long, too long for a sample. Cut it into notes first.")
         }
         var chans = [[Float]](repeating: [], count: lanes)

@@ -13,7 +13,7 @@ struct LibraryFilter: Equatable {
     enum Loop: String, CaseIterable { case any = "Loop or Not", yes = "Has a Loop", no = "No Loop Stored" }
     enum Channels: String, CaseIterable { case any = "Mono and Stereo", stereo = "Stereo", mono = "Mono", missing = "Other Side Not Found" }
     var lengths = Set<Length>(), loop = Loop.any, channels = Channels.any
-    /// Leaves out what is not known to sound right: decoded from the audio alone with several answers, or not decoded at all.
+    /// Leaves out what is not known to sound right: decoded from the audio alone with several answers, also when the best guess was kept without listening, or not decoded at all.
     var soundOnly = false
     var isOn: Bool { self != LibraryFilter() }
 
@@ -138,6 +138,9 @@ struct LibraryRows: Sendable {
         return rows.map { (k: up ? key($0) : -key($0), row: $0) }.sorted { $0.k != $1.k ? $0.k < $1.k : $0.row < $1.row }.map(\.row)
     }
 
+    /// The highest value first. Equal ones keep the order of the banks.
+    func sorted(_ rows: [Int32], by value: (Int32) -> Double) -> [Int32] { rows.map { (v: value($0), row: $0) }.sorted { $0.v != $1.v ? $0.v > $1.v : $0.row < $1.row }.map(\.row) }
+
     /// The longest shared beginning of the names, if it says anything.
     static func sharedName(_ names: [String]) -> String? {
         guard var s = names.first else { return nil }
@@ -151,3 +154,16 @@ struct LibraryRows: Sendable {
 func seconds(_ s: Double) -> String { s < 60 ? String(format: s < 10 ? "%.2f s" : "%.1f s", s) : s < 3600 ? "\(Int(s) / 60) min \(Int(s) % 60) s" : "\(Int(s) / 3600) h \(Int(s) / 60 % 60) min" }
 func bytes(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
 func many(_ n: Int, _ one: String) -> String { "\(n.formatted()) \(one)\(n == 1 ? "" : "s")" }
+
+/// How long a job still takes, from how fast it went in the last few seconds. The time a pause took does not count: a new one is made after it.
+struct TimeLeft {
+    private var seen: [(at: Double, share: Double)] = []
+    /// Nil until there is enough to go by.
+    mutating func after(_ share: Double, at now: Double) -> Double? {
+        seen.append((now, share))
+        while seen.count > 2, now - seen[1].at >= 12 { seen.removeFirst() }
+        guard let a = seen.first, now - a.at >= 2, share > a.share else { return nil }
+        return (1 - share) * (now - a.at) / (share - a.share)
+    }
+    static func text(_ s: Double) -> String { s < 10 ? "a few seconds left" : s < 55 ? "about \(Int((s / 10).rounded(.up)) * 10) seconds left" : "about \(many(Int((s / 60).rounded()), "minute")) left" }
+}

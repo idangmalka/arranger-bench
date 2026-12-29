@@ -164,7 +164,7 @@ public enum Korg {
                 z.root = key & 0x7F; z.fixedPitch = key & 0x80 != 0; z.tune = tune; z.korgLevel = level; z.rootFromFile = true
                 z.low = min(low, top); z.high = top
                 out.zones.append(z)
-            } catch { warnings.append(error.localizedDescription) }
+            } catch { warnings.append("\(name): \(error.naming(u))") }
         }
         return (out, warnings)
     }
@@ -185,7 +185,7 @@ public enum Korg {
                 if ext == "KMP" {
                     let r = try readKMP(u, cache); out.append(r.multisample); warnings += r.warnings
                 } else { loose.zones.append(try cache.read(u)) }
-            } catch { warnings.append(error.localizedDescription) }
+            } catch { warnings.append(error.naming(u)) }
         }
         if !loose.zones.isEmpty { out.append(loose) }
         guard !out.isEmpty else { throw FormatError("No multisamples could be opened from \(url.lastPathComponent).") }

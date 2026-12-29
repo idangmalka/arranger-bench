@@ -4,7 +4,10 @@ import SwiftUI
 extension AppModel {
     /// News that does not interrupt: a result, or something that needs a look. Only choices and lost work get an alert.
     struct Notice: Identifiable {
-        var id = UUID(); var title: String; var lines: [String]; var reveal: URL? = nil
+        var id = UUID(); var title: String; var lines: [String]
+        /// One line shown beside the title, whatever the details are.
+        var summary: String? = nil
+        var reveal: URL? = nil
         /// Nil lets the bar decide: news with details and nothing to show in Finder needs a look.
         var warning: Bool? = nil
         /// One thing to do about it, such as Show in Library.
@@ -60,7 +63,7 @@ struct MessageBar: View {
     @EnvironmentObject var model: AppModel
     let notice: AppModel.Notice
 
-    private var isAlone: Bool { notice.lines.count == 1 && notice.earlier.isEmpty }
+    private var isAlone: Bool { notice.lines.count == 1 && notice.summary == nil && notice.earlier.isEmpty }
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -72,7 +75,7 @@ struct MessageBar: View {
                         HStack(spacing: 10) { title; Text(l).lineLimit(1).fixedSize(); Spacer(minLength: 0) }
                         HStack(spacing: 10) { title; Spacer(minLength: 0); details }
                     }
-                } else { title; Spacer(minLength: 0); if !notice.lines.isEmpty || !notice.earlier.isEmpty { details } }
+                } else { title; if let s = notice.summary { Text(s).lineLimit(1).help(s) }; Spacer(minLength: 0); if !notice.lines.isEmpty || !notice.earlier.isEmpty { details } }
                 if let a = notice.action { Button(a.title) { model.act(on: notice) } }
                 if let u = notice.reveal { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u]) } }
                 Button { model.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).help("Close this message").accessibilityLabel("Close message")
@@ -81,6 +84,8 @@ struct MessageBar: View {
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        // The bar may be too narrow for the whole line.
+                        if let s = notice.summary { Text(s) }
                         NoticeDetails(notice: notice)
                         ForEach(notice.earlier) { n in
                             VStack(alignment: .leading, spacing: 6) { Text("Earlier: \(n.title)").font(.headline); NoticeDetails(notice: n)

@@ -66,8 +66,9 @@ import XCTest
     /// The rows are far apart, so nothing has been read ahead.
     private func delays(_ l: LibraryModel, _ what: String, _ at: [Int]) async throws {
         var t: [Double] = []
-        for i in at {
-            let r = l.rows.catalog.recordings[Int(l.shown[i])]
+        for x in at {
+            // The second look makes the list shorter meanwhile.
+            let i = x % l.shown.count, r = l.rows.catalog.recordings[Int(l.shown[i])]
             guard !r.isCompressed else { continue }
             let a = ContinuousClock.now
             l.listen(to: l.shown[i], play: true)
@@ -110,6 +111,10 @@ import XCTest
             let t = ContinuousClock.now
             while l.side.work != nil, milliseconds(.now - t) < s * 1000 { try await Task.sleep(for: .milliseconds(200)); most = max(most, footprint()) }
             print("MEASURE second look: \(l.side.work.map { "\($0.text) \($0.done)/\($0.total)" } ?? "done") after \(Int(milliseconds(.now - t) / 1000)) s, most memory \(most >> 20) MB, \(l.rows.count) rows, \(l.rows.catalog.recordings.filter { $0.right != nil }.count) pairs, \(l.side.checks) to check, \(l.rows.spare.count) copies")
+            guard l.side.work == nil else { return l.close() }
+            l.side.places = [.check]; l.list.table.selectAll(nil); let n = l.side.checks, k = ContinuousClock.now
+            l.keepBestGuesses(); settle(w); let shown = milliseconds(.now - k)
+            if let d = l.decisions.last { _ = await d.work.value; let kept = milliseconds(.now - k); l.undoDecision(); await until { l.side.checks == n }; print("MEASURE keeping \(n) best guesses: on screen after \(Int(shown)) ms, kept after \(Int(kept)) ms, all back after \(Int(milliseconds(.now - k) - kept)) ms") }
         }
         l.close()
     }
@@ -176,13 +181,13 @@ import XCTest
             await choose([2], "5-one-side")
             await choose([3], "6-copies")
             await choose([all.recordings.firstIndex { $0.isCompressed }!], "7-compressed")
-            l.learn(Dictionary(uniqueKeysWithValues: all.recordings.enumerated().filter { $1.isCompressed && $0 % 2 == 0 }.map { ($1.left, .check) }))
+            l.learn(Dictionary(uniqueKeysWithValues: all.recordings.enumerated().filter { $1.isCompressed && $0 % 2 == 0 }.map { ($1.left, .init(.check)) }))
             await choose([0], "8-check-list")
             let before = l.focus
             l.side.places = [.check]; settle(w); try? await Task.sleep(for: .milliseconds(300))
-            if var f = before, let z = f.zone { f.certainty = .check; f.recording.hasLoop = false; f.answers = (0..<3).map { _ in LibraryAudio.Clip(zone: z, certainty: .check) }; l.focus = f }
+            if var f = before, let z = f.zone { f.standing = .init(.check); f.recording.hasLoop = false; f.answers = (0..<3).map { _ in LibraryAudio.Clip(zone: z, .init(.check)) }; l.focus = f }
             await snap("9-check-by-ear")
-            if var f = l.focus { f.answers = Array(f.answers.prefix(1)); l.focus = f; await snap("9b-one-answer"); f.answers = []; f.certainty = nil; f.recording.pairing = .mono; f.mayBeDamaged = true; l.focus = f; await snap("9c-may-be-damaged") }
+            if var f = l.focus { f.answers = Array(f.answers.prefix(1)); l.focus = f; await snap("9b-one-answer"); f.answers = []; f.standing = nil; f.recording.pairing = .mono; f.mayBeDamaged = true; l.focus = f; await snap("9c-may-be-damaged") }
             l.side.places = [.group("x0")]; l.list.table.deselectAll(nil); await snap("10-group")
             l.make(.newMultisample); await until { l.proposal != nil }
             if let p = l.proposal {

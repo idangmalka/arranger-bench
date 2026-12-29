@@ -337,7 +337,8 @@ import XCTest
     func testAddingIsOneUndoStep() async {
         let (m, _) = model(); m.workspace = .library
         m.addFromLibrary(fresh(5), .init(place: .newMultisample, name: "Oud"))
-        XCTAssertEqual(m.workspace, .samples); XCTAssertEqual(m.banks.map(\.name), ["Oud"]); XCTAssertEqual(m.current.zones.count, 5); XCTAssertEqual(m.selection.count, 5)
+        XCTAssertEqual(m.workspace, .samples); XCTAssertEqual(m.banks.map(\.name), ["Oud"]); XCTAssertEqual(m.current.zones.count, 5)
+        XCTAssertEqual(m.selection, [m.current.zones[0].id], "typing must not change all five"); XCTAssertEqual(m.newIDs, Set(m.current.zones.map(\.id)), "one command selects them all")
         XCTAssertEqual(m.undoTitle, "Undo Add from Library"); XCTAssertEqual(Set(m.current.zones.map(\.low)).count, 5, "each root has keys of its own")
         m.addFromLibrary(fresh(3), .init(place: .newDrumKit, name: "Kit"))
         XCTAssertEqual(m.current.zones.map(\.low), [36, 37, 38]); XCTAssertEqual(m.current.zones.map(\.high), [36, 37, 38])

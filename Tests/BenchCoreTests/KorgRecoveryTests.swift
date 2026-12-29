@@ -75,6 +75,49 @@ enum FakeKorg {
             return v * exp(-fall * Double(i))
         }, peak)
     }
+    /// Sounds of other kinds than the search was made with. The plucked ones are the hardest: hardly anything but their start counts.
+    enum Other: CaseIterable { case plucked, filteredHit, bandLimited, fadeIn, bell, clipped, organ, voice }
+    static func other(_ kind: Other, _ g: inout Random, frames: Int? = nil) -> [Double] {
+        let n = frames ?? Int(2100 * pow(14, g.next())), all = Double(n), f = 40 * pow(50, g.next()) / 44100, loud = 32000 * pow(10, -1.5 * pow(g.next(), 2))
+        func hiss() -> Double { g.next() + g.next() + g.next() - 1.5 }
+        func turn(_ i: Int, _ times: Double) -> Double { 2 * .pi * f * times * Double(i) }
+        /// A filter that lets the lows through, or only what is around `f`.
+        func filtered(_ x: [Double], _ f: Double, _ q: Double, around: Bool = false) -> [Double] {
+            let w = 2 * .pi * min(f, 0.49), al = sin(w) / (2 * q), a0 = 1 + al, a1 = -2 * cos(w) / a0, a2 = (1 - al) / a0, b0 = around ? al / a0 : (1 - cos(w)) / 2 / a0, b1 = around ? 0 : 2 * b0, b2 = around ? -b0 : b0
+            var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+            return x.map { v in let y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = v; y2 = y1; y1 = y; return y }
+        }
+        var x: [Double]
+        switch kind {
+        case .plucked:
+            // A string: noise that goes round and loses its highs.
+            let damp = 0.97 + 0.029 * g.next()
+            var line = (0..<max(4, Int(1 / f))).map { _ in hiss() }, at = 0
+            x = (0..<n).map { _ in let v = line[at], next = (at + 1) % line.count; line[at] = damp * 0.5 * (v + line[next]); at = next; return v }
+        case .filteredHit:
+            let fall = (3 + 12 * g.next()) / all
+            x = filtered((0..<n).map { hiss() * exp(-fall * Double($0)) }, 0.01 + 0.4 * g.next() * g.next(), 0.7 + 6 * g.next(), around: g.next() < 0.5)
+        case .bandLimited:
+            let tones = (0..<2 + Int(g.next() * 20)).map { k in (times: Double(k + 1), start: g.next() * 2 * .pi, loud: 1 / pow(Double(k + 1), 0.4 + 1.6 * g.next())) }, fall = 6 * g.next() / all, top = 0.05 + 0.3 * g.next()
+            x = (0..<n).map { i in 1e-3 * hiss() + tones.reduce(0) { $0 + (f * $1.times < 0.45 ? $1.loud * sin(turn(i, $1.times) + $1.start) * exp(-fall * Double(i) * (0.8 + 0.2 * $1.times)) : 0) } }
+            x = filtered(filtered(x, top, 0.54), top, 1.3)
+        case .fadeIn:
+            x = filtered((0..<n).map { hiss() * Double($0) / all }, 2 * f, 3 + 20 * g.next(), around: g.next() < 0.7).map { $0 + 5e-4 * hiss() }
+        case .bell:
+            let tones = (0..<3 + Int(g.next() * 8)).map { _ in (times: 1 + 9 * g.next(), start: g.next() * 2 * .pi, fall: (1 + 9 * g.next()) / all, loud: g.next()) }
+            x = (0..<n).map { i in tones.reduce(0) { $0 + (f * $1.times < 0.45 ? $1.loud * sin(turn(i, $1.times) + $1.start) * exp(-$1.fall * Double(i)) : 0) } }
+        case .clipped: x = (0..<n).map { max(-1, min(1, 3 * sin(turn($0, 1)) + 1.5 * sin(turn($0, 1.5)))) + 2e-3 * hiss() }
+        case .organ:
+            let pipes = [0.5, 1, 1.5, 2, 3, 4, 5, 6, 8].map { (times: $0, loud: pow(g.next(), 2)) }
+            x = (0..<n).map { i in 1e-3 * hiss() + pipes.reduce(0) { $0 + (f * $1.times < 0.45 ? $1.loud * sin(turn(i, $1.times)) : 0) } }
+        case .voice:
+            var phase = 0.0
+            let pulses = (0..<n).map { i -> Double in phase += f * (1 + 0.01 * sin(Double(i) * 8e-4)); if phase >= 1 { phase -= 1; return 1 }; return 3e-3 * hiss() }
+            x = [Double](repeating: 0, count: n)
+            for (hz, q) in [(500.0, 8.0), (1500, 12), (2600, 15)] { for (i, v) in filtered(pulses, hz * (0.7 + 0.6 * g.next()) / 44100, q, around: true).enumerated() { x[i] += v } }
+        }
+        return level(x, loud)
+    }
     static func level(_ x: [Double], _ peak: Double) -> [Double] { let m = x.map(abs).max() ?? 1; return x.map { ($0 / m * peak).rounded() } }
     static func floats(_ x: [Double]) -> [Float] { x.map { Float($0 / 32768) } }
 
@@ -215,6 +258,52 @@ final class KorgRecoveryTests: XCTestCase {
         }
     }
 
+    func testAgreementAloneIsNotTrusted() throws {
+        // Both methods agree on a wrong answer: too few loud frames for a hold against the noise, a rival left standing, a near miss
+        // of the first method, or a bass note.
+        for (kind, seeds) in [(FakeKorg.Other.plucked, [88, 146, 264]), (.filteredHit, [209, 669, 811]), (.fadeIn, [613, 1185]), (.bell, [286, 780, 2389, 5172]), (.organ, [1434, 2016, 2532, 4458]), (.voice, [16, 250, 771]), (.clipped, [1221])] {
+            for seed in seeds {
+                var g = FakeKorg.Random(seed)
+                let r = try judge(FakeKorg.other(kind, &g, frames: 4000))
+                XCTAssertGreaterThan(r.possible, 25); XCTAssertLessThan(r.got, 20); XCTAssertEqual(r.certainty, .check, "\(kind) \(seed)")
+            }
+        }
+    }
+
+    /// Clips that both methods settle together. With the first reading of the same evidence they were all on the list to check.
+    func testClearAnswersAreNotAskedAbout() throws {
+        for (seed, frames, peak) in [(16, 2600, 10000.0), (201, 2600, 10000), (74, 5000, 3000), (131, 5000, 3000), (172, 5000, 3000)] {
+            var g = FakeKorg.Random(seed)
+            let r = try judge(FakeKorg.note(&g, frames: frames, peak: peak))
+            XCTAssertEqual(r.certainty, .recovered, "\(seed)"); XCTAssertGreaterThan(r.got, 20, "\(seed)")
+        }
+    }
+
+    func testQuickSumsAreTheSlowOnes() {
+        for (seed, frames) in [(3, 400), (4, 1000), (5, 3071), (6, 20_000)] {
+            var g = FakeKorg.Random(seed)
+            let codes = FakeKorg.encode(FakeKorg.burst(&g, frames: frames, silence: false))
+            codes.withUnsafeBufferPointer { p in
+                let s = KorgSums(p, fed: KorgRecovery.steps, out: KorgRecovery.middle.value)
+                // From no filter at all to poles that hardly die away.
+                let a = KorgSums.Lanes(0, 0.4, 1.6, 1.85, -0.7, 1.2, 1.9, -1.8), b = KorgSums.Lanes(0, 0.1, -0.7, -0.88, -0.3, -0.9, -0.92, -0.85), x = s(a, b), y = s.direct(a, b)
+                for i in 0..<8 { for (x, y) in [(x.0, y.0), (x.1, y.1), (x.2, y.2)] { XCTAssertEqual(x[i], y[i], accuracy: abs(y[i]) * 1e-9 + 1e-3, "\(frames) frames, \(i)") } }
+            }
+        }
+    }
+
+    func testNoSoundIsQuieterThanItsOwnRounding() {
+        var g = FakeKorg.Random(22)
+        let x = FakeKorg.note(&g, frames: 6000, peak: 20000), c = FakeKorg.numbers(x), codes = FakeKorg.encode(x, c), wrong = Pair(c0: 1.1115, c1: -0.7739)
+        XCTAssertLessThan(FakeKorg.quality(x, decode(codes, wrong)), 15)
+        codes.withUnsafeBufferPointer { let f = KorgNoiseFloor($0); XCTAssertLessThan(f.depth(c), 3); XCTAssertGreaterThan(f.depth(wrong), KorgNoiseFloor.limit) }
+        for seed in 0..<20 {
+            var g = FakeKorg.Random(seed)
+            let x = FakeKorg.note(&g, frames: 4000, peak: 20000), c = FakeKorg.numbers(x)
+            FakeKorg.encode(x, c).withUnsafeBufferPointer { XCTAssertLessThan(KorgNoiseFloor($0).depth(c), KorgNoiseFloor.limit, "\(seed)") }
+        }
+    }
+
     func testFindsTheNumbersFromTheSoundAlone() throws {
         // One clip for each form of the rule.
         for (dull, tone, kind) in [(0.5, 0.05, KorgRecovery.Kind.plain), (0.02, 0.0, .realPoles), (0.5, 0.004, .complexPoles)] {
@@ -266,6 +355,21 @@ final class KorgRecoveryTests: XCTestCase {
             let s = run("notes, peak \(Int(peak))", 1000) { var g = FakeKorg.Random(20_000 + 1000 * j + $0); return FakeKorg.note(&g, peak: peak) }
             XCTAssertLessThanOrEqual(Double(s.sure - s.sureRight), Double(s.sure) * 0.01, "\(peak)"); XCTAssertEqual(s.proved, s.provedRight, "\(peak)")
         }
+        // The promise of the list to check: of all that is not on it, no more than 1 in 200 is wrong. And most right ones stay off it.
+        let mixed = run("everything", 6500) { i in
+            var g = FakeKorg.Random(700_000 + i)
+            return i % 2 == 0 ? FakeKorg.note(&g, peak: [300.0, 1000, 3000, 10000, 30000][i / 2 % 5]) : i % 4 == 1 ? FakeKorg.burst(&g, silence: false) : FakeKorg.signal(kinds[i / 4 % 5], &g)
+        }
+        XCTAssertLessThanOrEqual(Double(mixed.sure - mixed.sureRight), Double(mixed.sure) * 0.005); XCTAssertGreaterThan(mixed.sure, 2000)
+        // And with sounds of other kinds. The wrong ones may not be more than with the rule of version 66d268a, counted on the same clips.
+        let before = [FakeKorg.Other.plucked: 98, .filteredHit: 24, .bandLimited: 3, .fadeIn: 0, .bell: 14, .clipped: 2, .organ: 21, .voice: 0]
+        var others = Score()
+        for (j, k) in FakeKorg.Other.allCases.enumerated() {
+            let s = run("\(k)", 5000) { var g = FakeKorg.Random(300_000 + 10_000 * j + $0); return FakeKorg.other(k, &g) }
+            XCTAssertLessThanOrEqual(s.sure - s.sureRight, before[k]!, "\(k)"); others.sure += s.sure; others.sureRight += s.sureRight
+        }
+        print("DECODER other kinds: recovered or better \(others.sure), wrong \(others.sure - others.sureRight)")
+        XCTAssertLessThanOrEqual(Double(others.sure - others.sureRight), Double(others.sure) * 0.005); XCTAssertGreaterThan(others.sure, 7000)
         let tails = run("quiet notes with silence", 1000) { var g = FakeKorg.Random(30_000 + $0); return FakeKorg.note(&g, peak: $0 % 2 == 0 ? 300 : 1000) + [Double](repeating: 0, count: 2000) }
         XCTAssertGreaterThan(tails.proved, 500); XCTAssertEqual(tails.proved, tails.provedRight)
     }

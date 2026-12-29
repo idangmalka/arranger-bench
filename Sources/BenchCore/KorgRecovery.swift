@@ -16,6 +16,17 @@ struct KorgRecovery {
     /// The curve that turns a code into a step, in 16-bit units.
     static func curve(_ s: Double) -> Double { let v = (pow(256, abs(s) / 128) - 1) / 255 * 32768; return s < 0 ? -v : v }
     static func inverse(_ r: Double) -> Double { let s = 128 * log1p(abs(r) * 255 / 32768) / logBase; return r < 0 ? -s : s }
+    /// The same for eight at once, 128 · log256(1 + 255·|r|/32768). The logarithm comes from the bits of the number and a short series.
+    @inline(__always) static func place(_ r: Lanes) -> Lanes {
+        typealias Bits = SIMD8<UInt64>
+        let bits = unsafeBitCast(1 + unsafeBitCast(unsafeBitCast(r, to: Bits.self) & 0x7FFF_FFFF_FFFF_FFFF, to: Lanes.self) * (255.0 / 32768), to: Bits.self)
+        // Between 0.71 and 1.41, so that small values keep all their digits.
+        let shift = (bits &+ 0x0009_5F61_9980_C433) &>> 52, m = unsafeBitCast(bits &- (shift &<< 52) &+ 0x3FF0_0000_0000_0000, to: Lanes.self)
+        let power = unsafeBitCast(shift | 0x4330_0000_0000_0000, to: Lanes.self) - (4_503_599_627_370_496 + 1023), w = (m - 1) / (m + 1), v = w * w
+        // 2/ln 2 · (w + w³/3 + w⁵/5 + …)
+        let series = w * (2.885390081777927 + v * (0.9617966939259757 + v * (0.5770780163555854 + v * (0.4121985831111324 + v * (0.3205988979753252 + v * 0.26230818925253883)))))
+        return unsafeBitCast(unsafeBitCast(16 * (power + series), to: Bits.self) | unsafeBitCast(r, to: Bits.self) & 0x8000_0000_0000_0000, to: Lanes.self)
+    }
     private static func signed(_ k: Int) -> Double { Double(k > 127 ? k - 256 : k) }
 
     /// What the keyboard adds for each code. Whole numbers.
@@ -59,37 +70,20 @@ struct KorgRecovery {
 
     let codes: UnsafeBufferPointer<UInt8>, isCancelled: () -> Bool
     /// What the rounding noise adds to the sums. It depends on the codes only.
-    private let noise0: Double, noise1: Double
+    private let noise0: Double, noise1: Double, sums: KorgSums
+    /// The shortest stretch that can count as silence, and whether there is any with codes small enough.
+    private static let window = 96
+    private let hasQuiet: Bool
 
     init(_ codes: UnsafeBufferPointer<UInt8>, isCancelled: @escaping () -> Bool = { false }) {
         self.codes = codes; self.isCancelled = isCancelled
         var a = 0.0, b = 0.0, before = 0.0
         Self.middle.width.withUnsafeBufferPointer { w in for c in codes { let q = w[Int(c)]; a += q * q; b += q * before; before = q } }
         noise0 = a / 6; noise1 = b / 12
-    }
-
-    /// s + a·b, in one instruction where every Mac has it.
-    @inline(__always) private static func plus(_ s: Lanes, _ a: Lanes, _ b: Lanes) -> Lanes {
-        #if arch(arm64)
-        s.addingProduct(a, b)
-        #else
-        s + a * b
-        #endif
-    }
-
-    /// The sums of x·x, x·x1 and x·x2 of the recording decoded with eight pairs at once. `t` is fed back, `z` is what comes out.
-    @inline(__always)
-    static func sums(_ codes: UnsafeBufferPointer<UInt8>, _ t: UnsafePointer<Double>, _ z: UnsafePointer<Double>, _ a: Lanes, _ b: Lanes) -> (Lanes, Lanes, Lanes) {
-        // Written with the output alone: what is fed back differs from it by a value that only depends on the code. That leaves
-        // little to wait for from one code to the next, and all of it fits in the registers.
-        var x1 = Lanes.zero, x2 = Lanes.zero, r0 = Lanes.zero, r1 = Lanes.zero, r2 = Lanes.zero, d1 = 0.0, d2 = 0.0
-        for c in codes {
-            let out = z[Int(c)]
-            let x = plus(plus(plus(plus(Lanes(repeating: out), a, Lanes(repeating: d1)), b, Lanes(repeating: d2)), b, x2), a, x1)
-            r0 = plus(r0, x, x); r1 = plus(r1, x, x1); r2 = plus(r2, x, x2)
-            x2 = x1; x1 = x; d2 = d1; d1 = t[Int(c)] - out
-        }
-        return (r0, r1, r2)
+        var run = 0, longest = 0
+        for c in codes { run = c <= 6 || c >= 250 ? run + 1 : 0; longest = max(longest, run) }
+        hasQuiet = longest >= Self.window
+        sums = KorgSums(codes, fed: Self.steps, out: Self.middle.value)
     }
 
     /// The filter that is measured in the recording decoded with each pair.
@@ -101,7 +95,7 @@ struct KorgRecovery {
             var a = Lanes.zero, b = Lanes.zero
             let n = min(8, pairs.count - from)
             for k in 0..<n { a[k] = pairs[from + k].c0; b[k] = pairs[from + k].c1 }
-            let r = Self.sums(codes, Self.steps, Self.middle.value, a, b)
+            let r = sums(a, b)
             for k in 0..<n { out.append(Self.filter(r.0[k] - noise0, r.1[k] + noise1, r.2[k])) }
         }
         return out
@@ -218,41 +212,57 @@ struct KorgRecovery {
     // MARK: The proof by silence
 
     /// While the source is exactly zero, what the encoder carries over from one code to the next stays inside one unit. This is the
-    /// range it would need with a given pair. `lead` samples before the window settle the filter.
-    private func range(_ at: Int, _ length: Int, _ a: Double, _ b: Double) -> Double {
-        var y1 = 0.0, y2 = 0.0, sum = 0.0, low = 0.0, high = 0.0
+    /// range it would need with a given pair. The samples before the window settle the filter.
+    private func range(_ at: Int, _ length: Int, _ a: Lanes, _ b: Lanes) -> Lanes {
+        var y1 = Lanes.zero, y2 = y1, sum = y1, low = y1, high = y1
         Self.steps.withUnsafeBufferPointer { t in
-            for i in max(0, at - 3000)..<at { let y = a * y1 + b * y2 + t[Int(codes[i])]; y2 = y1; y1 = y }
+            for i in max(0, at - 800)..<at { let y = b * y2 + t[Int(codes[i])] + a * y1; y2 = y1; y1 = y }
             for i in at..<(at + length) {
-                let p = a * y1 + b * y2
-                sum += Self.inverse(-p) + 0.5 - Double(Int8(bitPattern: codes[i]))
-                low = min(low, sum); high = max(high, sum)
+                let p = b * y2 + a * y1
+                sum += 0.5 - Double(Int8(bitPattern: codes[i])) - Self.place(p)
+                low.replace(with: sum, where: sum .< low); high.replace(with: sum, where: sum .> high)
                 y2 = y1; y1 = p + t[Int(codes[i])]
             }
         }
         return high - low
     }
+    private func range(_ at: Int, _ length: Int, _ a: Double, _ b: Double) -> Double { range(at, length, Lanes(repeating: a), Lanes(repeating: b))[0] }
 
     private static func golden(_ centre: Double, _ reach: Double, _ f: (Double) throws -> Double) rethrows -> (at: Double, value: Double) {
         let g = 0.6180339887
         var low = centre - reach, high = centre + reach, x = high - g * (high - low), y = low + g * (high - low), fx = try f(x), fy = try f(y)
-        for _ in 0..<34 {
+        for _ in 0..<22 {
             if fx < fy { high = y; y = x; fy = fx; x = high - g * (high - low); fx = try f(x) } else { low = x; x = y; fx = fy; y = low + g * (high - low); fy = try f(y) }
         }
         return fx < fy ? (x, fx) : (y, fy)
+    }
+    /// The same with eight places in every pass.
+    private static func narrow(_ centre: Double, _ reach: Double, _ f: (Lanes) -> Lanes) -> (at: Double, value: Double) {
+        var low = centre - reach, high = centre + reach, best = (at: centre, value: Double.infinity)
+        for _ in 0..<9 {
+            let step = (high - low) / 9, x = low + step * Lanes(1, 2, 3, 4, 5, 6, 7, 8), y = f(x)
+            var k = 0
+            for i in 1..<8 where y[i] < y[k] { k = i }
+            if y[k] < best.value { best = (x[k], y[k]) }
+            low = x[k] - step; high = x[k] + step
+        }
+        return best
     }
 
     /// Looks for a stretch of digital silence that only fits near `c`. Returns its length, 0 for none, and the pair made exact by it.
     /// A short stretch fixes the sum of the two numbers, but hardly each of them. `isFixed` tells whether it does both.
     func prove(_ c: Pair) throws -> (length: Int, pair: Pair, isFixed: Bool) {
-        let n = codes.count, window = 96
-        guard n >= window else { return (0, c, false) }
+        let n = codes.count, window = Self.window
+        guard hasQuiet else { return (0, c, false) }
         var sums = [Double](repeating: 0, count: n + 1), y1 = 0.0, y2 = 0.0
-        for i in 0..<n {
-            let p = c.c0 * y1 + c.c1 * y2
-            sums[i + 1] = sums[i] + Self.inverse(-p) + 0.5 - Double(Int8(bitPattern: codes[i]))
-            y2 = y1; y1 = p + Self.steps[Int(codes[i])]
+        for i in 0..<n { let p = c.c0 * y1 + c.c1 * y2; sums[i + 1] = p; y2 = y1; y1 = p + Self.steps[Int(codes[i])] }
+        for i in stride(from: 1, through: n, by: 8) {
+            var p = Lanes.zero
+            for k in 0..<min(8, n + 1 - i) { p[k] = sums[i + k] }
+            p = 0.5 - Self.place(p)
+            for k in 0..<min(8, n + 1 - i) { sums[i + k] = p[k] }
         }
+        for i in 0..<n { sums[i + 1] += sums[i] - Double(Int8(bitPattern: codes[i])) }
         var best = 1e9, at = -1, run = 0
         for s in 0..<n {
             run = abs(Int(Int8(bitPattern: codes[s]))) <= 6 ? run + 1 : 0
@@ -269,14 +279,14 @@ struct KorgRecovery {
         var pair = c, proved = 0, length = window, isFixed = false
         while true {
             let start = at, count = length
-            func cost(_ a: Double, _ b: Double) -> Double {
-                let r = range(start, count, a, b) - 1 - 2e-5, u = (a - c.c0) / 0.01, v = (a + b - total) / 0.002
-                return (r > 0 ? r : 0) * 1e3 + 1e-3 * (u * u + v * v)
+            func cost(_ a: Double, _ s: Lanes) -> Lanes {
+                let r = range(start, count, Lanes(repeating: a), s - a) - (1 + 2e-5), u = (a - c.c0) / 0.01, v = (s - total) / 0.002
+                return r.replacing(with: 0, where: r .< 0) * 1e3 + 1e-3 * (u * u + v * v)
             }
             let middle = pair.c0 + pair.c1
             func inner(_ a: Double) throws -> (at: Double, value: Double) {
                 if isCancelled() { throw Cancelled() }
-                return Self.golden(middle, 0.004) { cost(a, $0 - a) }
+                return Self.narrow(middle, 0.004) { cost(a, $0) }
             }
             let a = try Self.golden(pair.c0, 0.012) { try inner($0).value }.at, s = try inner(a).at
             guard range(at, length, a, s - a) <= 1.0002 else { break }

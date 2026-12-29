@@ -71,9 +71,11 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         guard let library, e.modifierFlags.intersection(Self.modifiers).isEmpty else { return super.keyDown(with: e) }
         switch e.keyCode {
         case 49: if !e.isARepeat { library.togglePlay() }
-        case 36, 76: library.make(.newMultisample)
+        case 36, 76:
+            if !library.isChecking { library.make(.newMultisample) } else if !e.isARepeat { if library.chosenCount > 1 { library.keepBestGuesses() } else { library.keepAnswer() } }
         case 53: library.auditioner.stop()
         default:
+            if library.isChecking, let n = e.characters.flatMap({ Int($0) }), let f = library.focus, (1...max(1, f.answers.count)).contains(n) { if !f.answers.isEmpty { library.hear(answer: n - 1) }; return }
             // Typing in the list starts a search.
             if let c = e.characters, let u = c.unicodeScalars.first, CharacterSet.alphanumerics.contains(u) { library.list.startSearch(c) } else { super.keyDown(with: e) }
         }
@@ -153,6 +155,12 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         applying = false
         let now = picked.map { rows[$0] }
         if now != library.chosen { library.choose(now, last: nil, repeated: false) }
+    }
+    func reveal(_ row: Int32) { if let i = position(of: row) { table.scrollRowToVisible(i) } }
+    /// The arrow in the header. None while the list goes by something else than a column.
+    func showSort(_ s: (column: LibraryColumn, up: Bool)?) {
+        for c in table.tableColumns { table.setIndicatorImage(c.identifier.rawValue == s?.column.rawValue ? NSImage(named: s!.up ? "NSAscendingSortIndicator" : "NSDescendingSortIndicator") : nil, in: c) }
+        table.highlightedTableColumn = s.flatMap { table.tableColumn(withIdentifier: .init($0.column.rawValue)) }
     }
     /// Draws the marks and colours of the rows on screen again.
     func refreshMarks() {
@@ -249,6 +257,7 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         if !table.selectedRowIndexes.contains(table.clickedRow) { table.selectRowIndexes([table.clickedRow], byExtendingSelection: false) }
         let row = shown[table.clickedRow], r = library.rows.catalog.recordings[Int(row)], n = library.chosenCount, on = library.isConnected && library.work == nil
         add("Play", library.isConnected) { [library] in library.listen(to: row, play: true) }
+        if library.chosenDoubts > 0 { add(n > 1 ? "Keep Best Guess for \(library.chosenDoubts.formatted())" : "Keep Best Guess") { [library] in library.keepBestGuesses() } }
         m.addItem(.separator())
         add("New Multisample…", on) { [library] in library.make(.newMultisample) }
         add("Add to Current Multisample…", on) { [library] in library.make(.currentMultisample) }
@@ -300,7 +309,7 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
                 switch promise {
                 case .file(let r, _, let audio): try await LibraryExport.write(r, audio: audio, to: url)
                 case .folder(let plan, let audio):
-                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false); Companion.remove(for: url)
                     let r = await LibraryExport.run(plan, audio: audio, into: url)
                     if r.written < plan.items.count { await tell(r, plan.items.count, url) }
                 case nil: throw CocoaError(.fileWriteUnknown)

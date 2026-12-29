@@ -3,16 +3,33 @@ import Foundation
 
 /// Turns a line of the library into sound: finds the decoder's numbers, joins the sides and settles the loop.
 ///
-/// For a compressed recording the numbers come from the first of these that has them: the set's RAM.KMP, what the person chose by
-/// ear, and the codes themselves. If one side of a stereo recording is unsure and the other is not, the answer that sounds like
-/// the other side is taken, but it keeps the mark.
+/// For a compressed recording the numbers come from the first of these that has them: the set's RAM.KMP, what the person chose by ear,
+/// an uncompressed copy in the same folder, and the codes themselves. A best guess kept without listening counts only while none of
+/// these is sure. If one side of a stereo recording is unsure and the other is not,
+/// the answer closest to the other side's is taken, but it keeps the mark.
 public actor LibraryAudio {
+    /// How the person took a sound off the list to check.
+    public enum Pick: Sendable { case byEar, unheard }
+    /// How sure the sound of a compressed recording is.
+    public struct Standing: Equatable, Sendable {
+        public var certainty: KorgCompression.Certainty
+        /// 0 to 1, for the order of the list to check.
+        public var doubt: Double, pick: Pick?
+        public init(_ c: KorgCompression.Certainty, doubt: Double = 0, pick: Pick? = nil) { certainty = c; self.doubt = doubt; self.pick = pick }
+        /// Of both sides: the lower certainty and the greater doubt.
+        public static func & (a: Self, b: Self) -> Self { Self(min(a.certainty, b.certainty), doubt: max(a.doubt, b.doubt), pick: a.pick == .unheard || b.pick == .unheard ? .unheard : a.pick ?? b.pick) }
+    }
     public struct Clip: Sendable {
         public var zone: Zone
-        /// Nil for a recording that was never compressed. For stereo, the lower of the two sides.
-        public var certainty: KorgCompression.Certainty?
-        public init(zone: Zone, certainty: KorgCompression.Certainty?) { self.zone = zone; self.certainty = certainty }
+        /// Nil for a recording that was never compressed.
+        public var standing: Standing?
+        public var certainty: KorgCompression.Certainty? { standing?.certainty }
+        public init(zone: Zone, _ standing: Standing?) { self.zone = zone; self.standing = standing }
     }
+    /// What `prepare` has done so far. `share` is the part of the work, 0 to 1, which the number of rows does not tell: some are a thousand times longer.
+    public struct Progress: Sendable { public var done = 0, share = 0.0, found: [SampleRef: Standing] = [:] }
+    /// The choices as they were before a step.
+    public struct Undo: Sendable { fileprivate var choices: [String: Choice?] = [:]; public var isEmpty: Bool { choices.isEmpty } }
     typealias Coefficients = KorgCompression.Coefficients
     typealias Solution = KorgCompression.Solution
 
@@ -23,7 +40,7 @@ public actor LibraryAudio {
     private let asked = DiskQueue(width: 2), later = DiskQueue(width: 2)
     private var memory: Memory
     private var hashes: [SampleRef: String] = [:], held: [(ref: SampleRef, codes: [UInt8])] = [], offered: [[SampleRef]: [[Coefficients?]]] = [:]
-    private var waiting = 0, trial: Task<Trial, any Error>?, saving: Task<Void, Never>?
+    private var waiting = 0, wanted: [SampleRef] = [], measured: [SampleRef: Coefficients] = [:], strangers = Set<SampleRef>(), trial: Task<Trial, any Error>?, saving: Task<Void, Never>?
 
     /// `cache` is the file where found numbers are kept between visits. The choices by ear go into a file of their own beside it.
     public init(library: BankLibrary, store: SampleStore, keyMap: KorgKeyMap?, cache: URL?) {
@@ -37,18 +54,28 @@ public actor LibraryAudio {
         }
         if !numbers.isEmpty { for ref in library.refs { let s = library[ref], name = Name(id: s.id, rate: s.rate); if s.encoding == .compressed8, numbers[name] != nil { users[name, default: []].append(ref) } } }
         self.numbers = numbers; self.users = users
+        var plain: [Title: [SampleRef]] = [:]
+        for ref in library.refs { let s = library[ref]; if s.encoding != .compressed8 { plain[Title(s), default: []].append(ref) } }
+        self.plain = plain
     }
     private struct Name: Hashable { var id: UInt64, rate: Int }
     /// What the key map says for a name, and the compressed recordings that go by it.
     private let numbers: [Name: [Coefficients]], users: [Name: [SampleRef]]
     private func name(_ ref: SampleRef) -> Name { let s = library[ref]; return Name(id: s.id, rate: s.rate) }
 
+    /// Uncompressed recordings by their names. Many a bank holds a recording that another one has compressed.
+    private let plain: [Title: [SampleRef]]
+    private struct Title: Hashable {
+        var name: String, rate: Int
+        init(_ s: BankSample) { name = s.name.trimmingCharacters(in: .whitespaces).lowercased(); rate = s.rate }
+    }
+
     // MARK: For the window
 
     public func clip(_ r: Recording) async throws -> Clip {
         waiting += 1; defer { waiting -= 1 }
         let sides = try await sides(r, .userInitiated)
-        return try await clip(r, sides, sides.map(\.solution?.coefficients), Self.certainty(sides))
+        return try await clip(r, sides, sides.map(\.solution?.coefficients), Self.standing(sides))
     }
 
     /// Every answer for a compressed recording, the current one first. Four at most, and none for a recording that was never
@@ -69,48 +96,88 @@ public actor LibraryAudio {
         }
         picks = Array(picks.prefix(4))
         var out: [Clip] = []
-        for (i, p) in picks.enumerated() { out.append(try await clip(r, sides, p, i == 0 ? Self.certainty(sides) : .check)) }
+        for (i, p) in picks.enumerated() { out.append(try await clip(r, sides, p, i == 0 ? Self.standing(sides) : Standing(.check))) }
         offered[Self.refs(r)] = picks
         return out
     }
 
-    /// Remembers which of `answers` the person chose by ear. From then on it counts as `recovered`.
-    public func choose(_ answer: Int, for r: Recording) async {
-        guard let picks = offered[Self.refs(r)], picks.indices.contains(answer), let sides = try? await sides(r, .userInitiated) else { return }
+    /// Remembers which of `answers` the person chose, `byEar` if they have listened to it. From then on it counts as `recovered`.
+    @discardableResult public func choose(_ answer: Int, for r: Recording, byEar: Bool = true) async -> Undo {
+        guard let picks = offered[Self.refs(r)], picks.indices.contains(answer), let sides = try? await sides(r, .userInitiated) else { return Undo() }
+        var undo = Undo()
         for (s, c) in zip(sides, picks[answer]) {
             guard let c, let old = s.solution, old.certainty == .check || old.coefficients != c, old.certainty != .exact else { continue }
-            if let h = try? await hash(s.ref, .userInitiated) { memory.choices[h] = c; memory.unsaved[h] = c }
+            if let h = try? await hash(s.ref, .userInitiated) { set(h, Choice(pair: c, pick: byEar ? .byEar : .unheard), &undo) }
         }
         offered[Self.refs(r)] = nil
         await save()
+        return undo
+    }
+    /// Keeps the best guess for every unsure side of these recordings. `byEar` if the person has listened.
+    public func accept(_ rows: [Recording], byEar: Bool) async -> Undo {
+        waiting += 1; defer { waiting -= 1 }
+        var undo = Undo()
+        for r in rows {
+            guard let sides = try? await sides(r, .userInitiated) else { continue }
+            for s in sides {
+                guard let x = s.solution, x.certainty == .check, let h = try? await hash(s.ref, .userInitiated) else { continue }
+                set(h, Choice(pair: x.coefficients, pick: byEar ? .byEar : .unheard), &undo)
+            }
+            offered[Self.refs(r)] = nil
+        }
+        await save()
+        return undo
+    }
+    public func undo(_ u: Undo) async {
+        // What is on offer stays: the person may be choosing for another recording right now.
+        for (h, c) in u.choices { memory.choices[h] = c; memory.unsaved[h] = c }
+        await save()
+    }
+    private func set(_ h: String, _ c: Choice, _ undo: inout Undo) {
+        if undo.choices[h] == nil { undo.choices[h] = .some(memory.choices[h]) }
+        memory.choices[h] = c; memory.unsaved[h] = c
+    }
+    public func standing(_ rows: [Recording]) async -> [SampleRef: Standing] {
+        var out: [SampleRef: Standing] = [:]
+        for r in rows { for s in (try? await sides(r, .userInitiated)) ?? [] { out[s.ref] = s.standing } }
+        return out
     }
     private static func refs(_ r: Recording) -> [SampleRef] { [r.left] + (r.right.map { [$0] } ?? []) }
 
-    /// Decodes in the background at low priority. Requests from `clip` go first. `progress` hears a few times a second how many rows
-    /// are done and everything found so far. Ends early with an error when cancelled or when the disk is gone; what was found stays.
+    /// These recordings come next in `prepare`, in this order.
+    public func prefer(_ rows: [SampleRef]) { wanted = rows.reversed() }
+
+    /// Decodes in the background at low priority. Requests from `clip` go first. `progress` hears a few times a second how far it is
+    /// and everything found so far. Ends early with an error when cancelled or when the disk is gone; what was found stays.
     /// A recording that can't be read is passed over.
-    public func prepare(_ rows: [Recording], progress: @escaping @Sendable (_ done: Int, _ certainty: [SampleRef: KorgCompression.Certainty]) -> Void) async throws {
+    public func prepare(_ rows: [Recording], progress: @escaping @Sendable (Progress) -> Void) async throws {
         let work = rows.filter { r in Self.refs(r).contains { library[$0].encoding == .compressed8 } }
-        var done = rows.count - work.count, found: [SampleRef: KorgCompression.Certainty] = [:], told = ContinuousClock.now, next = 0
+        // Even the shortest one has to be read and searched.
+        let sizes = work.map { r in Self.refs(r).reduce(0.0) { $0 + 10_000 + Double(library[$1].frames) } }, all = max(1, sizes.reduce(0, +))
+        let places = Dictionary(work.indices.map { (work[$0].left, $0) }) { a, _ in a }
+        var now = Progress(done: rows.count - work.count), told = ContinuousClock.now, next = 0, size = 0.0, taken = [Bool](repeating: false, count: work.count)
         do {
-            try await withThrowingTaskGroup(of: [Side].self) { group in
+            try await withThrowingTaskGroup(of: (Int, [Side]).self) { group in
                 func add() {
-                    guard next < work.count else { return }
-                    let r = work[next]
-                    next += 1
+                    var i: Int?
+                    while i == nil, let w = wanted.popLast() { if let p = places[w], !taken[p] { i = p } }
+                    while i == nil, next < work.count { if !taken[next] { i = next }; next += 1 }
+                    guard let i else { return }
+                    taken[i] = true
+                    let r = work[i]
                     group.addTask(priority: .utility) {
                         while await self.waiting > 0 { try await Task.sleep(for: .milliseconds(20)) }
-                        do { return try await self.sides(r, .utility) } catch let e as BankError {
+                        do { return (i, try await self.sides(r, .utility)) } catch let e as BankError {
                             if case .unavailable = e { throw e }
-                            return []
+                            return (i, [])
                         }
                     }
                 }
                 for _ in 0..<max(2, ProcessInfo.processInfo.activeProcessorCount) { add() }
-                while let sides = try await group.next() {
-                    done += 1
-                    for s in sides { if let c = s.certainty { found[s.ref] = c } }
-                    if told.duration(to: .now) > .milliseconds(150) { progress(done, found); told = .now; saveSoon() }
+                while let (i, sides) = try await group.next() {
+                    now.done += 1; size += sizes[i]; now.share = size / all
+                    for s in sides { if let c = s.standing { now.found[s.ref] = c } }
+                    if told.duration(to: .now) > .milliseconds(150) { progress(now); told = .now; saveSoon() }
                     try Task.checkCancellation()
                     add()
                 }
@@ -119,7 +186,8 @@ public actor LibraryAudio {
             await save()
             throw Task.isCancelled ? CancellationError() : error
         }
-        progress(done, found)
+        now.share = 1
+        progress(now)
         await save()
     }
 
@@ -127,24 +195,29 @@ public actor LibraryAudio {
 
     /// One side of a recording. Without a solution it is silent, or was never compressed.
     private struct Side: Sendable {
-        var ref: SampleRef, isCompressed = true, solution: Solution? = nil, codes: [UInt8]? = nil
-        var isSilent: Bool { isCompressed && solution == nil }
-        var certainty: KorgCompression.Certainty? { isCompressed ? solution?.certainty ?? .proved : nil }
+        var ref: SampleRef, isCompressed = true, solution: Solution? = nil, codes: [UInt8]? = nil, pick: Pick? = nil
+        var standing: Standing? { isCompressed ? Standing(solution?.certainty ?? .proved, doubt: solution?.doubt ?? 0, pick: pick) : nil }
     }
-    private static func certainty(_ sides: [Side]) -> KorgCompression.Certainty? { sides.compactMap(\.certainty).min() }
+    private static func standing(_ sides: [Side]) -> Standing? { let all = sides.compactMap(\.standing); return all.dropFirst().reduce(all.first) { $0! & $1 } }
 
     private func sides(_ r: Recording, _ hurry: DispatchQoS.QoSClass) async throws -> [Side] {
         guard let right = r.right else { return [try await side(r.left, hurry)] }
         async let a = side(r.left, hurry), b = side(right, hurry)
         var both = try await [a, b]
-        // The side that is sure settles the other one.
-        for (unsure, sure) in [(0, 1), (1, 0)] {
-            guard let s = both[unsure].solution, s.certainty == .check, !s.alternatives.isEmpty, both[sure].certainty != .check, !both[sure].isSilent else { continue }
-            let all = [s.coefficients] + s.alternatives, one = try await decoded([both[unsure], both[sure]], [all, [both[sure].solution?.coefficients]], hurry)
-            let likeness = try await Self.compute(hurry) { _ in one[0].map { Self.likeness($0, one[1][0]) } }
-            if let best = likeness.indices.max(by: { likeness[$0] < likeness[$1] }), best > 0, likeness[best] >= 0.9 {
-                both[unsure].solution = Solution(all[best], .check, alternatives: all.indices.filter { $0 != best }.map { all[$0] })
+        // The side that is sure helps the other one.
+        for i in 0..<2 where both[i].solution?.certainty == .check {
+            let sure = both[1 - i], pair: Coefficients
+            if sure.isCompressed {
+                guard let o = sure.solution, o.certainty > .check, sure.pick != .unheard else { continue }
+                pair = o.coefficients
+            } else {
+                if measured[sure.ref] == nil {
+                    let sound = try await store.audio(library[sure.ref], in: library.banks[sure.ref.bank]).channels[0]
+                    measured[sure.ref] = try await Self.compute(hurry) { _ in KorgCompression.numbers(of: sound) }
+                }
+                pair = measured[sure.ref]!
             }
+            if let s = KorgSides.settle(both[i].solution!, by: pair) { both[i].solution = s }
         }
         return both
     }
@@ -157,6 +230,10 @@ public actor LibraryAudio {
 
         let h = try await hash(ref, hurry)
         var side = Side(ref: ref, solution: memory.solution(h), codes: held.first { $0.ref == ref }?.codes)
+        if side.solution?.certainty ?? .check == .check || memory.choice(h)?.pick == .unheard, !memory.saved.silent.contains(h), let c = try await copied(ref, hurry) {
+            side.solution = Solution(c, .proved)
+            memory.saved.solutions[h] = side.solution; memory.changed = true
+        }
         if side.solution == nil, !memory.saved.silent.contains(h) {
             let codes = try await codes(ref, hurry)
             side.codes = codes
@@ -172,14 +249,29 @@ public actor LibraryAudio {
         }
         // It is not certain that the file's numbers are for this recording: they count only where they fit what was found without them.
         if trial != .wrong, let s = side.solution {
-            let codes = try await codes(ref, hurry), all = [s.coefficients] + (s.certainty == .check ? s.alternatives : [])
+            let codes = try await codes(ref, hurry), all = [s.coefficients] + (s.certainty == .check || memory.choice(h)?.pick == .unheard ? s.alternatives : [])
             let fit = try await Self.compute(hurry) { _ in all.map { own in named.map { (pair: $0, likeness: Self.likeness(codes, own, $0)) }.max { $0.likeness < $1.likeness }! } }
             if fit[0].likeness >= Self.fits { side.solution = Solution(fit[0].pair, .exact) } else if let i = fit.indices.max(by: { fit[$0].likeness < fit[$1].likeness }), fit[i].likeness >= Self.fits {
                 // Only a second choice fits them. That makes it the best guess, no more.
                 side.solution = Solution(fit[i].pair, .check, alternatives: all.indices.filter { $0 != i }.map { all[$0] })
             }
         }
+        if side.solution?.certainty == .recovered { side.pick = memory.choice(h)?.pick }
         return side
+    }
+    /// The numbers from an uncompressed copy in the folder, if there is one and it holds the same sound.
+    private func copied(_ ref: SampleRef, _ hurry: DispatchQoS.QoSClass) async throws -> Coefficients? {
+        let s = library[ref], all = strangers.contains(ref) ? [] : (plain[Title(s)] ?? []).filter { abs(library[$0].frames - s.frames) <= 4 }
+        guard !all.isEmpty else { return nil }
+        let codes = try await codes(ref, hurry)
+        for c in all.prefix(8) {
+            let sound: [Float]
+            // The recording itself can still be searched if the copy can't be read.
+            do { sound = try await store.audio(library[c], in: library.banks[c.bank]).channels[0] } catch is BankError { continue }
+            if let n = try await Self.compute(hurry, { _ in codes.withUnsafeBufferPointer { KorgCompression.numbers($0, from: sound) } }) { return n }
+        }
+        strangers.insert(ref)
+        return nil
     }
 
     /// Whether no other recording in the folder has the same id and rate. Copies of it do not count.
@@ -289,7 +381,7 @@ public actor LibraryAudio {
         return out
     }
 
-    private func clip(_ r: Recording, _ sides: [Side], _ pairs: [Coefficients?], _ certainty: KorgCompression.Certainty?) async throws -> Clip {
+    private func clip(_ r: Recording, _ sides: [Side], _ pairs: [Coefficients?], _ standing: Standing?) async throws -> Clip {
         let s = library[r.left]
         var channels: [[Float]]
         // Also for recordings that hold both sides themselves.
@@ -299,7 +391,7 @@ public actor LibraryAudio {
         var z = Zone(name: r.name, sampleRate: s.rate, channels: channels)
         // One loop serves both sides. Its end is judged by the sound itself.
         if let l = Self.refs(r).map({ library[$0] }).first(where: { $0.loopStart > 0 }) { z.setStoredLoop(LoopEnd.best(start: l.loopStart, storedEnd: l.loopEnd, channels: channels)) }
-        return Clip(zone: z, certainty: certainty)
+        return Clip(zone: z, standing)
     }
 
     /// Long work, on threads of its own.
@@ -318,7 +410,7 @@ public actor LibraryAudio {
         /// Everything in here can be found again, so a file that can't be read or is from another version is simply replaced.
         struct Saved: Codable {
             /// Goes up when the search gets better, so that old answers are looked for again.
-            static let current = 2
+            static let current = 3
             var version = current
             /// All by a hash of the codes, so copies of a recording and copies of the folder share them.
             var solutions: [String: Solution] = [:], silent: Set<String> = []
@@ -333,8 +425,8 @@ public actor LibraryAudio {
         }
         let url: URL?
         var saved = Saved(), changed = false, planned = false
-        /// What the person chose by ear, by the same hash, and what of it is not on the disk yet.
-        var choices: [String: Coefficients] = [:], unsaved: [String: Coefficients] = [:]
+        /// What the person chose, by the same hash, and what of it is not on the disk yet. Nil there for a choice taken back.
+        var choices: [String: Choice] = [:], unsaved: [String: Choice?] = [:]
 
         init(_ url: URL?) {
             self.url = url
@@ -345,31 +437,37 @@ public actor LibraryAudio {
             }
         }
         func knows(_ h: String) -> Bool { saved.solutions[h] != nil || saved.silent.contains(h) }
+        /// What the person chose, if it counts. Something sure goes before a guess that nobody has listened to.
+        func choice(_ h: String) -> Choice? { choices[h].flatMap { $0.pick == .byEar || saved.solutions[h]?.certainty ?? .check == .check ? $0 : nil } }
         /// What was found, with the person's choice in front.
         func solution(_ h: String) -> Solution? {
             guard let s = saved.solutions[h] else { return nil }
-            guard let c = choices[h] else { return s }
-            return Solution(c, .recovered, alternatives: Array(([s.coefficients] + s.alternatives).filter { $0 != c }.prefix(3)))
+            guard let c = choice(h) else { return s }
+            return Solution(c.pair, .recovered, alternatives: Array(([s.coefficients] + s.alternatives).filter { $0 != c.pair }.prefix(3)))
         }
     }
-    /// The choices by ear can't be worked out again, so they have a small file of their own.
+    fileprivate struct Choice: Equatable, Sendable { var pair: Coefficients, pick: Pick }
+    /// The choices can't be worked out again, so they have a small file of their own.
     private struct Choices: Codable {
         var choices: [String: Coefficients]
+        /// Those that nobody listened to. Not in older files.
+        var unheard: Set<String>?
         static func url(beside cache: URL) -> URL { cache.deletingPathExtension().appendingPathExtension("choices.plist") }
         /// Empty when there is no file. An error when there is one that can't be read now.
-        static func read(_ url: URL) throws -> [String: Coefficients] {
+        static func read(_ url: URL) throws -> [String: Choice] {
             let d: Data
             do { d = try Data(contentsOf: url) } catch CocoaError.fileReadNoSuchFile { return [:] }
-            return try PropertyListDecoder().decode(Self.self, from: d).choices
+            let f = try PropertyListDecoder().decode(Self.self, from: d)
+            return Dictionary(uniqueKeysWithValues: f.choices.map { ($0, Choice(pair: $1, pick: f.unheard?.contains($0) == true ? .unheard : .byEar)) })
         }
-        /// Adds to what is there. A file that makes no sense is put aside, not replaced.
-        static func add(_ new: [String: Coefficients], to url: URL) throws -> [String: Coefficients] {
-            var all: [String: Coefficients] = [:]
+        /// Adds to what is there, and takes out what was taken back. A file that makes no sense is put aside, not replaced.
+        static func add(_ new: [String: Choice?], to url: URL) throws -> [String: Choice] {
+            var all: [String: Choice] = [:]
             do { all = try read(url) } catch is DecodingError {
                 try FileManager.default.moveItem(at: url, to: url.deletingPathExtension().appendingPathExtension("unreadable-\(UUID().uuidString.prefix(8)).plist"))
             }
-            all.merge(new) { $1 }
-            try LibraryAudio.write(Self(choices: all), url)
+            for (h, c) in new { all[h] = c }
+            try LibraryAudio.write(Self(choices: all.mapValues(\.pair), unheard: Set(all.filter { $1.pick == .unheard }.keys)), url)
             return all
         }
     }
@@ -394,7 +492,7 @@ public actor LibraryAudio {
         let new = memory.unsaved, saved = memory.changed ? memory.saved : nil
         memory.changed = false
         let work = Task {
-            let (all, ok) = await Task.detached { () -> ([String: Coefficients]?, Bool) in
+            let (all, ok) = await Task.detached { () -> ([String: Choice]?, Bool) in
                 Self.files.withLock {
                     let all = new.isEmpty ? [:] : try? Choices.add(new, to: Choices.url(beside: url))
                     guard var saved else { return (all, true) }
@@ -405,7 +503,11 @@ public actor LibraryAudio {
                     return (all, (try? Self.write(saved, url)) != nil)
                 }
             }.value
-            if let all { memory.choices.merge(all) { a, _ in a }; memory.unsaved = memory.unsaved.filter { new[$0.key] != $0.value } }
+            if let all {
+                memory.unsaved = memory.unsaved.filter { new[$0.key] != $0.value }
+                // One taken back while this was being written must not return.
+                memory.choices.merge(all.filter { memory.unsaved[$0.key] == nil }) { a, _ in a }
+            }
             if !ok { memory.changed = true }
         }
         saving = work

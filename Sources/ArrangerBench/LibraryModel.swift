@@ -13,15 +13,19 @@ struct AddRequest {
     enum State: Equatable { case empty, reading(done: Int, total: Int), ready, unavailable(String) }
     /// The recording in the preview: the row chosen last.
     struct Focus {
-        var recording: Recording, zone: Zone? = nil, certainty: KorgCompression.Certainty? = nil, peaks: [WaveformPeaks] = []
+        var recording: Recording, zone: Zone? = nil, standing: LibraryAudio.Standing? = nil, peaks: [WaveformPeaks] = []
         /// Why it cannot be heard.
         var problem: String?
         /// Filled for a sound that needs a check. The one in use comes first, and it may be the only one.
         var answers: [LibraryAudio.Clip] = [], answer = 0
+        /// The `id` of the zone that was played last. Loading a sound is not hearing it.
+        var played: UUID?
+        var isHeard: Bool { zone != nil && played == zone?.id }
         /// Some frames look as if a bit had been flipped. Only looked for in recordings that were never compressed.
         var mayBeDamaged = false
         /// The bank held a rate with one wrong bit.
         var isRateMended = false
+        var certainty: KorgCompression.Certainty? { standing?.certainty }
         /// Counts the changes of audio, so that only a new waveform is drawn again.
         var version = 0
     }
@@ -29,6 +33,8 @@ struct AddRequest {
     struct Work {
         enum Kind { case reading, exporting }
         var text: String, done = 0, total: Int, kind = Kind.reading, isStopping = false
+        /// In seconds, once it can be told.
+        var left: Double?
         let id = UUID()
     }
 
@@ -37,6 +43,8 @@ struct AddRequest {
     @Published private(set) var chosenCount = 0
     @Published private(set) var chosenSeconds = 0.0
     @Published private(set) var shownCount = 0
+    /// How many of the chosen ones are on the list to check.
+    @Published private(set) var chosenDoubts = 0
     @Published var focus: Focus?
     @Published private(set) var work: Work?
     @Published var proposal: LibraryProposal?
@@ -52,6 +60,7 @@ struct AddRequest {
     let auditioner: Auditioner
     let side = LibrarySide()
     private(set) lazy var list = LibraryListController(self)
+    private(set) lazy var sidebar = LibrarySidebarController(self)
 
     /// Set by `AppModel`. Receives recordings ready for a multisample.
     var onAdd: ((_ zones: [Zone], _ request: AddRequest) -> Void)?
@@ -62,11 +71,25 @@ struct AddRequest {
 
     private(set) var rows = LibraryRows(), library: BankLibrary?, keyMap: KorgKeyMap?
     private(set) var chosen: [Int32] = [], shown: [Int32] = []
-    private(set) var certainty: [SampleRef: KorgCompression.Certainty] = [:]
-    /// Recordings whose sound the person has settled by ear.
-    private var settled = Set<SampleRef>()
+    /// What the search says, and what the person has decided on top of it since the folder was opened.
+    private var found: [SampleRef: LibraryAudio.Standing] = [:], decided: [SampleRef: LibraryAudio.Standing] = [:]
+    /// Decisions that can be taken back, the last one at the end.
+    @Published private(set) var decisions: [Decision] = [] { didSet { onDecision?() } }
+    struct Decision { var recordings: [Recording], work: Task<LibraryAudio.Undo, Never> }
+    /// Keeping and undoing run one after the other. What they touched is looked up again once the last one is through.
+    private var job: Task<Void, Never>?, jobs = 0, touched = Set<SampleRef>()
+    /// Nothing is being kept or taken back.
+    var isSettled: Bool { touched.isEmpty }
+    /// Compressed samples with the same audio, which share one decision whatever their names say.
+    private var twins: [SampleRef: [SampleRef]] = [:]
+    /// Set by `AppModel`, whose menu has the Undo command.
+    var onDecision: (() -> Void)?
     private(set) var outlines: [SampleRef: [Int8]] = [:]
-    var sort: (column: LibraryColumn, up: Bool)? { didSet { refilter() } }
+    var sort: (column: LibraryColumn, up: Bool)? { didSet { if isChecking { isSortedHere = true }; refilter() } }
+    /// The list to check starts with the most doubtful ones, until a column is clicked there.
+    private var isSortedHere = false
+    var isChecking: Bool { side.places == [.check] }
+    var isByDoubt: Bool { isChecking && !isSortedHere }
 
     /// Decoded audio stays in memory up to this much. Whatever is on screen fits many times.
     static let cacheBytes = 64 << 20
@@ -94,7 +117,7 @@ struct AddRequest {
     /// Tests and screenshot runs give a silent player and settings of their own.
     init(auditioner: Auditioner, defaults: UserDefaults = .standard) {
         self.auditioner = auditioner; self.defaults = defaults; loopOn = defaults.bool(forKey: "libraryLoop")
-        side.onChange = { [weak self] in self?.refilter() }
+        side.onChange = { [weak self] in self?.isSortedHere = false; self?.refilter() }
         let center = NSWorkspace.shared.notificationCenter
         for (name, gone) in [(NSWorkspace.didUnmountNotification, true), (NSWorkspace.didMountNotification, false)] {
             watchers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
@@ -119,7 +142,7 @@ struct AddRequest {
         self.folder.banks.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         if folder.keyMap == nil { self.folder.keyMap = Self.keyMap(beside: self.folder.banks[0]) }
         rows = LibraryRows(); library = nil; keyMap = nil; made = nil; store = SampleStore(limit: Self.cacheBytes, width: 4)
-        certainty = [:]; settled = []; outlines = [:]; focus = nil; secondDone = false; proposal = nil; export = nil
+        found = [:]; decided = [:]; decisions = []; touched = []; twins = [:]; comparedFor = nil; outlines = [:]; focus = nil; secondDone = false; proposal = nil; export = nil
         chosen = []; shown = []; chosenCount = 0; chosenSeconds = 0; shownCount = 0
         side.reset(); search = ""; filter = LibraryFilter(); asksForSet = false
         list.show([], choose: [], top: nil)
@@ -291,37 +314,54 @@ struct AddRequest {
         guard let library, let audio, !secondDone else { return }
         secondPass?.cancel()
         side.paused = false
-        let mine = generation, keyMap = keyMap, total = library.count
-        let counted = Relay<Int>(every: 0.25) { [weak self] n in if self?.generation == mine, self?.side.work != nil { self?.side.work = .init(text: "Comparing recordings", done: n, total: total) } }
-        side.work = .init(text: "Comparing recordings", total: total)
+        let mine = generation, keyMap = keyMap, total = library.count, isCompared = comparedFor == mine, comparing = "Comparing recordings"
+        let counted = Relay<Int>(every: 0.25) { [weak self] n in
+            // The last news can come when the next step has begun.
+            if self?.generation == mine, self?.side.work?.text == comparing { self?.side.work = .init(text: comparing, done: n, total: total) }
+        }
+        if !isCompared { side.work = .init(text: comparing, total: total) }
         secondPass = Task(priority: .utility) { [weak self] in
             do {
                 // Banks that could not be read, or can't be any more, are passed over.
-                var good = library.banks.indices.filter { !library.banks[$0].samples.isEmpty }, prints: [SampleRef: UInt64] = [:]
-                while true {
-                    do {
-                        let found = try await BankLibrary.holding(good.map { library.banks[$0] }).fingerprints { counted.send($0) { $1 } }
-                        prints = Dictionary(uniqueKeysWithValues: found.map { (SampleRef(bank: good[$0.bank], sample: $0.sample), $1) }); break
-                    } catch { guard let g = await self?.leavingOut(error, library, good) else { throw error }; good = g }
-                }
-                try Task.checkCancellation()
-                if !prints.isEmpty {
-                    let better = await Self.away(.utility) { Catalog.build(library, keyMap: keyMap, fingerprints: prints, likeness: library.likeness()) }
-                    guard let c = await self?.keepingCorrections(better, library, .utility), let self, mine == self.generation else { return }
-                    self.install(c, library)
+                var good = library.banks.indices.filter { !library.banks[$0].samples.isEmpty }
+                if !isCompared {
+                    var prints: [SampleRef: UInt64] = [:]
+                    while true {
+                        do {
+                            let found = try await BankLibrary.holding(good.map { library.banks[$0] }).fingerprints { counted.send($0) { $1 } }
+                            prints = Dictionary(uniqueKeysWithValues: found.map { (SampleRef(bank: good[$0.bank], sample: $0.sample), $1) }); break
+                        } catch { guard let g = await self?.leavingOut(error, library, good) else { throw error }; good = g }
+                    }
+                    try Task.checkCancellation()
+                    if !prints.isEmpty {
+                        let better = await Self.away(.utility) { Catalog.build(library, keyMap: keyMap, fingerprints: prints, likeness: library.likeness()) }
+                        let same = await Self.away(.utility) { () -> [SampleRef: [SampleRef]] in
+                            let all = Dictionary(grouping: prints.keys.filter { library[$0].encoding == .compressed8 }) { prints[$0]! }.values.filter { $0.count > 1 }
+                            return Dictionary(uniqueKeysWithValues: all.flatMap { g in g.map { ($0, g) } })
+                        }
+                        guard let c = await self?.keepingCorrections(better, library, .utility), let self, mine == self.generation else { return }
+                        self.twins = same
+                        self.install(c, library)
+                    }
+                    guard let self, mine == self.generation else { return }
+                    // Going on after a pause does not do this again.
+                    self.comparedFor = mine
                 }
                 guard let self, mine == self.generation else { return }
                 let packed = self.rows.catalog.recordings.filter(\.isCompressed)
                 if !packed.isEmpty {
-                    self.side.work = .init(text: "Checking compressed recordings", total: packed.count)
-                    let news = Relay<(done: Int, found: [SampleRef: KorgCompression.Certainty])>(every: 0.5) { [weak self] x in
+                    let text = "Checking compressed recordings"
+                    var clock = TimeLeft()
+                    self.side.work = .init(text: text, total: packed.count)
+                    await audio.prefer(self.wanted)
+                    let news = Relay<LibraryAudio.Progress>(every: 0.5) { [weak self] x in
                         guard let self, mine == self.generation else { return }
-                        if self.side.work != nil { self.side.work = .init(text: "Checking compressed recordings", done: x.done, total: packed.count) }
+                        if self.side.work != nil { self.side.work = .init(text: text, done: x.done, total: packed.count, left: clock.after(x.share, at: ProcessInfo.processInfo.systemUptime)) }
                         self.learn(x.found)
                     }
                     while true {
                         let some = Set(good), left = packed.filter { some.contains($0.left.bank) && $0.right.map { some.contains($0.bank) } != false }
-                        do { try await audio.prepare(left) { done, found in news.send((done, found)) { (max($0.done, $1.done), $0.found.merging($1.found) { $1 }) } }; break } catch { guard let g = await self.leavingOut(error, library, good) else { throw error }; good = g }
+                        do { try await audio.prepare(left) { news.send($0) { $1 } }; break } catch { guard let g = await self.leavingOut(error, library, good) else { throw error }; good = g }
                     }
                     news.flush()
                 }
@@ -329,13 +369,25 @@ struct AddRequest {
                 let notes = await audio.notes
                 if mine == self.generation, !notes.isEmpty { self.onMessage?("About the compressed recordings of “\(self.title)”", notes, nil) }
             } catch {
-                guard let self, mine == self.generation else { return }
+                // After a pause it may be going again already.
+                guard let self, mine == self.generation, !Task.isCancelled else { return }
                 self.side.work = nil
-                if !(error is CancellationError) { self.check(error) }
+                self.check(error)
                 self.side.paused = !self.secondDone
             }
         }
     }
+    /// The folder whose audio has been compared, by its generation.
+    private var comparedFor: Int?
+    /// What the search should do first: the rows on screen, then the chosen ones.
+    private var wanted: [SampleRef] {
+        (list.visibleRows + chosen.prefix(1000)).compactMap { i in
+            let all = rows.catalog.recordings
+            guard all.indices.contains(Int(i)), all[Int(i)].isCompressed, standing(of: all[Int(i)]) == nil else { return nil }
+            return all[Int(i)].left
+        }
+    }
+    private func hurry() { if side.work != nil, let audio { let w = wanted; if !w.isEmpty { Task { await audio.prefer(w) } } } }
     /// `good` without the bank this error is about. Nil if it is about something else, such as the whole disk.
     private func leavingOut(_ e: any Error, _ l: BankLibrary, _ good: [Int]) async -> [Int]? {
         switch e {
@@ -360,16 +412,27 @@ struct AddRequest {
     func pauseSecondPass() { secondPass?.cancel(); side.work = nil; side.paused = true }
     func resumeSecondPass() { startSecondPass() }
 
-    func learn(_ found: [SampleRef: KorgCompression.Certainty]) {
-        guard found.contains(where: { certainty[$0.key] != $0.value }) else { return }
-        certainty.merge(found) { $1 }
+    func learn(_ new: [SampleRef: LibraryAudio.Standing]) {
+        guard new.contains(where: { found[$0.key] != $0.value }) else { return }
+        found.merge(new) { $1 }
         updateChecks()
-        if side.places.contains(.check) || filter.soundOnly { refilter() } else { list.refreshMarks() }
+        if side.places.contains(.check) || filter.soundOnly { refilter(choose: Set(chosen), top: list.top) } else { list.refreshMarks() }
     }
-    /// The lower of both sides. Nil for recordings that were never compressed, or not looked at yet.
-    func certainty(of r: Recording) -> KorgCompression.Certainty? { [certainty[r.left], r.right.flatMap { certainty[$0] }].compactMap { $0 }.min() }
-    func needsCheck(_ r: Recording) -> Bool { r.isCompressed && certainty(of: r) == .check && !settled.contains(r.id) }
-    private func updateChecks() { side.checks = rows.catalog.recordings.reduce(0) { $0 + (needsCheck($1) ? 1 : 0) } }
+    /// Of both sides together. Nil for recordings that were never compressed, or not looked at yet.
+    func standing(of r: Recording) -> LibraryAudio.Standing? {
+        let a = decided[r.left] ?? found[r.left]
+        guard let right = r.right, let b = decided[right] ?? found[right] else { return a }
+        return a.map { $0 & b } ?? b
+    }
+    /// Nobody has settled it: several answers fit, or the best guess was kept without listening.
+    private func isDoubtful(_ r: Recording) -> Bool { r.isCompressed && standing(of: r).map { $0.certainty == .check || $0.pick == .unheard } ?? true }
+    func needsCheck(_ r: Recording) -> Bool { r.isCompressed && standing(of: r)?.certainty == .check }
+    private func updateChecks() {
+        let n = rows.catalog.recordings.reduce(0) { $0 + (needsCheck($1) ? 1 : 0) }
+        if side.checks != n { side.checks = n }
+        countDoubts()
+    }
+    private func countDoubts() { let n = chosenRecordings.reduce(0) { $0 + (needsCheck($1) ? 1 : 0) }; if chosenDoubts != n { chosenDoubts = n } }
 
     // MARK: The disk
 
@@ -432,9 +495,10 @@ struct AddRequest {
         var r = out ?? Array(0..<Int32(rows.count))
         if filter.isOn {
             let all = rows.catalog.recordings
-            r = r.filter { i in let x = all[Int(i)]; return filter.keeps(x) && (!filter.soundOnly || !x.isCompressed || (certainty(of: x) ?? .check) > .check || settled.contains(x.id)) }
+            r = r.filter { i in let x = all[Int(i)]; return filter.keeps(x) && !(filter.soundOnly && isDoubtful(x)) }
         }
-        if !inOrder { r = rows.sorted(r, by: sort?.column ?? .bank, ascending: sort?.up ?? true) }
+        if isByDoubt { let all = rows.catalog.recordings; r = rows.sorted(r) { self.standing(of: all[Int($0)])?.doubt ?? 0 } } else if !inOrder { r = rows.sorted(r, by: sort?.column ?? .bank, ascending: sort?.up ?? true) }
+        list.showSort(isByDoubt ? nil : sort)
         shown = r
         if shownCount != r.count { shownCount = r.count }
         list.show(r, choose: choose, top: top)
@@ -457,6 +521,8 @@ struct AddRequest {
         if chosenCount != picked.count { chosenCount = picked.count }
         let s = picked.reduce(0.0) { $0 + rows.catalog.recordings[Int($1)].duration }
         if chosenSeconds != s { chosenSeconds = s }
+        countDoubts()
+        if picked.count > 1 { hurry() }
         if picked.isEmpty { listening?.cancel(); auditioner.stop(); focus = nil }
         if let last { listen(to: last, play: playOnSelect, repeated: repeated) }
     }
@@ -504,7 +570,7 @@ struct AddRequest {
         let asked = ContinuousClock.now, r = rows.catalog.recordings[Int(i)], mine = generation
         listening?.cancel(); ahead?.cancel(); drawing?.cancel()
         if !play { auditioner.stop() }
-        focus = Focus(recording: r, certainty: certainty(of: r), version: (focus?.version ?? 0) + 1)
+        focus = Focus(recording: r, standing: standing(of: r), version: (focus?.version ?? 0) + 1)
         guard isConnected else { focus?.problem = "“\(volume)” is not connected."; return }
         guard r.frames > 0, let audio else { focus?.problem = "The details of this recording are still being read."; return }
         let wait = repeated && play ? max(.zero, .milliseconds(80) - (asked - lastStart)) : .zero
@@ -526,7 +592,7 @@ struct AddRequest {
                     guard !Task.isCancelled else { return }
                     if odd { self.focus?.mayBeDamaged = true }
                 }
-                if clip.certainty == .check, !self.settled.contains(r.id) {
+                if self.needsCheck(r) {
                     let all = (try? await audio.answers(r)) ?? []
                     guard !Task.isCancelled else { return }
                     self.focus?.answers = all
@@ -542,13 +608,17 @@ struct AddRequest {
         }
     }
     private func show(_ clip: LibraryAudio.Clip) {
-        focus?.zone = clip.zone; focus?.certainty = clip.certainty
+        focus?.zone = clip.zone; focus?.standing = clip.standing
         guard let id = focus?.recording.left else { return }
-        if let c = clip.certainty { learn([id: c]) }
+        if let c = clip.standing { learn([id: c]) }
         if outlines[id] == nil { outlines[id] = Self.outline(clip.zone); list.refreshWave(id) }
     }
     private func start(_ z: Zone, from frame: Int = 0) {
-        auditioner.play(z, from: frame, looping: loopOn && z.validLoop != nil) { [weak self] e in self?.focus?.problem = e.localizedDescription }
+        focus?.played = z.id
+        auditioner.play(z, from: frame, looping: loopOn && z.validLoop != nil) { [weak self] e in
+            self?.focus?.problem = e.localizedDescription
+            if self?.focus?.played == z.id { self?.focus?.played = nil }
+        }
     }
     static func explain(_ e: any Error, gone: Bool = false) -> String {
         if case BankError.unsupported = e { return "This recording uses Korg's 8-bit compression, and its sound could not be recovered." }
@@ -580,17 +650,70 @@ struct AddRequest {
             if focus?.recording.left == ref, focus?.answer == n { focus?.peaks = peaks; focus?.version += 1 }
         }
     }
-    /// Keeps the one that is on, from now on and in every export.
+    /// Keeps the one that is on, from now on and in every export, and goes on to the next that needs a check.
     func keepAnswer() {
-        guard let f = focus, f.answers.indices.contains(f.answer), let audio else { return }
-        let r = f.recording, z = f.answers[f.answer].zone
-        settled.insert(r.id)
-        outlines[r.left] = Self.outline(z)
-        focus?.answers = []; focus?.answer = 0
-        updateChecks(); list.refreshWave(r.left)
-        Task { await audio.choose(f.answer, for: r); if side.places.contains(.check) { refilter() } else { list.refreshMarks() } }
+        guard let f = focus, needsCheck(f.recording) else { return }
+        let r = f.recording, n = f.answers.indices.contains(f.answer) ? f.answer : 0, heard = f.isHeard
+        if let z = f.zone { outlines[r.left] = Self.outline(z) }
+        decide([r], heard ? .byEar : .unheard) { n > 0 ? await $0.choose(n, for: r, byEar: heard) : await $0.accept([r], byEar: heard) }
     }
-    func isSettled(_ r: Recording) -> Bool { settled.contains(r.id) }
+    /// Keeps the best guess for all chosen recordings that need a check, without asking about each.
+    func keepBestGuesses() {
+        let all = chosenRecordings.filter(needsCheck)
+        decide(all, .unheard) { await $0.accept(all, byEar: false) }
+    }
+    private func decide(_ all: [Recording], _ pick: LibraryAudio.Pick, _ act: @escaping (LibraryAudio) async -> LibraryAudio.Undo) {
+        guard !all.isEmpty, let audio else { return }
+        for s in alike(all.flatMap(Self.sides).filter { (decided[$0] ?? found[$0])?.certainty == .check }) { decided[s] = .init(.recovered, pick: pick) }
+        // The next one below, or else the nearest above.
+        let at = all.compactMap { rows.rowOf[$0.id].flatMap(list.position) }, ids = Set(all.map(\.id))
+        func open(_ i: Int) -> Bool { let r = rows.catalog.recordings[Int(shown[i])]; return !ids.contains(r.id) && needsCheck(r) }
+        let next = isChecking ? at.max().flatMap { a in (a + 1..<max(a + 1, shown.count)).first(where: open) ?? (0..<a).last(where: open) }.map { shown[$0] } : nil
+        // One after the other, so that they are taken back in the right order.
+        let before = job, work = Task { await before?.value; return await act(audio) }
+        decisions.append(Decision(recordings: all, work: work))
+        follow(Task { _ = await work.value }, all, audio)
+        if let r = focus?.recording, ids.contains(r.id) { focus?.standing = standing(of: r); focus?.answers = []; focus?.answer = 0 }
+        updateChecks()
+        guard isChecking else { list.refreshMarks(); for r in all { list.refreshWave(r.left) }; return }
+        refilter(choose: next.map { [$0] } ?? [], top: list.top)
+        if let next { list.reveal(next); listen(to: next, play: playOnSelect) }
+    }
+    /// Takes the last decision back and shows what it was about.
+    func undoDecision() {
+        guard let d = decisions.popLast(), let audio else { return }
+        let before = job
+        follow(Task { await before?.value; await audio.undo(await d.work.value) }, d.recordings, audio) { [self] in
+            let back = d.recordings.compactMap { rows.rowOf[$0.id] }
+            if side.places.contains(.check) { refilter(choose: Set(back), top: list.top) }
+            if let i = back.first, isChecking { list.reveal(i) }
+            if let i = back.count == 1 ? back[0] : focusRow { listen(to: i, play: false) }
+        }
+    }
+    private static func sides(_ r: Recording) -> [SampleRef] { [r.left, r.right].compactMap { $0 } }
+    private func alike(_ s: some Sequence<SampleRef>) -> Set<SampleRef> { Set(s.flatMap { twins[$0] ?? [$0] }) }
+    /// Shows what is really kept once `work` is done, for these recordings and all with the same audio. If something else was
+    /// decided meanwhile, that does it for both.
+    private func follow(_ work: Task<Void, Never>, _ about: [Recording], _ audio: LibraryAudio, then: (() -> Void)? = nil) {
+        job = work; jobs += 1; touched.formUnion(about.flatMap(Self.sides))
+        let number = jobs, mine = generation
+        Task {
+            await work.value
+            guard mine == generation, number == jobs else { return }
+            let refs = alike(touched), now = await audio.standing(rows.catalog.recordings.filter { Self.sides($0).contains(where: refs.contains) })
+            guard mine == generation, number == jobs else { return }
+            touched = []
+            let changed = refs.contains { (decided[$0] ?? found[$0]) != (now[$0] ?? found[$0]) }
+            for s in refs { decided[s] = now[s] }
+            if changed {
+                updateChecks()
+                if let r = focus?.recording { focus?.standing = standing(of: r) }
+                if side.places.contains(.check) || filter.soundOnly { refilter(choose: Set(chosen), top: list.top) } else { list.refreshMarks() }
+            }
+            then?()
+        }
+    }
+    var undoTitle: String? { decisions.last.map { $0.recordings.count == 1 ? "Undo Keep Sound" : "Undo Keep \($0.recordings.count.formatted()) Sounds" } }
 
     // MARK: Small waveforms
 
@@ -608,6 +731,7 @@ struct AddRequest {
     func drawVisible() {
         drawing?.cancel()
         guard isConnected, let audio else { return }
+        hurry()
         drawing = Task(priority: .utility) { [weak self] in
             try? await Task.sleep(for: .milliseconds(90))
             guard let self, !Task.isCancelled else { return }
@@ -619,7 +743,7 @@ struct AddRequest {
                     let clip = try await audio.clip(r)
                     let o = await Self.away(.utility) { Self.outline(clip.zone) }
                     self.outlines[r.left] = o
-                    if let c = clip.certainty { self.learn([r.left: c]) }
+                    if let c = clip.standing { self.learn([r.left: c]) }
                     self.list.refreshWave(r.left)
                 } catch {
                     if await self.isGone(error) { return self.check(error) }
@@ -740,6 +864,8 @@ struct AddRequest {
     struct Row: Identifiable { var place: LibraryPlace, name: String, count: Int, problem: String?, isExact = false; var id: LibraryPlace { place } }
     @Published var places: Set<LibraryPlace> = [.all] { didSet { if places != oldValue { onChange() } } }
     @Published fileprivate(set) var checks = 0
+    /// The groups that are folded out.
+    @Published var open = Set<LibraryPlace>()
     /// Set together with `banks`, which tells SwiftUI.
     fileprivate(set) var total = 0, copies = 0, copyBytes = 0, instruments: [Row] = [], loops: [Row] = [], folders: [Row] = [], missing: [String] = []
     @Published fileprivate(set) var banks: [Row] = []
@@ -748,7 +874,7 @@ struct AddRequest {
     @Published fileprivate(set) var paused = false
     var onChange: () -> Void = {}
 
-    fileprivate func reset() { places = [.all]; total = 0; checks = 0; copies = 0; copyBytes = 0; instruments = []; loops = []; folders = []; banks = []; missing = []; work = nil; paused = false }
+    fileprivate func reset() { places = [.all]; total = 0; checks = 0; copies = 0; copyBytes = 0; instruments = []; loops = []; folders = []; banks = []; missing = []; work = nil; paused = false; open = [] }
     fileprivate func show(_ r: LibraryRows, _ l: BankLibrary) {
         func list(_ p: LibraryPlace) -> [Row] {
             r.catalog.groups.filter { LibraryRows.place(of: $0.kind) == p }.map { g in

@@ -65,6 +65,7 @@ struct ArrangerBenchApp: App {
     // Read by the views of the Styles workspace.
     @AppStorage("showMixer") private var showMixer = true
     @AppStorage("showVelocity") private var showVelocity = true
+    @AppStorage("showChecklist") private var showChecklist = false
 
     var body: some Scene {
         Window("Arranger Bench", id: "main") {
@@ -110,7 +111,7 @@ struct ArrangerBenchApp: App {
             Button("Export This Chord Variation…") { model.exportPart() }.disabled(!inStyle || model.cv?.isEmpty != false)
         }
         CommandGroup(replacing: .undoRedo) {
-            Button(model.undoTitle) { model.undo() }.keyboardShortcut("z").disabled(isBusy || !model.canUndo && model.pendingEdit == nil)
+            Button(model.undoTitle) { model.undo() }.keyboardShortcut("z").disabled(isBusy || model.libraryUndo == nil && !model.canUndo && model.pendingEdit == nil)
             Button(model.redoTitle) { model.redo() }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(isBusy || !model.canRedo)
         }
         CommandGroup(after: .pasteboard) {
@@ -123,12 +124,14 @@ struct ArrangerBenchApp: App {
             Button("Styles") { model.workspace = .styles }.keyboardShortcut("3")
             Divider()
             Toggle("Show Mixer", isOn: $showMixer).disabled(model.workspace != .styles)
+            Toggle("Show Checklist", isOn: $showChecklist).disabled(model.workspace != .styles)
             Toggle("Show Velocity", isOn: $showVelocity).disabled(model.workspace != .styles)
             Divider()
         }
         CommandMenu("Sample") {
             Group {
                 Button("Play or Stop") { model.playChosenSample() }.disabled(model.selectedZones.isEmpty)
+                Button("Select New Samples") { model.selectNew() }.disabled(model.newIDs.isEmpty)
                 Divider()
                 Button("Detect Pitch") { model.detect() }.keyboardShortcut("d").disabled(model.targetIDs.isEmpty)
                 Button("Auto Map") { model.editSamples("Auto Map") { $0.autoMap() } }.keyboardShortcut("m", modifiers: [.command, .shift])
@@ -144,8 +147,8 @@ struct ArrangerBenchApp: App {
                 Button(model.recording ? "Stop Recording" : "Record") { model.toggleRecord() }.keyboardShortcut("r").disabled(model.devices.isEmpty || !model.midiOn)
                 Toggle("Metronome", isOn: $model.click).keyboardShortcut("k")
                 Divider()
-                Button("Transpose Track Up") { model.transposeTrack(1) }.keyboardShortcut(.upArrow, modifiers: .option)
-                Button("Transpose Track Down") { model.transposeTrack(-1) }.keyboardShortcut(.downArrow, modifiers: .option)
+                Button("Transpose Track Up") { model.transposeTrack(1) }.keyboardShortcut(.upArrow, modifiers: .option).disabled(model.isGuitarTrack)
+                Button("Transpose Track Down") { model.transposeTrack(-1) }.keyboardShortcut(.downArrow, modifiers: .option).disabled(model.isGuitarTrack)
             }.disabled(!inStyle)
             Divider()
             Group {
@@ -155,6 +158,7 @@ struct ArrangerBenchApp: App {
         }
         CommandGroup(replacing: .help) {
             Button("Welcome to Arranger Bench") { model.showWelcome() }.disabled(isBusy)
+            Button("Try It on Your Keyboard…") { model.showTestKit() }.disabled(isBusy)
             Link("Arranger Bench Help", destination: URL(string: "https://github.com/idangmalka/arranger-bench#readme")!)
             Link("Report a Problem", destination: URL(string: "https://github.com/idangmalka/arranger-bench/issues")!)
         }
@@ -226,7 +230,7 @@ struct ContentView: View {
         }
         .disabled(model.busy)
         .overlay { if let p = model.progress { ProgressCard(progress: p) } }
-        .sheet(item: $model.export) { ExportSheet(kind: $0).environmentObject(model) }
+        .sheet(item: $model.export) { k in Group { if k == .testKit { KeyboardTestKitSheet() } else { ExportSheet(kind: k) } }.environmentObject(model) }
         .sheet(item: $model.styleChoice) { StyleChooser(choice: $0).environmentObject(model) }
     }
 }

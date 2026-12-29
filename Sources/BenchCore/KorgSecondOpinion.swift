@@ -19,17 +19,18 @@ struct KorgSecondOpinion {
         /// Uncertainty of the measured numbers: the variances and what they share.
         var spread = (0.0, 0.0, 0.0)
         var peak = 0.0
+        /// How many frames carry the sound: all of them for a steady one, a few hundred for a long note that dies away at once.
+        var body = 0.0
+        /// The likely range: with 1 in 50 the right numbers lie outside.
+        var ends: [Pair] = []
     }
 
     /// The numbers are cut to 1/16384, so the middle of that step is the best guess.
     private static let cut = 0.5 / 16384
     private static let steps = (0..<256).map { KorgRecovery.curve(Double($0 > 127 ? $0 - 256 : $0)) }
 
-    /// log2 of 1...2 in 2048 steps.
-    private static let logs = (0...2048).map { log2(1 + Double($0) / 2048) }
-
     private let codes: UnsafeBufferPointer<UInt8>, isCancelled: () -> Bool
-    private let value: [Double], variance: [Double], noise: Double
+    private let value: [Double], variance: [Double], noise: Double, measured: KorgSums
 
     init(_ codes: UnsafeBufferPointer<UInt8>, isCancelled: @escaping () -> Bool = { false }) {
         self.codes = codes; self.isCancelled = isCancelled
@@ -37,6 +38,7 @@ struct KorgSecondOpinion {
         var sum = 0.0
         for c in codes { sum += variance[Int(c)] }
         noise = sum
+        measured = KorgSums(codes, fed: Self.steps, out: value)
     }
 
     /// What most likely stood where each code is now, and how uncertain that is. Codes that are common next to rare ones pull the guess.
@@ -85,7 +87,7 @@ struct KorgSecondOpinion {
 
     private func sums(_ a: Lanes, _ b: Lanes) throws -> (Lanes, Lanes, Lanes) {
         if isCancelled() { throw Cancelled() }
-        return KorgRecovery.sums(codes, Self.steps, value, a, b)
+        return measured(a, b)
     }
     /// How far each pair is from the one that is measured with it.
     private func miss(_ a: Lanes, _ b: Lanes) throws -> (Lanes, Lanes) {
@@ -113,19 +115,19 @@ struct KorgSecondOpinion {
     private func examine(_ s: inout Answer) throws {
         if isCancelled() { throw Cancelled() }
         let (a, b) = (s.pair.c0, s.pair.c1)
-        var y1 = 0.0, y2 = 0.0, z1 = 0.0, z2 = 0.0, z3 = 0.0, z4 = 0.0, v1 = 0.0, v2 = 0.0, peak = 0.0, r = (0.0, 0.0, 0.0)
+        var y1 = 0.0, y2 = 0.0, z1 = 0.0, z2 = 0.0, z3 = 0.0, z4 = 0.0, v1 = 0.0, v2 = 0.0, peak = 0.0, fourth = 0.0, r = (0.0, 0.0, 0.0)
         var c00 = 0.0, c01 = 0.0, c02 = 0.0, c11 = 0.0, c12 = 0.0, c22 = 0.0
         Self.steps.withUnsafeBufferPointer { t in value.withUnsafeBufferPointer { value in variance.withUnsafeBufferPointer { variance in
             for q in codes {
                 let p = a * y1 + b * y2, z = p + value[Int(q)]
                 peak = max(peak, abs(z))
-                r.0 += z * z; r.1 += z * z1; r.2 += z * z2
+                r.0 += z * z; r.1 += z * z1; r.2 += z * z2; fourth += z * z * z * z
                 let w0 = 2 * z2, w1 = z1 + z3, w2 = z + z4, x0 = v2 * w0, x1 = v2 * w1
                 c00 += x0 * w0; c01 += x0 * w1; c02 += x0 * w2; c11 += x1 * w1; c12 += x1 * w2; c22 += v2 * w2 * w2
                 v2 = v1; v1 = variance[Int(q)]; z4 = z3; z3 = z2; z2 = z1; z1 = z; y2 = y1; y1 = p + t[Int(q)]
             }
         } } }
-        s.peak = peak
+        s.peak = peak; s.body = r.0 * r.0 / (fourth + 1e-9)
         r.0 += noise
         let h = 1e-7 * r.0, m = Self.limited(Self.filter(r.0, r.1, r.2), s.kind)
         let moved = [Self.filter(r.0 + h, r.1, r.2), Self.filter(r.0, r.1 + h, r.2), Self.filter(r.0, r.1, r.2 + h)].map { Self.limited($0, s.kind) }
@@ -136,45 +138,44 @@ struct KorgSecondOpinion {
 
     /// Encodes the decoded recording again, with numbers that are known this time, and measures how far off the method is.
     private func calibrate(_ s: inout Answer, _ runs: Int) throws {
-        let (a, b) = (s.pair.c0, s.pair.c1), n = codes.count, t = Self.steps
-        var x = [Double](repeating: 0, count: n), y1 = 0.0, y2 = 0.0, r = (0.0, 0.0, 0.0)
-        for i in 0..<n {
-            let p = a * y1 + b * y2, k = Int(codes[i])
-            x[i] = p + value[k]; r.0 += x[i] * x[i]
-            if i > 0 { r.1 += x[i] * x[i - 1] }
-            if i > 1 { r.2 += x[i] * x[i - 2] }
-            y2 = y1; y1 = p + t[k]
-        }
-        let e = Self.limited(Self.filter(r.0, r.1, r.2), s.kind)
-        // The runs go side by side, because each code has to wait for the one before it.
-        var off = (0.0, 0.0), copy = [UInt8](repeating: 0, count: n * runs)
-        if isCancelled() { throw Cancelled() }
-        x.withUnsafeBufferPointer { x in t.withUnsafeBufferPointer { t in Self.logs.withUnsafeBufferPointer { logs in copy.withUnsafeMutableBufferPointer { copy in
-            withUnsafeTemporaryAllocation(of: (y1: Double, y2: Double, seed: UInt64).self, capacity: runs) { state in
-                for j in 0..<runs { state[j] = (0, 0, 88_172_645_463_325_252 &* UInt64(2 * j + 1)) }
-                for i in 0..<n { for j in 0..<runs {
-                    var (y1, y2, seed) = state[j]
-                    let p = e.0 * y1 + e.1 * y2, d = x[i] - p
-                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
-                    // The place on the curve, 128 · log256(1 + 255·|d|/32768), from the bits of the number and a table.
-                    let bits = (1 + abs(d) * (255.0 / 32768)).bitPattern, slot = Int(bits >> 41) & 2047
-                    let rest = Double(bitPattern: bits & 0x1FF_FFFF_FFFF | 0x3FF0_0000_0000_0000) - 1
-                    let u = 16 * (Double(Int(bits >> 52) - 1023) + logs[slot] + rest * (logs[slot + 1] - logs[slot]) * 2048)
-                    let k = min(max(Int(((d < 0 ? -u : u) + 0.5 + Double(seed >> 11) / 9_007_199_254_740_992).rounded(.down)), -128), 127) & 255
-                    copy[j * n + i] = UInt8(k); y2 = y1; y1 = p + t[k]
-                    state[j] = (y1, y2, seed)
-                } }
-            }
-        } } } }
-        for j in 0..<runs {
-            try copy.withUnsafeBufferPointer { all in
-                let q = KorgSecondOpinion(UnsafeBufferPointer(rebasing: all[(j * n)..<((j + 1) * n)]), isCancelled: isCancelled), r = try q.sums(Lanes(repeating: e.0), Lanes(repeating: e.1))
-                let l = Self.limited(Self.filter(r.0[0] + q.noise, r.1[0], r.2[0]), s.kind)
-                off.0 += (l.0 - e.0) / Double(runs); off.1 += (l.1 - e.1) / Double(runs)
-            }
+        let all = try sums(Lanes(repeating: s.pair.c0), Lanes(repeating: s.pair.c1)), r = (all.0[0], all.1[0], all.2[0]), e = Self.limited(Self.filter(r.0, r.1, r.2), s.kind)
+        var off = (0.0, 0.0)
+        for run in 0..<runs {
+            if isCancelled() { throw Cancelled() }
+            let d = again(s.pair, e, run), l = Self.limited(Self.filter(r.0 + d.0, r.1 + d.1, r.2 + d.2), s.kind)
+            off.0 += (l.0 - e.0) / Double(runs); off.1 += (l.1 - e.1) / Double(runs)
         }
         let share = s.kind == .plain ? 1.6 : s.kind == .complexPoles ? 1.1 : 1
         if abs(off.0) < 0.02, abs(off.1) < 0.02 { s.bias = (off.0 * share, off.1 * share) }
+    }
+    /// What encoding again with `e` adds to the three sums. Eight parts of the recording go side by side, because every code has to
+    /// wait for the one before it. Each has a run-up, after which nothing is left of a wrong start.
+    private func again(_ c: Pair, _ e: (Double, Double), _ run: Int) -> (Double, Double, Double) {
+        typealias Bits = SIMD8<UInt64>
+        let part = codes.count / 8, lead = 800
+        func every(_ v: Double) -> Lanes { Lanes(repeating: v) }
+        let a = every(e.0), b = every(e.1), c0 = every(c.c0), c1 = every(c.c1), one = every(1), half = every(0.5)
+        // y is what the encoder feeds back, z what comes out; u and x are the same for the recording it is given.
+        var y1 = Lanes.zero, y2 = y1, z1 = y1, z2 = y1, u1 = y1, u2 = y1, x1 = y1, x2 = y1, r0 = y1, r1 = y1, r2 = y1, seed = Bits.zero
+        for k in 0..<8 { seed[k] = 88_172_645_463_325_252 &* UInt64(2 * (8 * run + k) + 1) }
+        // One more place, for what is before the start.
+        (Self.steps + [0]).withUnsafeBufferPointer { t in (value + [0]).withUnsafeBufferPointer { value in variance.withUnsafeBufferPointer { variance in
+            for i in -lead..<part {
+                var fed = Lanes.zero, out = Lanes.zero, wide = Lanes.zero
+                for j in 0..<8 { let at = j * part + i, k = at < 0 ? 256 : Int(codes[at]); fed[j] = t[k]; out[j] = value[k] }
+                let q = c1 * u2 + c0 * u1, x = q + out, p = b * y2 + a * y1, d = x - p
+                u2 = u1; u1 = q + fed
+                seed ^= seed &<< 13; seed ^= seed &>> 7; seed ^= seed &<< 17
+                let code = (KorgRecovery.place(d) + half + unsafeBitCast(seed &>> 12 | 0x3FF0_0000_0000_0000, to: Lanes.self) - one).rounded(.down)
+                // As a whole number, which can only be too large in a sound that is far too loud.
+                let whole = unsafeBitCast(code + 6_755_399_441_055_744, to: SIMD8<Int64>.self) &- unsafeBitCast(6_755_399_441_055_744.0, to: Int64.self)
+                for j in 0..<8 { let k = Int(min(max(whole[j], -128), 127)) & 255; fed[j] = t[k]; out[j] = value[k]; wide[j] = variance[k] }
+                let z = p + out
+                if i >= 0 { r0 += z * z + wide - x * x; r1 += z * z1 - x * x1; r2 += z * z2 - x * x2 }
+                z2 = z1; z1 = z; x2 = x1; x1 = x; y2 = y1; y1 = p + fed
+            }
+        } } }
+        return (r0.sum(), r1.sum(), r2.sum())
     }
 
     // MARK: Finding every answer
@@ -349,7 +350,7 @@ struct KorgSecondOpinion {
         return out
     }
 
-    private func solve() throws -> [Answer] {
+    private func solve(_ also: [Pair]) throws -> [Answer] {
         let most = 24
         var out: [Answer] = [], near: [(pair: Pair, miss: Double)] = []
         func add(_ p: Pair, _ kind: Kind) {
@@ -371,6 +372,12 @@ struct KorgSecondOpinion {
             let r = try doublePoles(sign)
             for x in r.found { add(double(x), .realPoles) }
             if let n = r.near, n.miss < 3e-3 { add(double(n.at), .realPoles) }
+        }
+        // What the first method found and this one did not. Noise can hide an answer from either.
+        for p in also where !out.contains(where: { hypot($0.pair.c0 - p.c0, $0.pair.c1 - p.c1) < 0.01 }) {
+            if p.c0 * p.c0 / 4 + p.c1 > -1e-9, p.c1 < -0.81 { add(p, .realPoles); continue }
+            let r = try newton(p, []), at = r.miss < 3e-3 && hypot(r.pair.c0 - p.c0, r.pair.c1 - p.c1) < 0.1 ? r.pair : p
+            if !out.contains(where: { hypot($0.pair.c0 - at.c0, $0.pair.c1 - at.c1) < 0.01 }) { add(at, Self.kind(at.c0, at.c1) ?? .plain) }
         }
         for i in out.indices { try examine(&out[i]) }
         return out
@@ -450,7 +457,11 @@ struct KorgSecondOpinion {
             }
             doubt = vx * vx * s.spread.0 + 2 * vx * vy * s.spread.1 + vy * vy * s.spread.2 + 0.09 * pow(vx * s.bias.0 + vy * s.bias.1, 2)
         }
-        for i in stride(from: 0, to: n, by: 8) { let p = try peaks(Lanes(a[i..<(i + 8)]), Lanes(b[i..<(i + 8)])); for k in 0..<8 { peak[i + k] = p[k] } }
+        // Eight places say whether the limit of 16 bits plays a part at all. If not, the others need no pass of their own.
+        let few = (0..<8).map { $0 * (n - 1) / 7 }, some = try peaks(Lanes(few.map { a[$0] }), Lanes(few.map { b[$0] }))
+        if some.max() < 24_000 || some.min() > 40_000 { for i in 0..<n { let j = min(few.lastIndex { $0 <= i }!, 6), x = Double(i - few[j]) / Double(few[j + 1] - few[j]); peak[i] = some[j] + x * (some[j + 1] - some[j]) } } else {
+            for i in stride(from: 0, to: n, by: 8) { let p = try peaks(Lanes(a[i..<(i + 8)]), Lanes(b[i..<(i + 8)])); for k in 0..<8 { peak[i + k] = p[k] } }
+        }
         for i in 0..<n where !(peak[i] < 1e9 && abs(r[i]) < 10) { ok[i] = false; peak[i] = 1e9; r[i] = 10 }
 
         // How well the best place explains the measurement. If none does fully, allow for that much more doubt.
@@ -478,11 +489,14 @@ struct KorgSecondOpinion {
             let mass = upTo[i] - upTo[from], gap = from > middle ? from - middle : i - 1 < middle ? middle - i + 1 : 0, score = mass * (gap == 0 ? 1e6 : gap < fine * 3 ? 1e2 : 1)
             if score > piece.score { piece = (from, mass, score) }
         }
-        let want = upTo[piece.from] + 0.5 * piece.mass
-        var m = 0
-        while m < cells - 1, upTo[m + 1] < want { m += 1 }
-        let at = m / fine, x = (Double(m % fine) + 0.5) / Double(fine)
-        s.pair = Pair(c0: a[at] + (a[at + 1] - a[at]) * x, c1: b[at] + (b[at + 1] - b[at]) * x)
+        func place(_ share: Double) -> Pair {
+            let want = upTo[piece.from] + share * piece.mass
+            var m = 0
+            while m < cells - 1, upTo[m + 1] < want { m += 1 }
+            let at = m / fine, x = (Double(m % fine) + 0.5) / Double(fine)
+            return Pair(c0: a[at] + (a[at + 1] - a[at]) * x, c1: b[at] + (b[at + 1] - b[at]) * x)
+        }
+        s.pair = place(0.5); s.ends = [place(0.01), place(0.99)]
         if s.kind != .realPoles, let k = Self.kind(s.pair.c0, s.pair.c1) { s.kind = k }
 
         // Every filter is equally likely at first, on the scale the ear uses for its bass. The volume of what fits does the rest.
@@ -509,17 +523,15 @@ struct KorgSecondOpinion {
         return 10 * log10(power / (error + 1e-9 * power + 1e-9))
     }
 
-    /// Every answer, the most likely one first.
-    func answers() throws -> [Answer] {
-        let n = codes.count
-        var out: [Answer] = []
-        for var s in try solve() where s.peak < 200_000 {
-            for round in 0..<2 {
-                try calibrate(&s, n < 20_000 ? 8 : n < 100_000 ? 4 : 2)
-                try weigh(&s, round == 0 ? 0.06 : 0.03)
-                if s.weight <= 0 { break }
-                if round == 0 { try examine(&s) }
-            }
+    /// Every answer, the most likely one first. `also` are answers found in another way, to be weighed with the rest.
+    func answers(_ also: [Pair] = []) throws -> [Answer] {
+        let n = codes.count, runs = n < 20_000 ? 8 : n < 100_000 ? 4 : 2
+        var all = try solve(also).filter { $0.peak < 200_000 }, out: [Answer] = []
+        for i in all.indices { try calibrate(&all[i], runs); try weigh(&all[i], 0.06) }
+        // A second look from the better place, for those that can still matter.
+        let most = all.map(\.weight).max() ?? 0
+        for var s in all where s.weight > most * 1e-7 {
+            try examine(&s); try calibrate(&s, runs); try weigh(&s, 0.03)
             guard s.weight > 0 else { continue }
             if let i = out.lastIndex(where: { abs($0.pair.c0 - s.pair.c0) + abs($0.pair.c1 - s.pair.c1) <= 0.1 && Self.likeness(codes, s.pair, $0.pair) > 25 }) {
                 if s.weight > out[i].weight { out[i] = s }

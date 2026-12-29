@@ -3,7 +3,7 @@ import SwiftUI
 
 /// A multisample or drum kit as the app would make it, for the person to look over before anything changes.
 struct LibraryProposal: Identifiable {
-    struct Clip: Sendable { var zone: Zone, certainty: KorgCompression.Certainty?, root: RootGuess? }
+    struct Clip: Sendable { var zone: Zone, standing: LibraryAudio.Standing?, root: RootGuess? }
     struct Line: Identifiable {
         var recording: Recording, bank: String, own: [String], included = true
         /// What only the layout shows. A line that is left out keeps what was last said about it.
@@ -18,7 +18,10 @@ struct LibraryProposal: Identifiable {
     private(set) var lines: [Line] = [], multisamples: [Multisample] = [], failures: [LibraryExport.Failure]
     /// Where the keys come from.
     private(set) var source = ""
-    private let catalog: Catalog, group: RecordingGroup?, clips: [SampleRef: Clip]
+    /// Nothing here has a clear pitch, as with drums and loops. It is said once for all of them, with a drum kit as the way out.
+    private(set) var isUnpitched = false
+    private let catalog: Catalog, clips: [SampleRef: Clip]
+    private var group: RecordingGroup?
 
     init(place: AddRequest.Place, catalog: Catalog, group: RecordingGroup?, clips: [SampleRef: Clip], failures: [LibraryExport.Failure], bankNames: [String], marked: (Recording) -> Bool, order: [Recording]) {
         self.place = place; self.catalog = catalog; self.clips = clips; self.failures = failures
@@ -26,11 +29,12 @@ struct LibraryProposal: Identifiable {
         some?.members = group?.members.filter { clips[catalog.recordings[$0].id] != nil } ?? []
         self.group = some
         name = group?.name ?? LibraryRows.sharedName(order.map(\.name)) ?? (place == .newDrumKit ? "New Drum Kit" : Multisample.unnamed)
+        isUnpitched = place != .newDrumKit && group?.kind != .keyMap && !clips.isEmpty && clips.values.allSatisfy { $0.root?.isClear != true }
         for r in order {
             guard let c = clips[r.id] else { continue }
             var doubts: [String] = []
-            if marked(r) || c.certainty == .check { doubts.append("Check the sound by ear") }
-            if place != .newDrumKit, group?.kind != .keyMap, let d = c.root?.doubt { doubts.append(d) }
+            if marked(r) || c.standing?.certainty == .check { doubts.append("Check the sound by ear") } else if c.standing?.pick == .unheard { doubts.append("Best guess, not listened to") }
+            if place != .newDrumKit, group?.kind != .keyMap, !isUnpitched, let d = c.root?.doubt { doubts.append(d) }
             if r.pairing == .probablePair { doubts.append("Left and right may not belong together") }
             if r.pairing == .otherSideMissing { doubts.append("Other side not found") }
             lines.append(Line(recording: r, bank: bankNames.indices.contains(r.left.bank) ? bankNames[r.left.bank] : "", own: doubts))
@@ -41,12 +45,21 @@ struct LibraryProposal: Identifiable {
     var zoneCount: Int { multisamples.reduce(0) { $0 + $1.zones.count } }
 
     mutating func include(_ id: SampleRef, _ on: Bool) { if let i = lines.firstIndex(where: { $0.id == id }) { lines[i].included = on; arrange() } }
+    /// The same recordings as a drum kit. It asks nothing about pitch.
+    mutating func makeDrumKit() {
+        if name == Multisample.unnamed { name = "New Drum Kit" }
+        place = .newDrumKit; isUnpitched = false; group = nil
+        arrange()
+    }
+    /// Without those to check, something is still left.
+    var canLeaveOutDoubtful: Bool { lines.contains { $0.included && $0.doubts.isEmpty } }
     mutating func includeDoubtful(_ on: Bool) {
+        guard on || canLeaveOutDoubtful else { return }
         if on { for i in lines.indices where !lines[i].doubts.isEmpty { lines[i].included = true }; return arrange() }
         // Without those, others may get better keys, so what is only far from its root is looked at again.
         for i in lines.indices where !lines[i].own.isEmpty || lines[i].sharesRoot { lines[i].included = false }
         arrange()
-        while lines.contains(where: { $0.included && !$0.doubts.isEmpty }) { for i in lines.indices where !lines[i].doubts.isEmpty { lines[i].included = false }; arrange() }
+        while canLeaveOutDoubtful, lines.contains(where: { $0.included && !$0.doubts.isEmpty }) { for i in lines.indices where !lines[i].doubts.isEmpty { lines[i].included = false }; arrange() }
     }
 
     /// Lays the ticked recordings out again. The audio is shared, so this costs little.
@@ -116,7 +129,7 @@ struct LibraryProposal: Identifiable {
                     do {
                         let c = try await audio.clip(r)
                         let root = findRoots ? await LibraryModel.away { RootGuess(c.zone, note: r.note) } : nil
-                        return (i, .success(Clip(zone: c.zone, certainty: c.certainty, root: root)))
+                        return (i, .success(Clip(zone: c.zone, standing: c.standing, root: root)))
                     } catch { return (i, .failure(error)) }
                 }
             }
@@ -159,6 +172,13 @@ struct LibraryProposalSheet: View {
             if p.place != .currentMultisample {
                 HStack { Text("Name"); TextField("Name", text: $proposal.name).textFieldStyle(.roundedBorder).frame(maxWidth: 300).disabled(p.multisamples.count > 1) }
             }
+            if p.isUnpitched {
+                HStack(alignment: .firstTextBaseline) {
+                    Label("\(p.lines.count == 1 ? "This recording has" : "None of these recordings has") a clear pitch, as with drums and loops. A drum kit gives each one its own key and never changes its pitch.", systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Make a New Drum Kit Instead") { proposal.makeDrumKit() }
+                }
+            }
             Text(p.place == .currentMultisample ? "The recordings take the free keys. The keys below are a suggestion." : p.source).foregroundStyle(Color.quiet)
             Table(p.lines) {
                 TableColumn("Use") { l in
@@ -169,13 +189,13 @@ struct LibraryProposalSheet: View {
                 TableColumn("Keys") { l in Text(keys(l)).monospacedDigit() }.width(min: 70, ideal: 84)
                 TableColumn("Velocity") { l in Text(l.zones.first.map { "\($0.velLow) – \($0.velHigh)" } ?? "").monospacedDigit() }.width(64)
                 TableColumn("Please check") { l in
-                    if !l.doubts.isEmpty { Label(l.doubts.joined(separator: ". "), systemImage: "exclamationmark.triangle").lineLimit(1).help(l.doubts.joined(separator: ".\n")) }
+                    if !l.doubts.isEmpty { Label(l.doubts.joined(separator: ". "), systemImage: "exclamationmark.triangle").lineLimit(nil).fixedSize(horizontal: false, vertical: true) }
                 }.width(min: 200, ideal: 250)
             }.frame(minHeight: 200)
             if !p.failures.isEmpty { ForEach(LibraryProposal.grouped(p.failures), id: \.self) { Label($0, systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true) } }
             HStack {
-                if doubtful > 0 {
-                    let on = p.lines.contains { !$0.doubts.isEmpty && $0.included }
+                let on = p.lines.contains { !$0.doubts.isEmpty && $0.included }
+                if doubtful > 0, !on || p.canLeaveOutDoubtful {
                     Button(on ? "Leave Out the \(doubtful) to Check" : "Use the \(doubtful) to Check") { proposal.includeDoubtful(!on) }
                 }
                 Text("\(p.includedCount.formatted()) of \(many(p.lines.count, "recording"))\(p.zoneCount > 128 ? ". A multisample holds 128, so this makes several." : "")").foregroundStyle(Color.quiet).monospacedDigit()

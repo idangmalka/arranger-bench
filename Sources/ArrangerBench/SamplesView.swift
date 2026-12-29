@@ -53,6 +53,7 @@ struct SamplesView: View {
             if !model.current.zones.isEmpty {
                 Button { finding.toggle() } label: { Image(systemName: "magnifyingglass") }.keyboardShortcut("f", modifiers: [.command, .option])
                     .help("Filter the samples by name (⌥⌘F)").accessibilityLabel("Filter samples")
+                if !model.newIDs.isEmpty { Button("Select \(model.newIDs.count) New") { model.selectNew() }.help("Select every sample that was just added, to change them together").fixedSize() }
                 Text("Applies to \(model.scope)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Button("Detect Pitch") { model.detect() }.help("Find the root key and tuning").disabled(model.targetIDs.isEmpty)
                 Menu("Map") {

@@ -36,6 +36,13 @@ public struct PartID: Hashable, Comparable, Sendable, Codable {
     }
     public var marker: String { element == .breakdown ? "brcv\(cv)" : "\(element.rawValue)\(number)cv\(cv)" }
     public var title: String { element == .breakdown ? "Break" : "\(element.title) \(number)" }
+    /// The whole name in words. The marker is for files only.
+    public var name: String { "\(title), chord variation \(cv)" }
+    /// Several in words: "Variation 1 (chord variations 1, 2), Break (chord variation 1)".
+    public static func list(_ ids: some Sequence<PartID>) -> String {
+        Dictionary(grouping: ids) { PartID($0.element, $0.number) }.sorted { $0.key < $1.key }
+            .map { "\($0.key.title) (chord variation\($0.value.count == 1 ? "" : "s") \($0.value.map(\.cv).sorted().map(String.init).joined(separator: ", ")))" }.joined(separator: ", ")
+    }
     /// Looks like a section name, whether or not a Korg style has room for it.
     static func isSectionShaped(_ s: String) -> Bool {
         s.range(of: "^([a-z][0-9]|br)(cv[0-9])?$", options: [.regularExpression, .caseInsensitive]) != nil
@@ -77,7 +84,29 @@ public struct TrackData: Equatable, Sendable, Codable {
     /// Pitch bend, modulation and other controllers, carried through untouched.
     public var controls: [MIDIEvent] = []
     public var source: SourceChord?
+    // What a Korg file says about the track and a MIDI file cannot carry. All optional, so that older projects still open.
+    /// The number of the Note Transposition Table, see `nttName`.
+    public var ntt: Int?
+    public var lowKey: Int?, highKey: Int?
+    /// The Track Type, where it is not the usual one for the track.
+    private var type: String?
+    /// The notes are commands of Korg's Guitar Mode, see `GuitarMode`.
+    public var isGuitar: Bool { get { type == "guitar" } set { type = newValue ? "guitar" : isGuitar ? nil : type } }
+    /// An accompaniment track that plays a drum pattern, which must not follow the chords.
+    public var isDrumPattern: Bool { get { type == "drum" } set { type = newValue ? "drum" : isDrumPattern ? nil : type } }
+    /// The file holds settings of this track that nobody has identified.
+    public var unknownSettings: Bool?
     public init() {}
+}
+
+public extension TrackData {
+    static let usualNTT = 1
+    var nttName: String? { ntt.map { [0: "Parallel/Root", 1: "Parallel/Fifth", 2: "Parallel/i-Series", 3: "Parallel/No Transpose", 32: "Fixed/Chord", 35: "Fixed/No Transpose"][$0] ?? "Unknown (\($0))" } }
+    /// Only where the file narrows it. The usual range is that of a piano.
+    var keyRange: String? { lowKey.flatMap { l in highKey.map { l > 21 || $0 < 108 ? "\(noteName(l)) to \(noteName($0))" : nil } } ?? nil }
+    var trackType: String? { isGuitar ? "Guitar" : isDrumPattern ? "Drum" : nil }
+    /// Banks 120 and 121 with 64 or more after them hold the sounds a user loaded: USER01.PCG, USER02.PCG, USERDK.PCG.
+    var usesUserSound: Bool { [120, 121].contains(bankMSB ?? 0) && (64...127).contains(bankLSB ?? 0) }
 }
 
 /// First in, first out, without shifting the whole list on every pop.
@@ -94,6 +123,10 @@ public struct ChordVariation: Equatable, Sendable, Codable {
     public var tracks: [TrackData]
     /// Chords this variation was written for, when the source file said so.
     public var chords: [String] = []
+    /// The original Chord Table gives no chord to this variation.
+    public var neverChosen: Bool?
+    /// The original changes its tempo inside, which is left out here.
+    public var changesTempo: Bool?
     public var isEmpty: Bool { tracks.allSatisfy { $0.notes.isEmpty } }
     public init(bars: Int = 1, beats: Int = 4, beatUnit: Int = 4) {
         self.bars = bars; self.beats = beats; self.beatUnit = beatUnit
@@ -133,6 +166,8 @@ public struct Style: Equatable, Sendable, Codable {
     public var fileNotes: [String]?
     /// What the set the style came from calls its user sounds, by "bank.LSB.program".
     public var soundNames: [String: String]?
+    /// The original bytes of a style opened from a .STY bank, so that it can be saved in that format again.
+    public var korg: KorgStyleSource?
     public func soundName(_ a: KorgSetIndex.Address) -> String? { soundNames?["\(a.msb).\(a.lsb).\(a.program)"] }
     /// Keeps the names of the sounds this style plays.
     public mutating func nameSounds(from set: KorgSetIndex) {
@@ -162,7 +197,7 @@ public struct Style: Equatable, Sendable, Codable {
 }
 
 extension ChordVariation {
-    mutating func setDefaultSounds() {
+    public mutating func setDefaultSounds() {
         for t in StyleTrack.allCases {
             tracks[t.rawValue].bankMSB = t.isDrums ? 120 : 121
             tracks[t.rawValue].bankLSB = 0
@@ -385,7 +420,6 @@ public extension Style {
         if !long.isEmpty { notes.append("\(list(long)) is longer than 32 bars, the most a Pa5X accepts. Reduce the bar count before exporting.") }
         if isYamaha {
             notes.append("Yamaha sounds were replaced by the nearest General MIDI ones. Choose Korg sounds for each track.")
-            notes.append("Each track's original key and chord is shown in the mixer. Set the same Key/Chord on the keyboard.")
             if casm!.sections.isEmpty { notes.append("The style has no channel table (CASM), so the standard Yamaha channel order was used.") }
             if !noises.isEmpty { notes.append("Removed Mega Voice string noises from \(list(noises.sorted())). Check the velocities there: Mega Voices use them to pick playing techniques.") }
             if !guitars.isEmpty { notes.append("\(list(guitars.sorted())) uses Yamaha's guitar mode, where notes stand for strings. Expect wrong notes; re-record or mute it.") }
@@ -534,7 +568,7 @@ public extension Style {
                     if volumes, case let .channel(st, 7, _) = e.kind, st & 0xF0 == 0xB0 { continue }
                     out.append((base + e.tick, 8, e.kind))
                 }
-                for n in Self.withoutOverlaps(d.notes) {
+                for n in Self.separated(d.notes) {
                     add(n.tick, 9, 0x90, n.key, max(1, n.velocity))
                     add(n.tick + max(1, n.length), 0, 0x80, n.key, 0)
                 }
@@ -565,8 +599,22 @@ public extension Style {
     /// Notes past the last bar are kept while editing, but a section with nothing else would export as silence.
     private func heard(_ cv: ChordVariation) -> Bool { let end = cv.length(ppq); return cv.tracks.contains { $0.notes.contains { $0.tick < end } } }
 
-    /// MIDI cannot tell two sounding notes of one key apart, so each ends where the next begins.
-    internal static func withoutOverlaps(_ notes: [StyleNote]) -> [StyleNote] {
+    /// The notes as a MIDI file can hold them. It cannot tell two sounding notes of one key apart, so each ends where a later one
+    /// begins. Notes that begin together all stay, because Korg's own styles are full of them and play them all. The shortest
+    /// comes first: whoever reads the file ends the note that began first, and so finds every length again.
+    internal static func separated(_ notes: [StyleNote]) -> [StyleNote] {
+        var out = notes.sorted { ($0.tick, $0.length) < ($1.tick, $1.length) }, last: [Int: [Int]] = [:]
+        for i in out.indices {
+            let k = out[i].key, before = last[k] ?? []
+            if let j = before.first, out[j].tick == out[i].tick { last[k]!.append(i); continue }
+            for j in before { out[j].length = min(out[j].length, out[i].tick - out[j].tick) }
+            last[k] = [i]
+        }
+        return out
+    }
+
+    /// One note at a time on each key. Of notes that begin together, one stays.
+    private static func withoutOverlaps(_ notes: [StyleNote]) -> [StyleNote] {
         var out: [StyleNote] = [], last: [Int: Int] = [:]
         for n in notes.sorted(by: { ($0.tick, -$0.length) < ($1.tick, -$1.length) }) {
             if let i = last[n.key] {
@@ -598,7 +646,7 @@ public extension Style {
         guard !used.isEmpty else { return ["Every section is empty, so there is nothing to export."] }
         var out: [String] = []
         let long = used.filter { parts[$0]!.bars > 32 }
-        if !long.isEmpty { out.append("Longer than the 32 bars allowed: \(long.map(\.marker).joined(separator: ", ")).") }
+        if !long.isEmpty { out.append("Longer than the 32 bars allowed: \(PartID.list(long)).") }
         var dropped = Set<String>()
         for p in used { for t in parts[p]!.tracks { for e in t.controls where !e.isKept(by: model) { dropped.insert(e.label) } } }
         if !dropped.isEmpty { out.append("Left out, because the \(model.rawValue) ignores them in styles: \(dropped.sorted().joined(separator: ", ")).") }
@@ -606,28 +654,33 @@ public extension Style {
             if Set(used.map { "\(parts[$0]!.beats)/\(parts[$0]!.beatUnit)" }).count > 1 {
                 out.append("Sections have different time signatures. The Pa5X uses the first one for the whole style.")
             }
-            if used.contains(where: { parts[$0]!.tracks.contains { $0.notes.contains { $0.key < 12 } } }) {
+            if used.contains(where: { parts[$0]!.tracks.contains { !$0.isGuitar && $0.notes.contains { $0.key < 12 } } }) {
                 out.append("Some notes lie below C0. The Pa5X may read them as chord changes instead of music.")
             }
         } else if used.contains(where: { ($0.element == .intro || $0.element == .ending || $0.element == .fill) && $0.number > 2 || $0.element == .breakdown }) {
             out.append("Korg's manual is unclear on whether this model imports Intro 3, Fill 3–4, Break and Ending 3 from one file. If any are missing, use File > Export This Chord Variation and import them one at a time.")
         }
         let cut = parts.keys.sorted().filter { p in let end = parts[p]!.length(ppq); return parts[p]!.tracks.contains { $0.notes.contains { $0.tick >= end } } }
-        if !cut.isEmpty { out.append("Notes past the last bar are left out of \(cut.map(\.marker).joined(separator: ", ")). Add bars there to keep them.") }
-        var merged = 0, mergedOn = Set<StyleTrack>()
-        for p in used {
-            for t in StyleTrack.allCases {
-                let end = parts[p]!.length(ppq), notes = parts[p]!.tracks[t.rawValue].notes.filter { $0.tick < end }
-                let extra = notes.count - Set(notes.map { $0.tick << 7 | $0.key }).count
-                if extra > 0 { merged += extra; mergedOn.insert(t) }
-            }
-        }
-        if merged > 0 {
-            out.append("\(merged) doubled note\(merged == 1 ? "" : "s") (one key hit twice at the same moment) will be merged, keeping the louder. These tracks may sound a little softer: \(StyleTrack.allCases.filter(mergedOn.contains).map(\.title).joined(separator: ", ")).")
-        }
+        if !cut.isEmpty { out.append("Notes past the last bar are left out of \(PartID.list(cut)). Add bars there to keep them.") }
+        if let g = guitarNote(used) { out.append(g) }
         let silent = used.flatMap { p in StyleTrack.allCases.filter { !parts[p]!.tracks[$0.rawValue].notes.isEmpty && parts[p]!.tracks[$0.rawValue].program == nil }.map(\.title) }
         if !silent.isEmpty { out.append("No sound is chosen for \(Set(silent).sorted().joined(separator: ", ")) in at least one section.") }
         return out
+    }
+
+    /// What becomes of strumming commands in a MIDI file, if these parts have any.
+    func guitarNote(_ ids: [PartID]) -> String? {
+        let t = tracks(of: ids, where: \.isGuitar).map(\.title)
+        return t.isEmpty ? nil : "\(t.joined(separator: ", ")): Set the Track Type to Guitar on the keyboard, or the Guitar Mode commands play as low, wrong notes. They are exported as the notes that record them. Nobody has tried this import on a keyboard yet."
+    }
+    /// The tracks that play in these parts and pass the test.
+    func tracks(of ids: some Sequence<PartID>, where test: (TrackData) -> Bool) -> [StyleTrack] {
+        let cvs = ids.compactMap { parts[$0] }
+        return StyleTrack.allCases.filter { t in cvs.contains { !$0.tracks[t.rawValue].notes.isEmpty && test($0.tracks[t.rawValue]) } }
+    }
+    /// Notes that begin together on one key, beyond the first.
+    var doubledNotes: Int {
+        parts.values.reduce(0) { n, cv in n + cv.tracks.reduce(0) { $0 + $1.notes.count - Set($1.notes.map { $0.tick << 7 | $0.key }).count } }
     }
 
     /// For a file without markers. `KeyboardModel.openingNotes` adds how to export the whole style from the chosen keyboard.
@@ -639,7 +692,8 @@ public extension Style {
         // A section with one chord variation needs no table, unless the style says which chords it is for.
         let several = Set(ids.filter { $0.cv > 1 }.map { PartID($0.element, $0.number) })
         let choosing = ids.filter { several.contains(PartID($0.element, $0.number)) || !parts[$0]!.chords.isEmpty }
-        return model.styleSteps(setChords: used.contains { $0.tracks.contains { $0.source != nil && !$0.notes.isEmpty } }, chordTable: !choosing.isEmpty, chordsKnown: choosing.allSatisfy { !parts[$0]!.chords.isEmpty })
+        return model.styleSteps(setChords: used.contains { $0.tracks.contains { $0.source != nil && !$0.notes.isEmpty } }, chordTable: !choosing.isEmpty, chordsKnown: choosing.allSatisfy { !parts[$0]!.chords.isEmpty },
+                                trackTypes: !tracks(of: ids) { $0.trackType != nil }.isEmpty)
     }
 
     /// What a MIDI file cannot carry, written out to follow at the keyboard.
@@ -658,9 +712,15 @@ public extension Style {
                 line += d.program.map { "sound \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\($0)" } ?? "no sound chosen"
                 if let v = d.volume { line += ", volume \(v)" }
                 if let k = d.source { line += ", Key/Chord \(k.name)" }
+                if let k = d.trackType { line += ", Track Type \(k)" }
+                if let n = d.nttName { line += ", NTT \(n)" }
+                if let r = d.keyRange { line += ", key range \(r)" }
                 s.append(line)
             }
         }
+        let list = checks
+        if !list.isEmpty { s += ["", "CHECKLIST"] + list.map { c in "- \(c.title). \(c.advice)" + c.lines(of: c.kind.isInTheTrackList ? [] : c.places).map { "\n    " + $0 }.joined() } }
+        if doubledNotes > 0 { s += ["", "Some keys are hit twice at the same moment, and all hits are in the file. To thin them out, use Delete > Duplicate Notes in the keyboard's style editor."] }
         if let fileNotes, !fileNotes.isEmpty { s += ["", "FROM THE ORIGINAL FILE"] + fileNotes.map { "- " + $0 } }
         s += ["", "Any other section already in the style on the keyboard stays as it is. Delete it there if you do not want it."]
         let left = exportNotes(for: model)
@@ -718,8 +778,10 @@ public extension Style {
         guard type != Self.previewChords[0], s.parts[part] != nil else { return s }
         for t in StyleTrack.allCases where !t.isDrums {
             let src = s.parts[part]!.tracks[t.rawValue].source
-            // A noise is picked by its key, so moving it would pick another one.
-            for i in s.parts[part]!.tracks[t.rawValue].notes.indices where !s.parts[part]!.tracks[t.rawValue].notes[i].isNoise {
+            // A noise or a guitar command is picked by its key, so moving it would pick another one.
+            let track = s.parts[part]!.tracks[t.rawValue]
+            if track.isDrumPattern { continue }
+            for i in track.notes.indices where track.isHeard(track.notes[i]) {
                 s.parts[part]!.tracks[t.rawValue].notes[i].key = Self.follow(s.parts[part]!.tracks[t.rawValue].notes[i].key, from: src, root: root, type: type)
             }
         }

@@ -6,6 +6,11 @@ public struct FormatError: LocalizedError, Equatable {
     public var errorDescription: String? { message }
 }
 
+public extension Error {
+    /// What went wrong, with the file it is about, unless the message names it already.
+    func naming(_ u: URL) -> String { let s = localizedDescription, n = u.lastPathComponent; return s.contains(n) ? s : "\(n): \(s)" }
+}
+
 /// Bounds-checked reader. Every read throws instead of trapping, so a damaged file cannot crash the app.
 struct ByteReader {
     let bytes: [UInt8]

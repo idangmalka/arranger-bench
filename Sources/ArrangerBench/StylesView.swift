@@ -5,6 +5,7 @@ struct StylesView: View {
     @EnvironmentObject var model: AppModel
     /// Names the sounds of an opened Korg set. Without it the mixer shows their numbers.
     var soundName: (KorgSetIndex.Address) -> String? = { _ in nil }
+    @AppStorage("showChecklist") private var showsChecklist = false
 
     var body: some View {
         HSplitView {
@@ -23,7 +24,8 @@ struct StylesView: View {
                         if model.part.cv > 1 { Text("It starts as a copy of chord variation 1.") }
                     } actions: { Button("Create") { model.createPart() } }.frame(maxHeight: .infinity)
                 }
-            }.frame(minWidth: 780, maxWidth: .infinity, maxHeight: .infinity)
+            }.frame(minWidth: showsChecklist ? 580 : 780, maxWidth: .infinity, maxHeight: .infinity)
+            if showsChecklist { ChecklistPanel().frame(minWidth: 230, idealWidth: 280, maxWidth: 360, maxHeight: .infinity) }
         }
     }
 
@@ -50,7 +52,7 @@ struct StylesView: View {
                 Text("Plays with the Mac's built-in sounds").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }.disabled(model.cv == nil)
             HStack(spacing: 14) {
-                NameField(label: "Style name", value: model.style.name) { n in model.editStyle("Rename Style") { $0.name = n } }.frame(width: 180)
+                NameField(label: "Style name", value: model.style.name) { n in model.editStyle("Rename Style") { $0.name = n } }.frame(minWidth: 90, idealWidth: 180, maxWidth: 180)
                 HStack(spacing: 4) {
                     EntryField(label: "Tempo", shown: model.style.bpm.formatted(.number.precision(.fractionLength(0...2)).grouping(.never))) { t in
                         guard let v = Double(t.replacingOccurrences(of: ",", with: ".")) else { return }
@@ -79,6 +81,9 @@ struct StylesView: View {
                     }
                 }
                 Spacer(minLength: 0)
+                Toggle(isOn: $showsChecklist) {
+                    HStack(spacing: 4) { Image(systemName: "checklist"); Text("Checklist"); if !model.checks.isEmpty { Text("\(model.checks.count)").monospacedDigit().foregroundStyle(.secondary) } }
+                }.toggleStyle(.button).fixedSize().help("What to set on the keyboard, and what differs from the original").accessibilityLabel("Checklist, \(model.checks.count) entries")
             }
         }.padding(10)
     }
@@ -102,8 +107,9 @@ extension AppModel {
         select(dest)
     }
     /// Changes the notes of the current track, here or in every section.
-    func editTrack(_ name: String, everywhere: Bool, _ change: (inout [StyleNote]) -> Void) {
-        editStyle(name) { s in for p in everywhere ? Array(s.parts.keys) : [part] { if s.parts[p] != nil { change(&s.parts[p]!.tracks[track.rawValue].notes) } } }
+    /// Without `commands`, sections where it holds Guitar Mode commands are left out.
+    func editTrack(_ name: String, everywhere: Bool, commands: Bool = true, _ change: (inout [StyleNote]) -> Void) {
+        editStyle(name) { s in for p in everywhere ? Array(s.parts.keys) : [part] { if let d = s.parts[p]?.tracks[track.rawValue], commands || !d.isGuitar { change(&s.parts[p]!.tracks[track.rawValue].notes) } } }
     }
 }
 
@@ -120,6 +126,7 @@ private struct PartList: View {
                             HStack {
                                 Text(PartID(e, n).title)
                                 Spacer()
+                                SectionMarks(checks: SectionMarks.marking(model.checks) { $0.element == e && $0.number == n })
                                 Text(used == 0 ? "empty" : "\(used) CV").font(.caption).foregroundStyle(.secondary)
                             }.tag(PartID(e, n))
                         }
@@ -131,12 +138,13 @@ private struct PartList: View {
                 Text("Chord variation").font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 4) {
                     ForEach(1...model.part.element.chordVariations, id: \.self) { n in
-                        let id = PartID(model.part.element, model.part.number, n), on = id == model.part, empty = model.style.parts[id]?.isEmpty != false
+                        let id = PartID(model.part.element, model.part.number, n), on = id == model.part, empty = model.style.parts[id]?.isEmpty != false, marks = SectionMarks.marking(model.checks) { $0 == id }
                         Button { model.select(id) } label: {
                             Text("\(n)").frame(width: 24, height: 22)
                                 .background(on ? Color.accentColor : Color.secondary.opacity(empty ? 0.08 : 0.25), in: RoundedRectangle(cornerRadius: 5))
                                 .foregroundStyle(on ? Color.white : empty ? Color.secondary : Color.primary)
-                        }.buttonStyle(.plain).accessibilityLabel("Chord variation \(n)").accessibilityValue(empty ? "empty" : "").accessibilityAddTraits(on ? .isSelected : [])
+                                .overlay(alignment: .topTrailing) { if marks.contains(where: \.kind.needsALook) { Circle().fill(.orange).frame(width: 6, height: 6).padding(2) } }
+                        }.buttonStyle(.plain).help(SectionMarks.text(marks)).accessibilityLabel("Chord variation \(n)").accessibilityValue(empty ? "empty" : SectionMarks.text(marks)).accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
                 Menu("Copy This To") {
@@ -172,7 +180,7 @@ struct MixerView: View {
                 }.buttonStyle(.plain).help(open ? "Show only the current track, to make room for the notes" : "Show all tracks")
                     .accessibilityLabel(open ? "Collapse the mixer" : "Expand the mixer")
                 Text("").gridCellColumns(2); Text("Sound"); Text("Recorded in").help("The key and chord this track was played in. Set the same Key/Chord on the keyboard.")
-                Text("Bank"); Text("LSB"); Text("Program"); Text("Volume").help("Heard here and listed in the keyboard notes. Set it by hand on the keyboard."); Text("Expression"); Text("")
+                Text("Volume").help("Heard here and listed in the keyboard notes. Set it by hand on the keyboard."); Text("Expression"); Text(""); Text(model.cv?.tracks.contains { !Self.settings($0).isEmpty } == true ? "On the keyboard" : "").help(Self.settingsHelp)
             }.font(.caption).foregroundStyle(.secondary)
             ForEach(StyleTrack.allCases.filter { open || $0 == model.track }) { row($0) }
         }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
@@ -188,18 +196,32 @@ struct MixerView: View {
                     Text(d.notes.isEmpty ? "" : "\(d.notes.count)").font(.caption).opacity(0.7)
                 }.padding(.horizontal, 6).padding(.vertical, 2).contentShape(Rectangle())
                     .background(on ? Color.accentColor.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 5))
-            }.buttonStyle(.plain).frame(width: 100).accessibilityLabel("\(t.title), \(d.notes.count) notes").accessibilityAddTraits(on ? .isSelected : [])
+            }.buttonStyle(.plain).frame(minWidth: 84, maxWidth: 100).accessibilityLabel("\(t.title), \(d.notes.count) notes").accessibilityAddTraits(on ? .isSelected : [])
             TogglePad(text: "M", label: "Mute \(t.title)", on: model.muted.contains(t.rawValue), color: .accentColor) { model.muted.formSymmetricDifference([t.rawValue]); model.refreshPlayback() }
             TogglePad(text: "S", label: "Solo \(t.title)", on: model.solo == t.rawValue, color: .yellow) { model.solo = model.solo == t.rawValue ? nil : t.rawValue; model.refreshPlayback() }
-            soundMenu(t, d).frame(minWidth: 130, maxWidth: 190)
-            sourceMenu(t, d).frame(width: 92)
-            number("Bank", d.bankMSB, t, \.bankMSB)
-            number("Bank LSB", d.bankLSB, t, \.bankLSB)
-            number("Program", d.program, t, \.program)
+            soundMenu(t, d).frame(minWidth: 94, maxWidth: 190)
+            sourceMenu(t, d).frame(width: 80)
             number("Volume", d.volume, t, \.volume)
             ExpressionSlider(track: t, value: d.expression ?? 127)
+            settings(t, d)
         }
         .controlSize(.small).opacity(model.effectiveMutes.contains(t.rawValue) ? 0.5 : 1)
+    }
+
+    static let settingsHelp = "Track settings of the original that a MIDI file cannot carry: the Track Type, the Note Transposition Table (NTT) and the key range. Set them on the keyboard."
+    /// What stands out comes first, because the column may be narrow.
+    static func settings(_ d: TrackData) -> [String] {
+        guard !d.notes.isEmpty else { return [] }
+        let usual = d.ntt == TrackData.usualNTT
+        return [d.trackType.map { "\($0) track" }, usual ? nil : d.nttName, d.keyRange, d.unknownSettings == true ? "unknown settings" : nil, usual ? d.nttName : nil].compactMap { $0 }
+    }
+    private func settings(_ t: StyleTrack, _ d: TrackData) -> some View {
+        let all = Self.settings(d), plain = all == [d.nttName] && d.ntt == TrackData.usualNTT, text = all.joined(separator: ", ")
+        return HStack(spacing: 4) {
+            if d.isGuitar, !d.notes.isEmpty { Image(systemName: "guitars.fill").accessibilityHidden(true) }
+            Text(text).lineLimit(1).truncationMode(.tail)
+        }.font(.caption).foregroundStyle(plain ? .secondary : .primary).frame(minWidth: 88, maxWidth: .infinity, alignment: .leading)
+            .help(text.isEmpty ? Self.settingsHelp : "\(t.title): \(text)").accessibilityElement(children: .ignore).accessibilityLabel(text.isEmpty ? "" : "\(t.title) on the keyboard: \(text)").accessibilityHidden(text.isEmpty)
     }
 
     @ViewBuilder private func sourceMenu(_ t: StyleTrack, _ d: TrackData) -> some View {
@@ -237,6 +259,7 @@ struct MixerView: View {
                 }
             }
             Divider()
+            Button("Bank and Program Numbers…") { model.numbersFor = t }
             Button("Use This Sound in Every Section") {
                 model.editStyle("Set Sound Everywhere") { s in
                     guard let d = s.parts[model.part]?.tracks[t.rawValue] else { return }
@@ -244,18 +267,43 @@ struct MixerView: View {
                 }
             }
         }
-        .help("General MIDI sounds. For a Korg sound, type its bank and program numbers.")
+        .help((d.program.map { "Bank \(d.bankMSB ?? 0).\(d.bankLSB ?? 0), program \($0). " } ?? "") + "The menu lists General MIDI sounds. For a Korg sound, choose Bank and Program Numbers.")
+        .popover(isPresented: Binding(get: { model.numbersFor == t }, set: { if !$0, model.numbersFor == t { model.numbersFor = nil } }), arrowEdge: .bottom) { SoundNumbers(track: t).environmentObject(model) }
         .accessibilityLabel("\(t.title) sound").accessibilityValue(title)
     }
     private func set(_ t: StyleTrack, _ msb: Int, _ p: Int) {
         model.editPart("Choose Sound") { $0.tracks[t.rawValue].bankMSB = msb; $0.tracks[t.rawValue].bankLSB = 0; $0.tracks[t.rawValue].program = p }
     }
-    private func number(_ label: String, _ v: Int?, _ t: StyleTrack, _ key: WritableKeyPath<TrackData, Int?>) -> some View {
-        EntryField(label: "\(t.title) \(label)", shown: v.map(String.init) ?? "", placeholder: "–") { text in
+    private func number(_ label: String, _ v: Int?, _ t: StyleTrack, _ key: WritableKeyPath<TrackData, Int?>) -> some View { NumberEntry(label: label, value: v, track: t, key: key).frame(width: 40) }
+}
+
+/// One number of a track, from 0 to 127, or none.
+private struct NumberEntry: View {
+    @EnvironmentObject var model: AppModel
+    let label: String, value: Int?, track: StyleTrack, key: WritableKeyPath<TrackData, Int?>
+    var body: some View {
+        let t = track, key = key
+        EntryField(label: "\(t.title) \(label)", shown: value.map(String.init) ?? "", placeholder: "–") { text in
             let text = text.trimmingCharacters(in: .whitespaces)
             guard text.isEmpty || Int(text) != nil else { return }
             model.editPart("Change \(label)") { $0.tracks[t.rawValue][keyPath: key] = Int(text).map { min(max($0, 0), 127) } }
-        }.multilineTextAlignment(.trailing).frame(width: 44)
+        }.multilineTextAlignment(.trailing)
+    }
+}
+
+/// The numbers Korg's sound lists give, for a sound that has no name here.
+struct SoundNumbers: View {
+    @EnvironmentObject var model: AppModel
+    let track: StyleTrack
+    var body: some View {
+        let d = model.cv?.tracks[track.rawValue] ?? TrackData()
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+            Text("\(track.title) sound").font(.headline).gridCellColumns(2)
+            GridRow { Text("Bank (CC 0)"); NumberEntry(label: "Bank", value: d.bankMSB, track: track, key: \.bankMSB).frame(width: 56) }
+            GridRow { Text("Bank LSB (CC 32)"); NumberEntry(label: "Bank LSB", value: d.bankLSB, track: track, key: \.bankLSB).frame(width: 56) }
+            GridRow { Text("Program"); NumberEntry(label: "Program", value: d.program, track: track, key: \.program).frame(width: 56) }
+            Text("From the sound list in your keyboard's manual.").font(.caption).foregroundStyle(.secondary).gridCellColumns(2)
+        }.padding(14)
     }
 }
 
@@ -269,7 +317,7 @@ private struct ExpressionSlider: View {
             if draft == nil { commit(Int(v)) } else { draft = v; model.stylePlayer.setExpression(Int(v), track: track) }
         }), in: 0...127) { editing in
             if editing { draft = Double(value) } else if let d = draft { draft = nil; commit(Int(d)) }
-        }.frame(minWidth: 70).accessibilityLabel("\(track.title) expression")
+        }.frame(minWidth: 34, maxWidth: 120).accessibilityLabel("\(track.title) expression")
         Text("\(Int(draft ?? Double(value)))").monospacedDigit().frame(width: 28, alignment: .trailing)
     }
     private func commit(_ v: Int) { model.editPart("Change Expression", merge: "expression\(track.id)") { $0.tracks[track.rawValue].expression = v } }

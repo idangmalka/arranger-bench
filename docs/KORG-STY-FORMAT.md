@@ -25,12 +25,12 @@ A file is one chunk `01000114`. A chunk is tag (4 bytes), length (4), body. Insi
 | one per entry | the resources |
 | `FE000018` | `KBEG`, file offsets, `KEND`, count |
 
-Table entry: length (2), field count (2), fields of id (2), length (2), bytes, then 4 unknown bytes. Field 0 is type,
+Table entry: length (2), field count (2), fields of id (2), length (2), bytes, then a 4-byte checksum (see Writing). Field 0 is type,
 bank, position. Field 2 is the name, in 28 bytes. Type 2 is a style (`06000030`), type 7 its settings (`09......`).
 The two share bank and position (506 of 506). The name here is the current one; the name inside the style can be stale.
 
 korg-set-builder also documents tables `05000018` (24 bytes: name 18, type, bank, position, 3 more) and `05010118`.
-The importer accepts both, but no sample had them.
+The importer accepts both, but none of the 13 files had them. 17 Pa600 files in `aczwink/KORG-Tools` have the first.
 
 If bit `20` of a resource tag is set, the body is compressed: `OC31` or `OC32`, unpacked size (4, **little-endian**),
 an LZ77 stream, and the XOR of all unpacked bytes. All 1012 resources unpack with the right size and checksum. All are OC31.
@@ -184,11 +184,38 @@ In the settings resource, one byte in beats per minute: offset 17 of leaf `00000
 flag byte then the tempo. The last two sit in `00000000` / `01000000`. All 506 values lie between 57 and 192. The byte
 before is 1 in 22 styles; it is a flag, not a high byte, as a ballad would otherwise play at 313.
 
+## Guitar phrases
+
+Their keys are the commands of Korg's Guitar Mode, as the manuals list them (the same list for every model). The 16 styles hold 359
+guitar phrases with 18,250 events, and every command falls where the list has one:
+
+| Keys | Meaning | Events |
+|---|---|---|
+| C-1 to B-1 | chord root, with the chord type as velocity (1 to 24) | 452, all with velocity 1 to 24 |
+| C0 | chord shape | 0 |
+| C#0 to B0 | nothing | 0 |
+| C1 to B1 | strums | 6,141 |
+| C2 to B2 | strings and short strums | 4,751 |
+| C3 to B6 | ordinary notes | 228 |
+| C7 and up | RX noises | 6,464, and 214 more coded as `0D` |
+
+The chord roots occur only in Intro 1 and Ending 1, as the manual says. So the meaning of the keys is **strongly supported**.
+What notes a strum gives is **not known**: Korg publishes neither the fingerings of its virtual guitar nor their timing, and the Pa600 manual says
+these keys play "fast strumming samples". The app therefore names the commands, keeps them and exports them as notes, and never
+turns them into notes of its own. Whether a keyboard takes them back from a MIDI file has not been tried.
+
+## Notes that start together
+
+14.9% of the notes outside guitar phrases (109,226 of 733,834) start on a key at the moment another note starts on it, in 476 of 505 styles.
+Korg's manuals have a command for them, *Delete > Duplicate Notes*, which keeps the loudest. So the keyboards hold such notes, and
+thinning them is the player's choice. The export keeps them all, the shortest first, so that a reader that ends the oldest note
+first finds every length again. The six MIDI exports of real keyboards in `aczwink/KORG-Tools` hold none, so how a keyboard
+imports them is **not proved**.
+
 ## Not imported
 
-- **Guitar phrases.** Their keys are strum and string commands (inferred), not pitches. The track is left empty.
-- RX noises inside guitar phrases (214 of the 8,289), because the whole track is left out.
-- Tempo changes inside a part, NTT, key ranges and the unknown track lists. These are reported in the import notes.
+
+- Tempo changes inside a part, and the unknown track lists. These are reported in the checklist.
 - Effects, STS and pads. These are not reported.
 
 The recorded key and chord goes into each track's `source`, and the chords of each chord variation into `chords` when the table
@@ -201,15 +228,55 @@ and placed per bank. A block's stated size counts before it is unpacked, so dama
 
 ## Result
 
-505 of 506 styles are read. 16 of those lose their Guitar Mode tracks (367 slots that hold commands), which can be the main
-part of the style. The last one (`NGMADEN` in `USER02.STY`) has overwritten bytes inside its phrase pool although
+505 of 506 styles are read. 16 of those have Guitar Mode tracks (367 slots that hold commands), which are shown and not heard. The last one (`NGMADEN` in `USER02.STY`) has overwritten bytes inside its phrase pool although
 its checksum is right, so it was damaged before it was saved. The importer returns it without patterns, but with its name and tempo (98).
 
 A separately written Python decoder gave the same notes, controllers, sounds, bars and signatures for all 505. It follows
 the reading of the format given here, so it checks the code and not the interpretation.
 
-Without the RX noises, the 505 styles hold 938,962 notes. Exported to MIDI and read back, 795,358 remain (85%): a MIDI file cannot hold two
-notes of one key that start together. Just over half of the merged ones are on Drum and Perc. No other notes are lost.
+With RX noises and guitar commands, the 505 styles hold 971,062 notes in their sections. Exported to MIDI and read back, all remain, 143,954 of
+them doubled. 33,194 end earlier, where a later note on the same key begins. Merging doubled notes used to leave 85%.
+
+## Writing
+
+A style that was opened from a bank can be saved as a bank again (`KorgStyleWriter`). **No keyboard has loaded one yet.**
+
+What had to be known, beyond reading:
+
+- **The 4 bytes at the end of a table entry (proved)** are a CRC over the rest of the entry, its length included: high bit first, polynomial `EDB88320`, start value 0. It fits all 1,012 entries.
+  It covers the entry only, so a change to the music does not change it. A new name does.
+- **The index at the end (proved)** holds the offsets of the table and of each resource from the start of the file, then `KEND` and how many there are. Right in all 13 files.
+- **Phrases (proved)** are numbered in the order of first use, and none is left over. The pairs of an arrangement are in track order.
+- **Compression.** Korg's streams begin with 4 to 17 plain bytes, never follow plain bytes with plain bytes, tie 1 to 3 loose bytes to the copy before them, copy at most 2,048 bytes back in the
+  short form, and at most 49,119 in the long one. The app's own compressor keeps to the same steps. Its results are 1.4% larger than Korg's.
+
+What is written:
+
+- An untouched block keeps its bytes, compressed as they were. An edited track becomes one phrase as long as its section. Phrases of other tracks, all unknown bytes and the settings stay the same.
+- In an edited track, the events that were there before keep their order within a tick. Korg's files often store a controller after a note of the same tick. A new event goes to a usual place: ends, then controllers, then
+  beginnings. Three things may still differ: an end on the last tick comes one tick earlier, the spare byte that some events carry is left out, and a controller no Korg style uses is left out if it was added here, with a note.
+- Notes of one key that overlap can end at other times, because the file does not say which end belongs to which note. The writer counts them and names the track.
+- Strumming commands stay as they are, or are cleared. A cleared guitar track becomes a guitar pattern without events, with its old key and chord: the 13 files hold 28 such patterns. Commands that were copied to a track
+  without a guitar pattern are left out, and the writer names the track. It also says so when a section around strumming is edited.
+- Track Type, NTT and key range stay as the bank has them. The writer names the tracks where the mixer shows something else, as after a copy.
+- A new tempo changes one byte of the settings. A new name changes the two table entries. The older name inside the style stays, as it does in 98 of the real styles.
+- The bank holds the one style and its settings, at the place they had.
+
+What is refused, because nothing seen shows how to do it safely: a new length for a section with guitar phrases, changed commands or other notes on a guitar track, an edit to a track whose phrases were recorded in different chords, deleting a
+chord variation that the Chord Table picks, the last one of a section or any in a version before 5, sections that an older style has no room for, more than 32 bars, and a style larger than the largest of the 505. The writer also refuses a bank that it can't first reproduce byte for byte.
+
+**Checked** with the 505 styles and 74 more from 32 Pa600, Pa700 and Pa1000 files of KORG-Tools, some of them near-empty test styles. `KORG_BANKS=<folder>` runs the same test:
+
+- All 45 files, and each of the 579 styles on its own, come back byte for byte when nothing is edited.
+- 3,243 random edits (notes, tempo, sounds, names, lengths, emptied tracks, new tracks and sections) were written. Outside the edited section nothing differs, and inside it no other track does.
+- One note was changed in each of 524 styles, in a track with a single phrase as long as its section. All 19,598 events of those tracks that were not on its old or new key kept their tick and order, but for ends on the last tick.
+- korg-set-builder reads all 3,243: lengths, index, compression and its checksum, and 187,680 sound entries. It had to be told the number of the newer table, `05010018`, which it does not list. It read the tempo in the 1,271
+  whose settings it knows. It does not read notes, so a separate Python reader did, and found the same 5.6 million notes as the app.
+
+**Not proved:** that a keyboard takes such a file. In particular, whether it minds one phrase as long as the section, a changed style with the original's version history (field 6) and date (field 5), or a bank with one style.
+
+A style that did not come from a `.STY` can't be saved this way. Its settings resource would have to be made from nothing, and apart from the tempo the content of that block is not understood. Copying one from another style
+would copy someone else's work. Nor does the app write the Pa5X's own `.STG` or `.KST`.
 
 ## Later evidence
 

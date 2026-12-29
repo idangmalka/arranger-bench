@@ -42,7 +42,7 @@ enum DebugSnapshot {
                 for s in list.split(separator: ",") {
                     await state(String(s), model); try? await Task.sleep(for: .seconds(0.8))
                     if NSApp.windows.contains(where: { $0.sheetParent != nil }) { await sheet(String(s)) } else { await shot(String(s)) }
-                    model.progress = nil; model.styleChoice = nil; model.export = nil; await wait(0.6)
+                    model.progress = nil; model.styleChoice = nil; model.export = nil; model.library.proposal = nil; await wait(0.6)
                 }
                 exit(0)
             }
@@ -99,10 +99,49 @@ enum DebugSnapshot {
         case "bar-line": model.endWelcome(); model.announce("Nothing to match", ["Select at least two samples, or none to match them all."], warning: true)
         case "progress": model.endWelcome(); model.progress = .init(text: "Reading and detecting pitch…", done: 40, total: 214, cancel: {})
         case "library": model.workspace = .library
+        // The list to check, once enough is known, with the first row chosen; then several rows; then after a decision.
+        case "library-check", "library-check-many", "library-kept":
+            let l = model.library
+            model.workspace = .library
+            for _ in 0..<600 where l.side.work != nil && l.side.checks < 20 { try? await Task.sleep(for: .seconds(0.1)) }
+            if !l.isChecking { l.side.places = [.check]; try? await Task.sleep(for: .seconds(0.5)) }
+            if name == "library-kept" { l.keepBestGuesses(); try? await Task.sleep(for: .seconds(0.5)) } else { l.list.table.selectRowIndexes(name == "library-check" ? [0] : IndexSet(0..<min(8, l.shownCount)), byExtendingSelection: false) }
+            for _ in 0..<50 where l.focus?.answers.isEmpty != false { try? await Task.sleep(for: .seconds(0.1)) }
+        case "library-open": model.workspace = .library; model.library.side.open = [.instruments, .loops, .folders]
         case "samples": model.workspace = .samples
+        case "samples-new", "samples-all":
+            model.workspace = .samples
+            model.addFromLibrary((0..<9).map { i in var z = Zone(name: "Recording \(i)", sampleRate: 44100, channels: [(0..<44100).map { Float(sin(Double($0) * 0.03)) * 0.3 }]); z.root = 40 + i * 5; return z }, AddRequest(place: .newMultisample, name: "Nine recordings"))
+            if name == "samples-all" { try? await Task.sleep(for: .seconds(1)); while model.busy { try? await Task.sleep(for: .seconds(0.1)) }; model.selectNew() }
+        case "test-kit": model.endWelcome(); model.showTestKit(); try? await Task.sleep(for: .seconds(6))
+        case "proposal-drums", "proposal-doubts":
+            model.endWelcome(); model.workspace = .library; try? await Task.sleep(for: .seconds(0.5))
+            let r = (0..<8).map { Recording(left: SampleRef(bank: 0, sample: $0), name: "Hit \($0)", rate: 44100, frames: 4000) }
+            let clips = Dictionary(uniqueKeysWithValues: r.enumerated().map { i, r -> (SampleRef, LibraryProposal.Clip) in
+                let z = Zone(name: r.name, sampleRate: 44100, channels: [(0..<4000).map { name == "proposal-drums" ? Float.random(in: -0.3...0.3) : Float(sin(Double($0) * 0.03)) * 0.3 }])
+                return (r.id, .init(zone: z, standing: nil, root: RootGuess(z, note: name == "proposal-drums" ? nil : i < 4 ? 60 : i < 6 ? nil : 50 + i)))
+            })
+            model.library.proposal = LibraryProposal(place: .newMultisample, catalog: Catalog(), group: nil, clips: clips, failures: [], bankNames: ["A"], marked: { $0.left.sample % 3 == 0 }, order: r)
         case "styles": model.workspace = .styles
+        case "checklist": model.endWelcome(); model.workspace = .styles; UserDefaults.standard.setVolatileDomain([AppModel.playOnSelectKey: false, "showChecklist": true], forName: UserDefaults.argumentDomain)
+        case "numbers": model.workspace = .styles; model.numbersFor = .acc1
+        case "guitar":
+            model.endWelcome(); model.workspace = .styles
+            if let p = model.checks.first(where: { $0.kind == .guitar })?.places.first { model.select(p.part); if let t = p.track { model.track = t } }
+        case "opened":
+            // The first style of the set in the chooser.
+            if let c = model.styleChoice { model.styleChoice = nil; try? await Task.sleep(for: .seconds(0.6)); model.openStyle(c.entries[0]); repeat { try? await Task.sleep(for: .seconds(0.1)) } while model.busy }
         case "export-samples": model.workspace = .samples; model.export = .samples
         case "export-style": model.workspace = .styles; model.export = .style
+        case "export-bank", "export-bank-refused":
+            // For a .STY bank given on the command line: its first style, with a new tempo and one note moved, and a section too long.
+            if let e = model.styleChoice?.entries.first { model.styleChoice = nil; model.openStyle(e); repeat { try? await Task.sleep(for: .seconds(0.3)) } while model.busy }
+            model.editStyle("t") { s in
+                s.bpm = 104.5
+                if let p = s.exportedParts.first, let t = s.parts[p]!.tracks.firstIndex(where: { !$0.notes.isEmpty }) { s.parts[p]!.tracks[t].notes[0].key = 60; if name != "export-bank" { s.parts[p]!.bars = 40 } }
+            }
+            model.workspace = .styles
+            NSApp.windows.first { $0.isVisible }?.contentView = NSHostingView(rootView: ExportSheet(kind: .style, asBank: true).environmentObject(model))
         case "chooser":
             var f = AppModel.Found(); f.korg.banks = (1...231).map { URL(fileURLWithPath: "/PCM/RAM\($0).PCM") }
             let a = URL(fileURLWithPath: "/STYLE/BANK01.STY"), b = URL(fileURLWithPath: "/PAD/BANK01.PAD")
@@ -143,7 +182,8 @@ enum DebugSnapshot {
         func field(_ shown: String) -> NSTextField? {
             var all: [NSTextField] = []
             func walk(_ v: NSView) { if let t = v as? NSTextField, t.isEditable, t.stringValue == shown { all.append(t) }; v.subviews.forEach(walk) }
-            if let c = NSApp.windows.first(where: { $0.isVisible })?.contentView { walk(c) }
+            // The popover of the bank and program numbers is a window of its own.
+            for w in NSApp.windows where w.isVisible { if let c = w.contentView { walk(c) }; if !all.isEmpty { break } }
             func at(_ v: NSView) -> (Int, Int) { let r = v.convert(v.bounds, to: nil); return (-Int(r.midY), Int(r.minX)) }
             return all.min { at($0) < at($1) }
         }
@@ -197,7 +237,8 @@ enum DebugSnapshot {
 
         model.workspace = .styles; await pause()
         for (t, was) in [("97", "120"), ("128", "97"), ("135", "128")] { _ = await type(t, was); model.commitEdits(); await pause(0.2); check(model.style.bpm == Double(t), "typing tempo \(t) gives \(model.style.bpm)") }
-        _ = await type("38", "33"); model.commitEdits()
+        model.numbersFor = .bass; await pause(0.8)
+        check(await type("38", "33"), "found the program field beside the sound"); model.commitEdits()
         check(model.cv?.tracks[0].program == 38 && model.undoTitle == "Undo Change Program", "a program number is one edit")
         // The program number of one chord variation, then another shown before the text is applied.
         model.editStyle("t") { $0.parts[PartID(.variation, 1, 2)] = $0.parts[PartID(.variation, 1)] }; await pause()

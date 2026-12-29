@@ -3,7 +3,7 @@ import SwiftUI
 
 struct LibraryView: View {
     @ObservedObject var library: LibraryModel
-    @AppStorage("librarySidebar") private var sidebar = 200.0
+    @AppStorage("librarySidebar") private var sidebar = LibrarySidebar.widths.lowerBound
 
     var body: some View {
         Group {
@@ -14,7 +14,7 @@ struct LibraryView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(spacing: 0) {
-                    LibrarySidebar(side: library.side, library: library).equatable().frame(width: sidebar)
+                    LibrarySidebar(side: library.side, library: library).frame(width: LibrarySidebar.width(sidebar))
                     SidebarEdge(width: $sidebar)
                     VStack(spacing: 0) {
                         bars
@@ -136,92 +136,38 @@ private struct SidebarEdge: View {
             Color.clear.frame(width: 9).contentShape(Rectangle())
                 .onHover { if $0 { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
                 .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global).onChanged { v in
-                    if origin == nil { origin = width }
-                    width = min(max(origin! + v.translation.width, 170), 280)
+                    if origin == nil { origin = LibrarySidebar.width(width) }
+                    width = LibrarySidebar.width(origin! + v.translation.width)
                 }.onEnded { _ in origin = nil })
         }.accessibilityHidden(true)
     }
 }
 
-struct LibrarySidebar: View, Equatable {
-    @ObservedObject var side: LibrarySide
-    let library: LibraryModel
-    /// It redraws for its own object only, not each time the list selection moves.
-    nonisolated static func == (a: Self, b: Self) -> Bool { true }
-
-    private func row(_ name: String, _ symbol: String, _ count: Int, problem: String? = nil) -> some View {
-        HStack(spacing: 6) {
-            Label(name, systemImage: symbol).lineLimit(1)
-            Spacer(minLength: 2)
-            if let problem { Image(systemName: "exclamationmark.triangle").font(.caption).help(problem).accessibilityLabel(problem) }
-            Text(count.formatted()).font(.caption).monospacedDigit()
-        }.help(problem ?? name).accessibilityElement(children: .ignore).accessibilityLabel("\(name), \(count)\(problem.map { ", \($0)" } ?? "")")
-    }
-    @ViewBuilder private func kind(_ name: String, _ symbol: String, _ place: LibraryPlace, _ rows: [LibrarySide.Row]) -> some View {
-        if !rows.isEmpty {
-            DisclosureGroup {
-                ForEach(rows) { r in
-                    row(r.name, r.isExact ? "checkmark.seal" : symbol, r.count, problem: r.problem).tag(r.place)
-                }
-            } label: { row(name, symbol, rows.count).tag(place) }.tag(place)
-        }
-    }
-    var body: some View {
-        VStack(spacing: 0) {
-            List(selection: Binding(get: { side.places }, set: { p in
-                // Clicking beside the rows must not empty the list.
-                DispatchQueue.main.async { side.places = p.isEmpty ? [.all] : p }
-            })) {
-                Section {
-                    row("All Recordings", "waveform", side.total).tag(LibraryPlace.all)
-                    kind("Instruments", "pianokeys", .instruments, side.instruments)
-                    kind("Loops", "repeat", .loops, side.loops)
-                    kind("Folders", "folder", .folders, side.folders)
-                    if side.checks > 0 { row("Check by Ear", "questionmark.circle", side.checks).tag(LibraryPlace.check) }
-                    if side.copies > 0 { row("Exact Copies", "square.on.square", side.copies).tag(LibraryPlace.copies).help("\(many(side.copies, "copy", "copies")) of recordings that are in the banks more than once. They take \(bytes(side.copyBytes)).") }
-                } header: { Text("Library").foregroundStyle(Color.quiet) }
-                Section {
-                    ForEach(side.banks) { b in
-                        row(b.name, "internaldrive", b.count, problem: b.problem).tag(b.place).contextMenu {
-                            if case .bank(let i) = b.place { Button("Export Bank as WAV…") { library.askExport(bank: i) } }
-                            if case .bank(let i) = b.place, let l = library.library { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([l.banks[i].url]) } }
-                        }
-                    }
-                    if !side.missing.isEmpty {
-                        Label("Not here: \(side.missing.prefix(4).joined(separator: ", "))\(side.missing.count > 4 ? " and \(side.missing.count - 4) more" : "")", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(Color.quiet).font(.callout).help("These numbers are left out in the row of banks: \(side.missing.joined(separator: ", "))").selectionDisabled()
-                    }
-                } header: { Text("Banks").foregroundStyle(Color.quiet) }
-            }.listStyle(.sidebar)
-            LibraryProgress(side: side, library: library)
-        }
-    }
-}
-
 /// What goes on in the background, under the sidebar.
-private struct LibraryProgress: View {
+struct LibraryProgress: View {
     @ObservedObject var side: LibrarySide
     @ObservedObject var library: LibraryModel
-    private func bar(_ text: String, _ done: Int, _ total: Int, stop: (() -> Void)?) -> some View {
+    private func bar(_ text: String, _ done: Int, _ total: Int, left: Double? = nil, pause: (() -> Void)?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Divider()
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     ProgressView(value: Double(min(done, total)), total: Double(max(total, 1))).controlSize(.small).accessibilityHidden(true)
-                    if let stop { Button(action: stop) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless).help("Stop").accessibilityLabel("Stop") }
+                    if let pause { Button(action: pause) { Image(systemName: "pause.circle.fill") }.buttonStyle(.borderless).help("Pause").accessibilityLabel("Pause") }
                 }
                 Text(text).font(.caption).foregroundStyle(Color.quiet).lineLimit(2)
                 Text("\(done.formatted()) of \(total.formatted())").font(.caption).foregroundStyle(Color.quiet).monospacedDigit()
+                if let left { Text(TimeLeft.text(left)).font(.caption).foregroundStyle(Color.quiet).monospacedDigit() }
             }.padding(.horizontal, 12).padding(.bottom, 8)
         }.accessibilityElement(children: .combine)
     }
     var body: some View {
         if case .reading(let done, let total) = library.state {
-            bar("Reading banks", done, total, stop: nil)
+            bar("Reading banks", done, total, pause: nil)
         } else if let w = side.work {
-            bar(w.text, w.done, w.total) { library.pauseSecondPass() }
+            bar(w.text, w.done, w.total, left: w.left) { library.pauseSecondPass() }
         } else if side.paused, library.isConnected {
-            VStack(spacing: 6) { Divider(); Button("Continue Checking") { library.resumeSecondPass() }.controlSize(.small).help("Compares the audio and recovers the compressed recordings that were not looked at yet.").padding(.bottom, 8) }
+            VStack(spacing: 6) { Divider(); Button("Continue Checking") { library.resumeSecondPass() }.controlSize(.small).help("Goes on with the recordings that were not looked at yet.").padding(.bottom, 8) }
         }
     }
 }
@@ -243,7 +189,10 @@ struct LibraryPreview: View {
                 }
             }.padding(12)
         } else {
-            Text(library.chosenCount > 1 ? "\(library.chosenCount.formatted()) recordings selected." : "Select a recording to see and hear it.").foregroundStyle(Color.quiet).frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 10) {
+                Text(library.chosenCount > 1 ? "\(library.chosenCount.formatted()) recordings selected." : library.isChecking && library.shownCount == 0 ? "Nothing is left to check." : "Select a recording to see and hear it.").foregroundStyle(Color.quiet)
+                HStack(spacing: 8) { if library.chosenDoubts > 0 { keepAll }; undo }.controlSize(.small)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
     private func facts(_ f: LibraryModel.Focus) -> some View {
@@ -252,7 +201,7 @@ struct LibraryPreview: View {
             Text(r.name).font(.headline).lineLimit(1).help(r.name)
             VStack(alignment: .leading, spacing: 1) {
                 Text(([bank, seconds(r.duration), r.isStereo ? r.pairing == .probablePair ? "Probably stereo" : "Stereo" : "Mono", r.note.map { "named \(noteName($0))" }] as [String?]).compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
-                if let (text, help) = Self.sound(f.certainty, settled: library.isSettled(r), copies: copies.map { banks.indices.contains($0.bank) ? banks[$0.bank] : "" }) { Text(text).lineLimit(1).help(help) }
+                if let (text, help) = Self.sound(f.standing, copies: copies.map { banks.indices.contains($0.bank) ? banks[$0.bank] : "" }) { Text(text).lineLimit(1).help(help) }
             }.font(.callout).foregroundStyle(Color.quiet)
             HStack(spacing: 6) {
                 Button { library.togglePlay() } label: { Image(systemName: library.isPlaying ? "stop.fill" : "play.fill").frame(width: 16) }
@@ -263,39 +212,52 @@ struct LibraryPreview: View {
         }
     }
     /// How sure the sound is comes first, so that a long list of copies never pushes it out.
-    static func sound(_ c: KorgCompression.Certainty?, settled: Bool, copies: [String]) -> (text: String, help: String)? {
+    static func sound(_ s: LibraryAudio.Standing?, copies: [String]) -> (text: String, help: String)? {
         var text: [String] = [], help: [String] = []
-        if let c { text.append(word(c, settled: settled)); help.append(settled ? "You chose this sound." : explanation(c)) }
+        if let s { let (t, h) = words(s); text.append(t); help.append(h) }
         if !copies.isEmpty { text.append("Also in \(copies.prefix(2).joined(separator: ", "))\(copies.count > 2 ? " and \(copies.count - 2) more" : "")"); help.append("The same audio is in \(copies.joined(separator: ", ")).") }
         return text.isEmpty ? nil : (text.joined(separator: " · "), help.joined(separator: "\n"))
     }
-    static func word(_ c: KorgCompression.Certainty, settled: Bool) -> String {
-        if settled { return "Chosen by ear" }
-        switch c { case .exact: return "Exact sound"; case .proved: return "Sound confirmed"; case .recovered: return "Recovered sound"; case .check: return "Check by ear" }
-    }
-    static func explanation(_ c: KorgCompression.Certainty) -> String {
-        switch c {
-        case .exact: "Decoded with the numbers from the set's own key map."
-        case .proved: "Decoded from the audio alone. Silence in the recording confirms the result."
-        case .recovered: "Decoded from the audio alone. One answer fits, and it is very rarely wrong. Listen before you rely on it."
-        case .check: "Decoded from the audio alone, and not certain. It is right more often than not. Listen before you use it."
+    static func words(_ s: LibraryAudio.Standing) -> (String, String) {
+        switch s.certainty {
+        case .exact: ("Exact sound", "Decoded with the numbers from the set's own key map.")
+        case .proved: ("Sound confirmed", "Decoded from the audio alone. Silence in the recording, or an uncompressed copy of it, confirms the result.")
+        case .recovered where s.pick == .byEar: ("Chosen by ear", "You chose this sound.")
+        case .recovered where s.pick == .unheard: ("Best guess kept", "You kept the best guess without listening. It can be wrong.")
+        case .recovered: ("Recovered sound", "Decoded from the audio alone. One answer fits. It is seldom wrong, but nothing proves it. Listen before you rely on it.")
+        case .check: ("Check by ear", "Decoded from the audio alone, and not certain. It is right more often than not. Listen before you use it.")
         }
     }
+    private var keepAll: some View {
+        Button("Keep Best Guess for \(library.chosenDoubts.formatted())") { library.keepBestGuesses() }.fixedSize().help("Keeps the likeliest sound of each selected recording that is not certain, left and right. Undo brings them back.")
+    }
+    private var keep: some View {
+        Button(library.isChecking ? "Keep and Next" : library.focus?.answers.count ?? 0 > 1 ? "Keep This One" : "Keep It") { library.keepAnswer() }.fixedSize()
+            .help(library.isChecking ? "Keeps this sound and goes on to the next (Return)" : "Takes it off the list to check")
+    }
+    @ViewBuilder private var undo: some View {
+        if let t = library.undoTitle { Button("Undo") { library.undoDecision() }.fixedSize().help(t) }
+    }
     @ViewBuilder private func choices(_ f: LibraryModel.Focus) -> some View {
-        if f.answers.count > 1 {
+        if library.chosenCount > 1, library.chosenDoubts > 0 {
             HStack(spacing: 8) {
                 Image(systemName: "questionmark.circle").accessibilityHidden(true)
-                Text("Which one sounds right?").lineLimit(1).fixedSize()
-                Picker("Sound", selection: Binding(get: { f.answer }, set: { library.hear(answer: $0) })) { ForEach(f.answers.indices, id: \.self) { Text("Sound \($0 + 1)").tag($0) } }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                Button("Keep This One") { library.keepAnswer() }
+                Text("\(library.chosenDoubts.formatted()) of \(library.chosenCount.formatted()) selected are not certain.").lineLimit(1).fixedSize()
+                keepAll
                 Spacer(minLength: 0)
+                undo
             }.controlSize(.small)
-        } else if f.answers.count == 1 {
+        } else if f.problem == nil, library.needsCheck(f.recording) {
             HStack(spacing: 8) {
                 Image(systemName: "questionmark.circle").accessibilityHidden(true)
-                Text("This sound is not certain. Does it sound right?").lineLimit(1).fixedSize()
-                Button("Yes, Keep It") { library.keepAnswer() }.help("Takes it off the list to check")
+                Text(f.answers.count > 1 ? "Which one sounds right?" : "Not certain. Does it sound right?").lineLimit(1).fixedSize()
+                if f.answers.count > 1 {
+                    Picker("Sound", selection: Binding(get: { f.answer }, set: { library.hear(answer: $0) })) { ForEach(f.answers.indices, id: \.self) { Text("Sound \($0 + 1)").tag($0) } }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                        .help(library.isChecking ? "Sound 1 fits best. The keys 1 to \(f.answers.count) play them." : "Sound 1 fits best.")
+                }
+                keep
                 Spacer(minLength: 0)
+                undo
             }.controlSize(.small)
         } else if f.recording.pairing == .probablePair {
             HStack(spacing: 8) {

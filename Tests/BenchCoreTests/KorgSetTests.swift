@@ -41,20 +41,24 @@ enum Bank {
         return out + [1, 0, 0, raw.reduce(0, ^)]
     }
 
-    struct Item { var name: String, kind: Int, slot: Int, body: [UInt8]; var tag: Int? }
+    struct Item { var name: String, kind: Int, slot: Int, body: [UInt8]; var tag: Int?; var room = 28; var savedBy: String? }
 
     static func file(_ items: [Item], packed: Bool = true, longNames: Bool = true) -> Data {
-        var toc: [UInt8] = [], bodies: [UInt8] = []
+        var toc: [UInt8] = [], bodies: [UInt8] = [], places: [Int] = []
         for i in items {
             let id = [UInt8(i.kind), 0x11, UInt8(i.slot)]
             if longNames {
-                let r = be16(3) + be16(2) + be16(28) + padded(i.name, 28) + be16(0) + be16(3) + id + be16(1) + be16(2) + [0, 0] + [1, 2, 3, 4]
-                toc += be16(r.count) + r
+                let r = be16(i.savedBy == nil ? 3 : 4) + be16(2) + be16(i.room) + padded(String(i.name.prefix(max(0, i.room - 1))), i.room) + be16(0) + be16(3) + id + be16(1) + be16(2) + [0, 0]
+                    + (i.savedBy.map { be16(6) + be16($0.utf8.count) + Array($0.utf8) } ?? [])
+                toc += be16(r.count + 4) + r + KorgBank.checksum(be16(r.count + 4) + r)
             } else { toc += padded(i.name, 18) + id + [0, 0, 0] }
+            places.append(bodies.count)
             bodies += chunk((i.tag ?? (i.kind == 2 ? 0x0600_0010 : 0x0901_0010)) | (packed ? 0x20 : 0), packed ? pack(i.body) : i.body)
         }
+        // The index at the end gives the place of the table and of every block, counted from the start of the file.
+        let first = 36 + toc.count, index = Array("KBEG".utf8) + be32(28) + places.flatMap { be32(first + $0) } + Array("KEND".utf8) + be32(places.count + 1)
         let inner = chunk(0x0200_0018, [11, 0, 0, 0, 0, 0, 0] + Array("KORF".utf8) + [0])
-            + chunk(longNames ? 0x0501_0018 : 0x0500_0018, toc) + bodies + chunk(0xFE00_0018, Array("KBEG".utf8) + Array("KEND".utf8) + be32(0))
+            + chunk(longNames ? 0x0501_0018 : 0x0500_0018, toc) + bodies + chunk(0xFE00_0018, index)
         return Data(chunk(0x0100_0114, inner))
     }
 
@@ -91,6 +95,7 @@ enum Bank {
     }
     static func style(_ name: String, version: Int, present: Int, list: [Int], phrases: [[UInt8]], elements: [[UInt8]]) -> [UInt8] {
         let head = [UInt8(name.utf8.count)] + Array(name.utf8) + [0xAA, 0xA0, 0xF8] + be16(present)
+            + (version < 5 ? [] : [1, 8, 8, 8, 8, 8, 8, 8, 8, 0, 0] + be16(present))
         let pool = chunk(0x0100_0008, be16(phrases.count) + be16(list.count) + list.flatMap(be16)) + phrases.flatMap { $0 }
         return chunk(0x0100_0000 | version << 16, chunk(0x0100_0308, head) + chunk(0x0200_0000, pool) + elements.flatMap { $0 })
     }
@@ -119,6 +124,11 @@ enum Bank {
         }
         return style(name, version: 5, present: 0x7FFF, list: [1, 2, 3, 3, 4, 1, 1], phrases: [drum, bass, acc, guitar], elements: elements)
     }
+}
+
+extension Style {
+    /// Everything the checklist says, with every place.
+    var checkText: String { checks.map { c in "\(c.title). \(c.advice)\n" + c.lines(of: c.places).joined(separator: "\n") }.joined(separator: "\n") }
 }
 
 final class KorgSetTests: XCTestCase {
@@ -173,10 +183,12 @@ final class KorgSetTests: XCTestCase {
                 // The noise lies on the note's own key and ends first, but must not cut the note short.
                 XCTAssertEqual(acc.notes.map(\.tick), [0, 400, 1536, 1936]); XCTAssertEqual(acc.notes.map(\.length), [1536, 50, 1536, 50])
                 XCTAssertEqual(acc.notes.map(\.isNoise), [false, true, false, true]); XCTAssertEqual(acc.notes.map(\.key), [57, 57, 57, 57])
-                XCTAssertTrue(v.tracks[StyleTrack.acc2.rawValue].notes.isEmpty)
+                // The strumming command is kept as what it is.
+                let guitar = v.tracks[StyleTrack.acc2.rawValue]
+                XCTAssertEqual(guitar.notes.map(\.key), [24]); XCTAssertEqual(guitar.notes.map(\.tick), [1536]); XCTAssertTrue(guitar.isGuitar); XCTAssertFalse(acc.isGuitar)
                 // Every pitched track carries the key and chord it was recorded in. Drums have none.
                 XCTAssertEqual(bass.source, SourceChord(root: 9, type: "m")); XCTAssertEqual(acc.source?.name, "Am")
-                XCTAssertNil(drum.source); XCTAssertNil(v.tracks[StyleTrack.acc2.rawValue].source)
+                XCTAssertNil(drum.source); XCTAssertEqual(guitar.source?.name, "C")
                 XCTAssertNil(s.parts[PartID(.variation, 1, 3)]!.tracks[StyleTrack.acc3.rawValue].source)
 
                 // CV3 stops its drum phrase early, in the second repeat.
@@ -185,11 +197,14 @@ final class KorgSetTests: XCTestCase {
                 let b = s.parts[PartID(.breakdown, 1)]!
                 XCTAssertEqual([b.bars, b.beats, b.beatUnit], [1, 3, 4]); XCTAssertEqual(b.tracks[StyleTrack.drum.rawValue].notes.map(\.tick), [0, 384])
 
-                XCTAssertTrue(all[0].notes[0].hasPrefix("Guitar Mode"), "The missing tracks matter most")
-                let notes = all[0].notes.joined(separator: "\n")
-                for part in ["Recorded in Am.", "Guitar Mode", "v1cv1 Acc 2", "never to play these chord variations: v1cv3", "Track Type to Drum: Acc 3", "2 RX noises, such as string squeaks, are kept", "Tempo changes inside a part were left out: v1cv3"] {
-                    XCTAssertTrue(notes.contains(part), "\(part) missing from:\n\(notes)")
+                XCTAssertEqual(s.checks.first?.kind, .guitar, "The silent tracks matter most"); XCTAssertEqual(all[0].notes, [])
+                XCTAssertEqual(Style.summary(s.checks), "1 of 8 tracks is a guitar track, silent here. 2 things to set on the keyboard.")
+                let notes = s.checkText
+                for part in ["Key/Chord: mostly Am.", "Strumming on Acc 2.", "Variation 1, chord variation 1: Acc 2\n", "Chord variations that never play. The original Chord Table seems never to choose them.\nVariation 1, chord variation 3\n",
+                             "Track Type Drum: Acc 3.", "2 RX noises. Such as string squeaks. Kept", "The changes are left out.\nVariation 1, chord variation 3\n", "Bass, Acc 1: Am; Acc 2: C"] {
+                    XCTAssertTrue((notes + "\n").contains(part), "\(part) missing from:\n\(notes)")
                 }
+                XCTAssertNil(notes.range(of: "[vifeb][0-9r]cv[0-9]", options: .regularExpression), "No file codes on screen")
             }
         }
     }
@@ -240,7 +255,7 @@ final class KorgSetTests: XCTestCase {
             let bass = Bank.phrase(1, 1536, Bank.note(0, 48, 41, 100), type: type, key: 5)
             let body = Bank.style("Set", version: 0, present: 1, list: [1, 1], phrases: [bass], elements: [e])
             let r = try KorgSet.readStyles(Bank.file([.init(name: "Set", kind: 2, slot: 0, body: body), .init(name: "", kind: 7, slot: 0, body: Bank.settings(1, bpm: 100))]))[0]
-            return (r.style, r.notes.joined(separator: "\n"))
+            return (r.style, (r.notes + [r.style.checkText]).joined(separator: "\n"))
         }
         func sounds(_ changes: [Int: UInt8]) -> [UInt8] { var l = Bank.usual; for (i, v) in changes { l[i] = v }; return l }
         let cv = Bank.stream(1536, [Bank.start(0, 0)], tail: [1, 1, 2]), one = PartID(.variation, 1), two = PartID(.variation, 1, 2)
@@ -251,19 +266,20 @@ final class KorgSetTests: XCTestCase {
         XCTAssertEqual(r.style.parts[two]!.chords, ["m", "m6", "m7", "m7b5", "mM7", "dim", "dimM7"], "An older table has 22 entries, without b5 and dim7")
         XCTAssertEqual(r.style.parts[one]!.chords.count, 15); XCTAssertEqual(r.style.parts[one]!.chords.prefix(3), ["Maj", "Maj6", "Maj7"])
         XCTAssertEqual(r.style.parts[one]!.tracks[StyleTrack.bass.rawValue].source, SourceChord(root: 5, type: "Maj7"))
-        XCTAssertTrue(r.notes.contains("Set the same Chord Table")); XCTAssertFalse(r.notes.contains("NTT")); XCTAssertFalse(r.notes.contains("key range"))
+        XCTAssertTrue(r.notes.contains("Chord Table. Some chords play another")); XCTAssertFalse(r.notes.contains("NTT")); XCTAssertFalse(r.notes.contains("Key range"))
 
         // A table that always picks the same variation has nothing to show, but the idle variation is named.
         r = try read(Bank.element(3, 0x22, old: true, [cv, cv]), type: 24)
-        XCTAssertEqual(r.style.parts[one]!.chords, []); XCTAssertTrue(r.notes.contains("never to play these chord variations: v1cv2"))
+        XCTAssertEqual(r.style.parts[one]!.chords, []); XCTAssertTrue(r.notes.contains("never to choose them.\nVariation 1, chord variation 2"))
         XCTAssertNil(r.style.parts[one]!.tracks[StyleTrack.bass.rawValue].source); XCTAssertTrue(r.notes.contains("chord type this app does not know"))
 
         // Track 2 is Bass. Only tracks that play are reported, so the odd values on track 3 stay quiet.
         r = try read(Bank.element(3, 0x22, old: true, lists: sounds([24 + 2: 3, 24 + 3: 32]), ranges: [16: 28, 17: 48, 22: 40], [cv, cv]))
-        XCTAssertTrue(r.notes.contains("Parallel/No Transpose on v1cv1 Bass, v1cv2 Bass.")); XCTAssertFalse(r.notes.contains("Fixed/Chord"))
-        XCTAssertTrue(r.notes.contains("E1 to C3 on v1cv1 Bass")); XCTAssertFalse(r.notes.contains("could not identify"))
+        XCTAssertTrue(r.notes.contains("Variation 1, chord variations 1, 2: Bass: Parallel/No Transpose")); XCTAssertFalse(r.notes.contains("Fixed/Chord"))
+        XCTAssertTrue(r.notes.contains("Variation 1, chord variations 1, 2: Bass: E1 to C3")); XCTAssertFalse(r.notes.contains("identified"))
+        XCTAssertTrue(r.style.sheet(for: .pa4x).contains("Key/Chord F Maj7, NTT Parallel/No Transpose, key range E1 to C3"), r.style.sheet(for: .pa4x))
         r = try read(Bank.element(3, 0x22, old: true, lists: sounds([8 + 2: 254]), [cv, cv]))
-        XCTAssertTrue(r.notes.contains("could not identify. Compare them with the original: v1cv1 Bass"))
+        XCTAssertTrue(r.notes.contains("nobody has identified. Compare these tracks with the original.\nVariation 1, chord variations 1, 2: Bass"))
         // The oldest styles have none of these lists.
         XCTAssertNoThrow(try read(Bank.element(3, 0x22, old: true, lists: [], [cv, cv])))
     }
@@ -320,11 +336,11 @@ final class KorgSetTests: XCTestCase {
         func note(_ changes: [Int: UInt8]) throws -> String? {
             let drum = Bank.phrase(0, 1536, Bank.note(0, 48, 36, 100)), cv = Bank.stream(1536, [Bank.start(0, 0)], tail: [1, 0, 0])
             let body = Bank.style("S", version: 0, present: 1, list: [1], phrases: [drum], elements: [Bank.element(1, 0x22, old: true, ranges: changes, [cv])])
-            return try KorgSet.readStyles(Bank.file([.init(name: "S", kind: 2, slot: 0, body: body)]))[0].notes.first { $0.contains("stored in the original set") }
+            return try KorgSet.readStyles(Bank.file([.init(name: "S", kind: 2, slot: 0, body: body)]))[0].style.checks.first { $0.kind == .sounds }?.title
         }
         XCTAssertNil(try note([:]))
         XCTAssertNil(try note([6 + 2: 64]), "Perc plays nothing here, so its sound does not matter")
-        XCTAssertTrue(try XCTUnwrap(note([2: 64])).contains("keyboard: Drum."))
+        XCTAssertTrue(try XCTUnwrap(note([2: 64])).hasSuffix("original set: Drum"))
     }
 
     /// Any damage must end in a FormatError or a usable style, never in a crash.

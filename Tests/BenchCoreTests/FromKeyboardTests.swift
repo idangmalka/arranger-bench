@@ -165,7 +165,7 @@ final class FromKeyboardTests: XCTestCase {
             XCTAssertEqual(bass.source, SourceChord(root: n, type: n == 2 ? "m7" : "Maj"))
             XCTAssertEqual(cv.chords, KorgSet.chordTypes.indices.filter { $0 % 6 + 1 == n }.map { KorgSet.chordTypes[$0] })
         }
-        XCTAssertTrue(r.notes[0].contains("experimental")); XCTAssertTrue(r.notes.contains { $0.contains("Set the same Chord Table") })
+        XCTAssertTrue(r.notes[0].contains("experimental")); XCTAssertTrue(s.checkText.contains("Set the same Chord Table"))
         XCTAssertFalse(r.notes.contains { $0.contains("does not know") })
         XCTAssertEqual(try Style.read(s.midi().data(), name: "x").style.parts.keys.sorted(), s.parts.keys.sorted())
     }
@@ -183,7 +183,7 @@ final class FromKeyboardTests: XCTestCase {
         XCTAssertTrue(r.notes.contains { $0.contains("do not agree") && $0.contains("Variation 1") }); XCTAssertTrue(r.style.parts.values.allSatisfy(\.chords.isEmpty))
         XCTAssertTrue(r.notes.contains { $0.contains("shorter than others") })
         r = try KorgTree(Data(Tree.style(Tree.scene("Var1", Tree.clip("Acc1", [s, m(50, 1, 1536), m(51, 1, 1536)], xml: Tree.table { _ in 1 }))))).style()
-        XCTAssertTrue(r.notes.contains { $0.contains("never to play these chord variations: v1cv2") })
+        XCTAssertTrue(r.style.checkText.contains("never to choose them.\nVariation 1, chord variation 2"), r.style.checkText)
     }
 
     func testAnUnexpectedShapeGivesAnEmptySectionAndANote() throws {
@@ -203,8 +203,8 @@ final class FromKeyboardTests: XCTestCase {
             XCTAssertTrue(r.notes.contains { $0.contains("does not know") && $0.contains("Variation 1") && !$0.contains("Variation 2") }, what)
         }
         let guitar = try KorgTree(Data(Tree.style(Tree.scene("Var1", Tree.clip("Drum", [s, one]) + Tree.clip("Acc1", [s, one], xml: "<Pattern type=\"Guitar\"/>"))))).style()
-        XCTAssertEqual(guitar.style.parts[PartID(.variation, 1)]?.tracks[StyleTrack.acc1.rawValue].notes, []); XCTAssertEqual(guitar.style.parts[PartID(.variation, 1)]?.isEmpty, false)
-        XCTAssertTrue(guitar.notes.contains { $0.contains("Guitar Mode") && $0.contains("v1cv1 Acc 1") })
+        XCTAssertEqual(guitar.style.parts[PartID(.variation, 1)]?.tracks[StyleTrack.acc1.rawValue].notes.count, 1); XCTAssertEqual(guitar.style.parts[PartID(.variation, 1)]?.tracks[StyleTrack.acc1.rawValue].isGuitar, true)
+        XCTAssertTrue(guitar.style.checkText.contains("Strumming on Acc 1") && guitar.style.checkText.contains("Variation 1, chord variation 1: Acc 1"))
         XCTAssertThrowsError(try KorgTree(Data(Tree.good().dropLast())))
         XCTAssertThrowsError(try KorgTree(Data(Tree.file(Tree.leaf("A.xml", "<A/>")))).style())
     }
@@ -233,7 +233,7 @@ final class FromKeyboardTests: XCTestCase {
         XCTAssertEqual(r.style.parts[v1]?.beats, 4); XCTAssertTrue(r.notes.contains { $0.contains("4/4 is assumed: Variation 1") })
         // Nothing but strumming is still a style with patterns.
         r = try read(text("<CLIP>\(guitar)</CLIP>") + meter)
-        XCTAssertTrue(r.notes.contains { $0.contains("Guitar Mode") }); XCTAssertFalse(r.notes.contains { $0.contains("no patterns") })
+        XCTAssertEqual(r.style.checks.map(\.kind), [.guitar, .sounds]); XCTAssertFalse(r.notes.contains { $0.contains("no patterns") })
     }
 
     func testChordTablesThatLoseSomething() throws {
@@ -252,7 +252,7 @@ final class FromKeyboardTests: XCTestCase {
         }
         for tracks in [1, 2] {
             r = try read(Tree.table { $0 == 0 ? 5 : $0 == 7 ? 6 : 1 }, tracks)
-            XCTAssertTrue(says(r, "\(silent): v1cv5 (Maj), v1cv6 (m).")); XCTAssertFalse(says(r, lost))
+            XCTAssertTrue(says(r, "\(silent): Variation 1, chord variation 5 (Maj); Variation 1, chord variation 6 (m).")); XCTAssertFalse(says(r, lost))
         }
         XCTAssertFalse(says(try read(""), lost), "No table at all")
     }
@@ -281,14 +281,14 @@ final class FromKeyboardTests: XCTestCase {
         XCTAssertEqual(Style.tidied([noise, StyleNote(tick: 480, length: 90, key: 100, velocity: 20)]).map(\.isNoise), [false], "A real note must not be silenced by a noise on its key")
     }
 
-    /// A Guitar Mode track stays empty, so its noises are not kept either. The note has to say so.
+    /// The noises of a Guitar Mode track are kept with its commands, and counted.
     func testNoisesOfGuitarTracksAreNamed() throws {
         for noise in [true, false] {
             let p = Bank.phrase(3, 1536, Bank.note(0, 96, 24, 90) + (noise ? [(400, [0x0D, 100, 0xE0]), (450, [0x0C, 100, 0xC0])] : []))
             let body = Bank.style("G", version: 5, present: 0x7FFF, list: [1], phrases: [p], elements: (0..<15).map { Bank.element(1, 0x22, old: false, [$0 == 0 ? Bank.stream(1536, [Bank.start(0, 0)], tail: [1, 3, 3]) : Bank.stream(1536, [], tail: [0])]) })
             let r = try XCTUnwrap(KorgSet.readStyles(Bank.file([.init(name: "G", kind: 2, slot: 0, body: body)], packed: false)).first)
-            XCTAssertTrue(r.style.parts.values.allSatisfy(\.isEmpty)); XCTAssertTrue(r.notes.contains { $0.contains("Guitar Mode") })
-            XCTAssertEqual(r.notes.contains { $0.contains("Their RX noises are left out too.") }, noise)
+            XCTAssertEqual(r.style.parts[PartID(.variation, 1)]?.tracks[3].notes.map(\.isNoise), noise ? [false, true] : [false]); XCTAssertEqual(r.style.checks.first?.kind, .guitar)
+            XCTAssertEqual(r.style.checkText.contains("1 RX noise."), noise)
         }
     }
 
@@ -324,7 +324,7 @@ final class FromKeyboardTests: XCTestCase {
             styles += all.count; read += all.filter { !$0.style.parts.isEmpty }.count
             for s in all {
                 for cv in s.style.parts.values { played += cv.tracks.map { $0.notes.filter(\.isNoise).count }.reduce(0, +) }
-                for p in s.style.exportedParts { var cv = s.style.parts[p]!; cv.clip(s.style.ppq); exported += cv.tracks.map { Style.tidied($0.notes).filter(\.isNoise).count }.reduce(0, +) }
+                for p in s.style.exportedParts { var cv = s.style.parts[p]!; cv.clip(s.style.ppq); exported += cv.tracks.map { Style.separated($0.notes).filter(\.isNoise).count }.reduce(0, +) }
             }
             var budget = KorgSet.Budget(unpacked: 64 << 20, events: 10_000_000)
             for (i, r) in try KorgSet.container(data).filter({ $0.kind == 2 }).enumerated() where !all[i].style.parts.isEmpty {

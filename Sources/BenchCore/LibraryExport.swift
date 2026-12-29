@@ -91,7 +91,7 @@ public enum LibraryExport {
     public static func newFolder(_ name: String, in parent: URL) throws -> URL {
         for n in 1... {
             let u = parent.appendingPathComponent(n == 1 ? name : "\(name) \(n)", isDirectory: true)
-            if mkdir(u.path, 0o777) == 0 { return u }
+            if mkdir(u.path, 0o777) == 0 { Companion.remove(for: u); return u }
             guard errno == EEXIST else { throw FormatError(errno == ENOSPC ? diskFull : "“\(parent.lastPathComponent)” can't be written to.") }
         }
         fatalError()
@@ -101,7 +101,7 @@ public enum LibraryExport {
     public static func run(_ plan: Plan, audio: LibraryAudio, into folder: URL, width: Int = 4, progress: @escaping @Sendable (_ done: Int) -> Void = { _ in }) async -> Outcome {
         var out = Outcome(folder: folder), rows = [Int: Row](), failed: [Int: String] = [:], stopped: String?, next = 0
         let library = audio.library, homes = await away { Dictionary(library.banks.map { $0.url.deletingLastPathComponent() }.map { ($0, SourceFolder($0)) }) { a, _ in a } }
-        for f in Set(plan.items.compactMap { $0.path.contains("/") ? String($0.path.split(separator: "/")[0]) : nil }) { mkdir(folder.appendingPathComponent(f).path, 0o777) }
+        for f in Set(plan.items.compactMap { $0.path.contains("/") ? String($0.path.split(separator: "/")[0]) : nil }) { let u = folder.appendingPathComponent(f); mkdir(u.path, 0o777); Companion.remove(for: u) }
         await withTaskGroup(of: (Int, Result<Row, any Error>, gone: Bool).self) { group in
             func add() {
                 guard next < plan.items.count, stopped == nil, !Task.isCancelled else { return }
@@ -145,7 +145,7 @@ public enum LibraryExport {
         _ = try await write(Item(recording: r, path: url.lastPathComponent, bytes: 0), Options(), audio, to: url)
     }
 
-    struct Row: Sendable { var loop: SampleLoop?, certainty: KorgCompression.Certainty?, problem = "" }
+    struct Row: Sendable { var loop: SampleLoop?, standing: LibraryAudio.Standing?, problem = "" }
 
     private static let disk = DispatchQueue(label: "bench.library-export", qos: .userInitiated, attributes: .concurrent)
 
@@ -163,7 +163,7 @@ public enum LibraryExport {
                     // Samplers take a root key in the file as fact, so none is written unless it is known or a loop needs the chunk.
                     if z.validLoop == nil, root.note == nil { data = without("smpl", data) }
                     try place(data, at: url)
-                    return Row(loop: z.validLoop, certainty: clip.certainty)
+                    return Row(loop: z.validLoop, standing: clip.standing)
                 })
             }
         }
@@ -207,7 +207,11 @@ public enum LibraryExport {
             // FAT disks do not know this kind of rename.
             if failure == ENOTSUP || failure == EINVAL { failure = access(url.path, F_OK) == 0 ? EEXIST : rename(part.path, url.path) == 0 ? 0 : errno }
         }
-        guard failure == 0 else { unlink(part.path); throw POSIXError(.init(rawValue: failure) ?? .EIO) }
+        if failure != 0 { unlink(part.path) }
+        // The rename can leave the companion of the old name behind.
+        Companion.remove(for: part)
+        guard failure == 0 else { throw POSIXError(.init(rawValue: failure) ?? .EIO) }
+        Companion.remove(for: url)
     }
 
     private static func away<T>(_ f: @escaping () -> T) async -> T { await withCheckedContinuation { c in disk.async { c.resume(returning: f()) } } }
@@ -236,8 +240,9 @@ public enum LibraryExport {
         var out = "\u{FEFF}File,Name,Bank,Position,Right bank,Right position,Channels,Rate,Frames,Seconds,Loop start,Loop end,Sound,Problem\r\n"
         for (i, x) in plan.items.enumerated() {
             let r = x.recording, row = rows[i] ?? Row(problem: "Not exported: stopped.")
-            let sound = !r.isCompressed ? "Uncompressed" : row.certainty.map { c -> String in
-                switch c { case .exact: "Decoded exactly"; case .proved: "Decoded, confirmed"; case .recovered: "Decoded from the audio alone"; case .check: "Check by ear" }
+            let sound = !r.isCompressed ? "Uncompressed" : row.standing.map { s -> String in
+                if s.certainty == .recovered, let p = s.pick { return p == .byEar ? "Chosen by ear" : "Best guess, not listened to" }
+                return switch s.certainty { case .exact: "Decoded exactly"; case .proved: "Decoded, confirmed"; case .recovered: "Decoded from the audio alone"; case .check: "Check by ear" }
             } ?? "Compressed"
             let cells = [row.problem.isEmpty ? x.path : "", x.side.isEmpty ? r.name : "\(r.name) \(x.side)"] + place(r.left) + place(r.right)
                 + [r.isStereo ? "2" : "1", "\(r.rate)", "\(r.frames)", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), r.duration),
@@ -264,10 +269,13 @@ public struct RootGuess: Sendable, Equatable {
     /// Why a person should check it, in plain words.
     public var doubt: String?
     public var detected: PitchEstimate?
+    /// The name or the sound says which note it is. Drums and loops often give no pitch, or a poor guess.
+    public let isClear: Bool
 
     /// In a name the letter is nearly always right and the octave often is not, so the octave comes from the sound.
     public init(_ z: Zone, note named: Int?) {
         detected = z.detected ?? PitchDetector.detect(z.forAnalysis, sampleRate: z.sampleRate)
+        isClear = named != nil || detected?.isUncertain == false
         switch (detected, named) {
         case (let d?, let n?):
             let off = ((d.note - n) % 12 + 12) % 12

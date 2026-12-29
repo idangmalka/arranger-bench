@@ -455,10 +455,200 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
         again.listen(to: Int32(i), play: false); await until("its sound") { again.focus?.zone != nil }
         XCTAssertEqual(again.focus?.zone?.channels, kept); XCTAssertEqual(again.focus?.certainty, .recovered); again.close()
     }
+    private func checkList() async throws -> [String] {
+        _ = try await open([(0..<14).map { .init(name: "S\($0)", codes: true, frames: 300 + $0 * 40, seed: $0) }])
+        await until("the second look", 60) { library.side.work == nil }
+        library.playOnSelect = false; library.side.places = [.check]
+        XCTAssertGreaterThan(names.count, 4)
+        return names
+    }
+    private func key(_ code: UInt16, _ c: String) { library.list.table.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)!) }
+    private func doubts() -> [Double] { library.shown.map { library.standing(of: library.rows.catalog.recordings[Int($0)])?.doubt ?? -1 } }
+
+    func testTheMostDoubtfulComesFirst() async throws {
+        _ = try await checkList()
+        XCTAssertEqual(doubts(), doubts().sorted(by: >)); XCTAssertGreaterThan(Set(doubts()).count, 1)
+        // A click on a column counts, until the list is opened again.
+        library.sort = (.length, false); XCTAssertEqual(library.shown, library.shown.sorted(by: >))
+        library.side.places = [.all]; library.side.places = [.check]; XCTAssertEqual(doubts(), doubts().sorted(by: >))
+    }
+    func testOneKeyKeepsAndGoesOn() async throws {
+        let all = try await checkList(), n = library.side.checks
+        select([1]); await until("the answers") { library.focus?.answers.isEmpty == false }
+        // A number plays an answer and does not start a search.
+        if library.focus!.answers.count > 1 { key(19, "2"); XCTAssertEqual(library.focus?.answer, 1); XCTAssertEqual(library.search, "") } else { library.togglePlay() }
+        let kept = library.focus!.recording
+        key(36, "\r")
+        XCTAssertEqual(names, all.filter { $0 != all[1] }); XCTAssertEqual(library.focus?.recording.name, all[2]); XCTAssertEqual(library.chosenRecordings.map(\.name), [all[2]])
+        XCTAssertEqual(library.side.checks, n - 1); XCTAssertEqual(library.standing(of: kept)?.pick, .byEar); XCTAssertEqual(library.undoTitle, "Undo Keep Sound")
+        // Pressed again before the next one could be heard: that was not by ear.
+        key(36, "\r"); XCTAssertEqual(library.focus?.recording.name, all[3]); key(36, "\r")
+        XCTAssertEqual(names, [all[0]] + all[4...])
+        // The last one below goes to the nearest above.
+        select([names.count - 1]); let above = names[names.count - 2]; key(36, "\r"); XCTAssertEqual(library.focus?.recording.name, above)
+        for left in [n - 3, n - 2, n - 1, n] { library.undoDecision(); await until("the way back") { library.side.checks == left } }
+        XCTAssertEqual(names, all); XCTAssertNil(library.undoTitle); XCTAssertEqual(library.focus?.recording.id, kept.id); XCTAssertEqual(library.focus?.certainty, .check)
+        // Anywhere else the key makes a multisample, as before.
+        library.side.places = [.all]; select([0]); key(36, "\r"); await until("the proposal") { library.proposal != nil }
+        XCTAssertEqual(library.side.checks, n)
+    }
+    func testLoadingASoundIsNotHearingIt() async throws {
+        let all = try await checkList()
+        for (i, hear) in [(0, false), (1, true)] {
+            select([all.firstIndex(of: all[i])! - i]); await until("the answers") { library.focus?.answers.isEmpty == false }
+            let r = library.focus!.recording
+            if hear { library.togglePlay(); library.auditioner.stop() }
+            XCTAssertEqual(library.focus?.isHeard, hear); key(36, "\r")
+            XCTAssertEqual(r.name, all[i]); XCTAssertEqual(library.standing(of: r)?.pick, hear ? .byEar : .unheard)
+            await until("it is saved") { library.isSettled }
+            let stored = await library.audio!.standing([r])[r.left]
+            XCTAssertEqual(stored, .init(.recovered, pick: hear ? .byEar : .unheard))
+        }
+        // Another answer that could not be played, because the sound device failed.
+        for i in 0..<library.side.checks { select([i]); await until("the answers") { library.focus?.answers.isEmpty == false }; if library.focus!.answers.count > 1 { break } }
+        let r = library.focus!.recording; library.hear(answer: 1); library.focus!.played = nil; library.keepAnswer(); await until("it is saved") { library.isSettled }
+        let stored = await library.audio!.standing([r])[r.left]
+        XCTAssertEqual(stored, .init(.recovered, pick: .unheard))
+    }
+    func testAKeptGuessIsStillDoubtful() async throws {
+        let all = try await checkList(); library.side.places = [.all]; library.filter.soundOnly = true
+        let sure = library.shownCount; library.filter.soundOnly = false; XCTAssertEqual(library.shownCount, sure + all.count)
+        library.list.table.selectAll(nil); library.keepBestGuesses(); XCTAssertEqual(library.side.checks, 0)
+        library.filter.soundOnly = true; XCTAssertEqual(library.shownCount, sure)
+        await until("it is saved") { library.isSettled }; XCTAssertEqual(library.shownCount, sure)
+        // One that was heard is not.
+        library.filter.soundOnly = false; library.undoDecision(); await until("the way back") { library.side.checks == all.count }
+        select([Int(library.rows.catalog.recordings.firstIndex { library.needsCheck($0) }!)]); await until("the answers") { library.focus?.answers.isEmpty == false }
+        library.togglePlay(); library.keepAnswer(); library.filter.soundOnly = true; XCTAssertEqual(library.shownCount, sure + 1)
+    }
+    func testOneDecisionIsForEveryRowWithThatAudio() async throws {
+        // The same sounds in two banks, under different names, so that they are not joined in one row.
+        let one = (0..<14).map { MadeUp.S(name: "S\($0)", codes: true, frames: 300 + $0 * 40, seed: $0) }, two = one.map { x in var x = x; x.name = "Z" + x.name; return x }
+        _ = try await open([one, two]); await until("the second look", 60) { library.side.work == nil }
+        library.playOnSelect = false; library.side.places = [.check]
+        let all = names, n = library.side.checks
+        XCTAssertEqual(n, library.rows.catalog.recordings.filter(library.needsCheck).count); XCTAssertGreaterThan(n, 8)
+        select([0]); await until("the answers") { library.focus?.answers.isEmpty == false }
+        library.keepAnswer()
+        let twin = all[0].hasPrefix("Z") ? String(all[0].dropFirst()) : "Z" + all[0]
+        // Both go at once, so the copy is not shown next.
+        XCTAssertEqual(names, all.filter { $0 != all[0] && $0 != twin }); XCTAssertEqual(library.side.checks, n - 2); XCTAssertNotEqual(library.focus?.recording.name, twin)
+        await until("it is saved") { library.isSettled }; XCTAssertEqual(library.side.checks, n - 2)
+        library.undoDecision(); await until("the way back") { library.isSettled }
+        XCTAssertEqual(library.side.checks, n); XCTAssertEqual(names, all)
+    }
+    func testKeepingWhileAnUndoRuns() async throws {
+        _ = try await checkList()
+        let n = library.side.checks
+        // A row with something to choose from stays out of the big decision.
+        var at = 0
+        for i in 0..<n { select([i]); await until("the answers") { library.focus?.answers.isEmpty == false }; if library.focus!.answers.count > 1 { at = i; break } }
+        let r = library.focus!.recording, count = library.focus!.answers.count, sound = library.focus!.answers[count - 1].zone.channels
+        XCTAssertGreaterThan(count, 1)
+        select(IndexSet(0..<n).subtracting([at])); library.keepBestGuesses(); await until("the rest") { library.focus?.recording.id == r.id && library.focus!.answers.count == count }
+        await until("it is saved") { library.isSettled }
+        library.undoDecision(); library.hear(answer: count - 1); library.keepAnswer()
+        await until("both are through") { library.isSettled }
+        XCTAssertEqual(library.standing(of: r), .init(.recovered, pick: .byEar)); XCTAssertEqual(library.side.checks, n - 1)
+        let kept = try await library.audio!.clip(r)
+        XCTAssertEqual(kept.standing, .init(.recovered, pick: .byEar)); XCTAssertEqual(kept.zone.channels, sound)
+    }
+    func testWhatWasNotSavedIsNotShownAsKept() async throws {
+        _ = try await checkList()
+        select([0]); await until("the answers") { library.focus?.answers.isEmpty == false }
+        let r = library.focus!.recording, n = library.side.checks
+        // An answer that the search never offered can't be stored.
+        library.focus!.answers = Array(repeating: library.focus!.answers[0], count: 9); library.hear(answer: 8); library.keepAnswer()
+        XCTAssertEqual(library.side.checks, n - 1); await until("the truth") { library.isSettled }
+        XCTAssertEqual(library.side.checks, n); XCTAssertEqual(library.standing(of: r)?.certainty, .check); XCTAssertTrue(names.contains(r.name))
+    }
+    func testTheBestGuessForAllAtOnce() async throws {
+        let all = try await checkList(), n = library.side.checks
+        select(IndexSet(0..<n - 1)); XCTAssertEqual(library.chosenDoubts, n - 1)
+        library.keepBestGuesses()
+        XCTAssertEqual(names, [all[n - 1]]); XCTAssertEqual(library.side.checks, 1); XCTAssertEqual(library.undoTitle, "Undo Keep \(n - 1) Sounds")
+        XCTAssertEqual(LibraryPreview.words(.init(.recovered, pick: .unheard)).0, "Best guess kept")
+        library.keepBestGuesses(); XCTAssertEqual(names, []); XCTAssertNil(library.focus)
+        library.undoDecision(); await until("one back") { library.side.checks == 1 }
+        library.undoDecision(); await until("all back") { library.side.checks == n }
+        XCTAssertEqual(names, all); XCTAssertEqual(library.chosenCount, n - 1)
+    }
+    func testAPauseLosesNothing() async throws {
+        _ = try await open([(0..<60).map { .init(name: "S\($0)", codes: true, frames: 6000, seed: $0) }])
+        var texts: [String] = []
+        await until("the search") { library.side.work?.text == "Checking compressed recordings" }
+        library.pauseSecondPass(); XCTAssertTrue(library.side.paused); XCTAssertNil(library.side.work)
+        let watch = library.side.$work.sink { if let w = $0 { texts.append(w.text) } }
+        // Going on at once, while the old one is still winding up.
+        library.resumeSecondPass(); XCTAssertFalse(library.side.paused)
+        await until("the end", 60) { library.side.work == nil && !texts.isEmpty }
+        XCTAssertFalse(library.side.paused); XCTAssertEqual(Set(texts), ["Checking compressed recordings"]); XCTAssertTrue(library.rows.catalog.recordings.allSatisfy { library.standing(of: $0) != nil })
+        watch.cancel()
+    }
+    func testTheTimeLeft() {
+        var t = TimeLeft()
+        XCTAssertNil(t.after(0, at: 100)); XCTAssertNil(t.after(0.1, at: 101), "too early to tell")
+        XCTAssertEqual(t.after(0.2, at: 102)!, 8, accuracy: 0.01)
+        // What was known already went by quickly. After a while only the speed of now counts.
+        for i in 1...40 { _ = t.after(0.2 + Double(i) * 0.001, at: 102 + Double(i)) }
+        XCTAssertEqual(t.after(0.241, at: 143)!, 759, accuracy: 20)
+        XCTAssertEqual([4.0, 31, 100, 700].map(TimeLeft.text), ["a few seconds left", "about 40 seconds left", "about 2 minutes left", "about 12 minutes left"])
+    }
+    /// AppKit warns when a table is changed while it asks for its rows, and says it will stop the app for it one day.
+    func testTheSidebarNeverUpsetsItsTable() async throws {
+        let w = offscreen(NSSize(width: 1000, height: 600), LibraryView(library: library)); defer { w.close() }
+        let log = dir.appendingPathComponent("stderr"), old = dup(STDERR_FILENO), file = Darwin.open(log.path, O_WRONLY | O_CREAT, 0o600)
+        dup2(file, STDERR_FILENO); defer { dup2(old, STDERR_FILENO); close(old); close(file) }
+        _ = try await open([(0..<4).map { .init(name: "S\($0)", codes: true, frames: 500, seed: $0) }]); settle(w)
+        await until("the second look", 60) { library.side.work == nil }; settle(w)
+        // Banks and groups come in, a few at a time and then all, as from a stick. Some groups are folded out.
+        for n in [600, 2000, 5000] {
+            let (r, l) = MadeUp.rows(n, perBank: 20); library.install(r, l); settle(w)
+            library.side.open = [.instruments, .loops]; library.side.places = [.bank(n / 40)]; try await Task.sleep(for: .milliseconds(200)); settle(w)
+        }
+        let said = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertFalse(said.contains("reentrant"), said)
+    }
+    func testTheSidebar() async throws {
+        let (r, l) = MadeUp.rows(10_000); library.install(r, l)
+        let w = offscreen(NSSize(width: LibrarySidebar.width(170), height: 500), LibrarySidebar(side: library.side, library: library)); defer { w.close() }
+        settle(w)
+        let o = library.sidebar.outline
+        func line(_ i: Int) -> SidebarCell { o.view(atColumn: 0, row: i, makeIfNecessary: true) as! SidebarCell }
+        func row(_ name: String) -> Int { (0..<o.numberOfRows).first { line($0).textField!.stringValue == name } ?? -1 }
+        // Every label fits beside its count, also when the scroller is always there, which takes 15 points.
+        for i in 1..<6 { let c = line(i); XCTAssertGreaterThanOrEqual(c.warning.frame.minX - 4 - c.textField!.frame.minX - (NSScroller.preferredScrollerStyle == .overlay ? 15 : 0), c.textField!.intrinsicContentSize.width, c.textField!.stringValue) }
+        XCTAssertEqual(line(1).textField!.stringValue, "All Recordings"); XCTAssertEqual(line(1).count.stringValue, 10_000.formatted()); XCTAssertEqual(o.selectedRowIndexes, [1])
+        // Choosing, folding out, and the lines that can't be chosen.
+        o.selectRowIndexes([row("RAM02")], byExtendingSelection: false); await until("the bank") { library.side.places == [.bank(1)] }; XCTAssertEqual(library.shownCount, 174)
+        let folded = o.numberOfRows; o.expandItem(o.item(atRow: row("Loops"))); XCTAssertEqual(o.numberOfRows, folded + 100); XCTAssertEqual(library.side.open, [.loops])
+        settle(w); XCTAssertEqual(o.selectedRowIndexes, [row("RAM02")]); XCTAssertFalse(library.sidebar.outlineView(o, shouldSelectItem: o.item(atRow: 0)!))
+        // A new count changes the line only. New lines leave the place, the choice and what is open.
+        o.scroll(NSPoint(x: 0, y: 700)); let at = library.sidebar.scroll.contentView.bounds.minY; XCTAssertGreaterThan(at, 0)
+        library.learn(Dictionary(uniqueKeysWithValues: r.catalog.recordings.filter(\.isCompressed).prefix(9).map { ($0.left, .init(.check)) })); settle(w)
+        XCTAssertEqual(line(row("Check by Ear")).count.stringValue, "9"); XCTAssertEqual(o.numberOfRows, folded + 101); XCTAssertEqual(o.selectedRowIndexes, [row("RAM02")])
+        XCTAssertEqual(library.sidebar.scroll.contentView.bounds.minY, at, accuracy: 1)
+        o.deselectAll(nil); await until("everything") { library.side.places == [.all] }; settle(w); XCTAssertEqual(o.selectedRowIndexes, [1])
+    }
+    func testFoldingUpKeepsThePlace() async throws {
+        let (r, l) = MadeUp.rows(10_000); library.install(r, l)
+        let w = offscreen(NSSize(width: 240, height: 500), LibrarySidebar(side: library.side, library: library)); defer { w.close() }
+        settle(w)
+        let o = library.sidebar.outline, group = o.item(atRow: 2)
+        o.expandItem(group); settle(w)
+        o.selectRowIndexes([3], byExtendingSelection: false); await until("the group") { library.shownCount == 13 }; settle(w)
+        let place = library.side.places
+        o.collapseItem(group); try await Task.sleep(for: .milliseconds(100)); settle(w)
+        XCTAssertEqual(library.side.places, place); XCTAssertEqual(library.shownCount, 13); XCTAssertFalse(library.side.open.contains(.instruments))
+        o.expandItem(group); settle(w); XCTAssertEqual(o.selectedRowIndexes, [3], "the mark is back")
+        // Another line can still be chosen from there.
+        o.collapseItem(group); settle(w); o.selectRowIndexes([1], byExtendingSelection: false); await until("everything") { library.side.places == [.all] }
+        XCTAssertEqual(library.shownCount, 10_000)
+    }
     func testCopiesDoNotHideHowSureTheSoundIs() {
-        XCTAssertEqual(LibraryPreview.sound(.check, settled: false, copies: ["RAM02"])?.text, "Check by ear · Also in RAM02")
-        XCTAssertEqual(LibraryPreview.sound(nil, settled: false, copies: ["A", "B", "C"])?.text, "Also in A, B and 1 more"); XCTAssertEqual(LibraryPreview.sound(.recovered, settled: true, copies: [])?.text, "Chosen by ear")
-        XCTAssertNil(LibraryPreview.sound(nil, settled: false, copies: []))
+        XCTAssertEqual(LibraryPreview.sound(.init(.check), copies: ["RAM02"])?.text, "Check by ear · Also in RAM02")
+        XCTAssertEqual(LibraryPreview.sound(nil, copies: ["A", "B", "C"])?.text, "Also in A, B and 1 more"); XCTAssertEqual(LibraryPreview.sound(.init(.recovered, pick: .byEar), copies: [])?.text, "Chosen by ear")
+        XCTAssertNil(LibraryPreview.sound(nil, copies: []))
     }
     func testRecordingsForOneKeyAreMarked() throws {
         func proposal(_ notes: [Int]) -> LibraryProposal {
@@ -466,7 +656,7 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
             let clips = Dictionary(uniqueKeysWithValues: r.indices.map { i -> (SampleRef, LibraryProposal.Clip) in
                 let z = Zone(name: "S", sampleRate: 44100, channels: [[Float](repeating: 0, count: 10)])
                 var g = RootGuess(z, note: notes[i]); g.doubt = nil
-                return (r[i].id, .init(zone: z, certainty: nil, root: g))
+                return (r[i].id, .init(zone: z, standing: nil, root: g))
             })
             return LibraryProposal(place: .newMultisample, catalog: Catalog(), group: nil, clips: clips, failures: [], bankNames: ["A"], marked: { _ in false }, order: r)
         }
@@ -484,7 +674,7 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
         let r = (0..<3).map { Recording(left: SampleRef(bank: 0, sample: $0), name: "S\($0)", rate: 44100, frames: 10) }
         var c = Catalog(); c.recordings = r
         let g = RecordingGroup(id: "g", kind: .instrument, name: "S", members: [0, 1, 2]), z = Zone(name: "S", sampleRate: 44100, channels: [[Float](repeating: 0, count: 10)])
-        let p = LibraryProposal(place: .newMultisample, catalog: c, group: g, clips: Dictionary(uniqueKeysWithValues: r.map { ($0.id, .init(zone: z, certainty: nil, root: RootGuess(z, note: nil))) }), failures: [], bankNames: ["A"], marked: { _ in false }, order: r)
+        let p = LibraryProposal(place: .newMultisample, catalog: c, group: g, clips: Dictionary(uniqueKeysWithValues: r.map { ($0.id, .init(zone: z, standing: nil, root: RootGuess(z, note: nil))) }), failures: [], bankNames: ["A"], marked: { _ in false }, order: r)
         XCTAssertEqual(p.zoneCount, 3); XCTAssertTrue(p.lines.allSatisfy { !$0.zones.isEmpty })
     }
     private func twoPairs() async throws -> [SampleRef] {
