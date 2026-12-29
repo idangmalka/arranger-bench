@@ -64,6 +64,13 @@ struct SampleTable: View {
         .onDeleteCommand { model.remove(model.selection) }
         .contextMenu(forSelectionType: UUID.self) { ids in
             Button("Play") { model.selection = ids; model.playChosenSample() }.disabled(ids.count != 1)
+            Divider()
+            Button("Select All") { model.selection = Set(rows.map(\.id)) }
+            Button("Select the Others") { model.selection = Set(rows.map(\.id)).subtracting(ids) }.disabled(ids.isEmpty || ids.count == rows.count)
+            Divider()
+            Button("Detect Pitch") { model.selection = ids; model.detect() }.disabled(ids.isEmpty)
+            Menu("Process") { ProcessItems(model: model, clicked: ids) }.disabled(ids.isEmpty)
+            Divider()
             Button(ids.count > 1 ? "Remove \(ids.count) Samples" : "Remove") { model.remove(ids) }.disabled(ids.isEmpty)
         } primaryAction: { ids in if ids.count == 1 { model.selection = ids; model.playChosenSample() } }
         .accessibilityLabel("Samples")

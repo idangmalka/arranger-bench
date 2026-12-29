@@ -29,7 +29,7 @@ final class AppModel: ObservableObject {
 
     @Published var workspace = Workspace.samples {
         willSet { if newValue != workspace { commitEdits(); library.auditioner.stop() } }
-        didSet { if welcoming { endWelcome() } }
+        didSet { if welcoming { endWelcome() }; if workspace != oldValue { typing.releaseAll() } }
     }
     @Published var banks = [Multisample(name: Multisample.unnamed)]
     // Text still being typed belongs to what is on screen now, so it is applied before anything else is shown.
@@ -86,6 +86,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var opened = 0
     @Published var devices: [String] = []
     @Published var heldKeys = Set<Int>()
+    private static let isUnitTest = NSClassFromString("XCTestCase") != nil
+    /// Musical Typing: the Mac's own keyboard plays notes. Tests get no window.
+    @Published var showsTyping = false { didSet { if showsTyping != oldValue { if !showsTyping || Self.isUnitTest { typing.close() } else { typing.open() } } } }
+    private(set) lazy var typing = TypingKeyboard(self)
+    /// The track whose wheels were moved last, so that they go back when another is played.
+    private var wheelTrack: StyleTrack?
+    var canRecord: Bool { recording || showsTyping || midiOn && !devices.isEmpty }
     @Published var projectURL: URL?
     @Published private var undoStack: [Snapshot] = []
     @Published private var redoStack: [Snapshot] = []
@@ -458,7 +465,6 @@ final class AppModel: ObservableObject {
     /// Set only for test runs, which must never see or replace the settings and the recovery copy of someone's real work.
     /// Unit tests always get a folder of their own, in a release build and without BENCH_SNAPSHOT too.
     private static var testFolder: String? {
-        let isUnitTest = NSClassFromString("XCTestCase") != nil
         var asked: String?
         #if DEBUG
         asked = ProcessInfo.processInfo.environment["BENCH_SNAPSHOT"]
@@ -975,12 +981,13 @@ final class AppModel: ObservableObject {
         editBanks("Delete Multisample") { $0.remove(at: bank); if $0.isEmpty { $0 = [Multisample(name: Multisample.unnamed)] } }
         selection = Set(current.zones.prefix(1).map(\.id))
     }
-    func noteOn(_ key: Int, velocity: Int = 100) {
-        guard hasSamples else { return }
+    /// Plays a key of the multisample on screen, or of another one.
+    func noteOn(_ key: Int, velocity: Int = 100, in other: Multisample? = nil) {
+        guard other != nil || hasSamples else { return }
         heldKeys.insert(key)
         guard !isSilent else { return }
         library.auditioner.stop()
-        samplePlayer.on(key, velocity: velocity, in: current, done: audioReply { _ in })
+        samplePlayer.on(key, velocity: velocity, in: other ?? current, done: audioReply { _ in })
     }
     func noteOff(_ key: Int) { heldKeys.remove(key); if !isSilent { samplePlayer.off(key) } }
 
@@ -1063,12 +1070,34 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func midiNote(_ key: Int, _ velocity: Int) {
-        guard midiOn || velocity == 0 else { return }
+    /// A note from the Mac's keyboard. It goes where one from a MIDI keyboard goes, and in the Library it plays the chosen recording.
+    func typedNote(_ key: Int, _ velocity: Int) {
+        midiNote(key, velocity, typed: true)
+        // After the note, because the first one starts the sound that the wheels act on.
+        if velocity > 0, workspace == .styles { turnWheels(for: track) }
+    }
+    func typedWheels(bend: Int, modulation: Int) {
+        guard !isSilent else { return }
+        samplePlayer.wheels(bend: bend, modulation: modulation)
+        if workspace == .styles || wheelTrack != nil { turnWheels(for: track) }
+    }
+    private func turnWheels(for t: StyleTrack) {
+        let w = typing.state
+        guard !isSilent, wheelTrack != nil || w.bend != 0 || w.modulation != 0 else { return }
+        if let old = wheelTrack, old != t { stylePlayer.wheels(bend: 0, modulation: 0, track: old) }
+        stylePlayer.wheels(bend: w.bend, modulation: w.modulation, track: t)
+        wheelTrack = w.bend == 0 && w.modulation == 0 ? nil : t
+    }
+
+    func midiNote(_ key: Int, _ velocity: Int, typed: Bool = false) {
+        guard midiOn || typed || velocity == 0 else { return }
         let from = velocity > 0 ? (workspace: workspace, track: track) : pressed[key] ?? (workspace: workspace, track: track)
         pressed[key] = velocity > 0 ? from : nil
-        // The Library has no keys to play, and the track behind it must not sound.
-        if from.workspace == .library { pressed[key] = nil; return }
+        // The Library has no keys on screen, so only the typed ones play there. The track behind it must not sound.
+        if from.workspace == .library {
+            if velocity == 0 { if heldKeys.contains(key) { noteOff(key) } } else if typed, let z = library.focus?.zone { noteOn(key, velocity: velocity, in: z.onAllKeys) } else { pressed[key] = nil }
+            return
+        }
         if from.workspace == .samples {
             if velocity > 0 { noteOn(key, velocity: velocity) } else { noteOff(key) }
             return

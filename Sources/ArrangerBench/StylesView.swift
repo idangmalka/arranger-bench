@@ -94,8 +94,8 @@ struct StylesView: View {
             // A colour set here would stay when the button is disabled, so there is one only while recording.
             if model.recording { Image(systemName: "record.circle").foregroundStyle(.red).frame(width: 18) } else { Image(systemName: "record.circle").frame(width: 18) }
         }
-            .help(model.devices.isEmpty ? "Connect a MIDI keyboard to record" : "Record from \(model.devices.joined(separator: ", ")) into \(model.track.title)")
-            .disabled(model.devices.isEmpty).accessibilityLabel("Record").accessibilityValue(model.recording ? "On" : "Off")
+            .help(model.canRecord ? "Record from \(((model.showsTyping ? ["the Mac's keyboard"] : []) + (model.midiOn ? model.devices : [])).joined(separator: ", ")) into \(model.track.title)" : "Connect a MIDI keyboard to record, or turn on Musical Typing (⌘K)")
+            .disabled(!model.canRecord).accessibilityLabel("Record").accessibilityValue(model.recording ? "On" : "Off")
         Toggle(isOn: $model.click) { Image(systemName: "metronome") }.toggleStyle(.button).help("Metronome").accessibilityLabel("Metronome")
     }
     @ViewBuilder private var hearing: some View {

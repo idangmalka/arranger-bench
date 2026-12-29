@@ -26,6 +26,7 @@ public final class SamplePlayer: @unchecked Sendable {
     private var slots: [Slot] = [], limit = 1, uses = 0
     /// Where each key that is down is playing.
     private var held: [Int: Slot] = [:]
+    private var bend = 0, modulation = 0
     /// Rounds of sound finished so far, counted by the sound thread. Never freed, because that thread may outlive the player.
     private let rounds: UnsafeMutablePointer<Int> = { let p = UnsafeMutablePointer<Int>.allocate(capacity: 1); p.initialize(to: 0); return p }()
     private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bench-preview-\(UUID().uuidString)")
@@ -90,6 +91,7 @@ public final class SamplePlayer: @unchecked Sendable {
         let from = rounds.pointee, until = Date() + 0.3
         while rounds.pointee < from + 2, Date() < until { usleep(500) }
         s.keys = block.keys
+        turnWheels(s)
         return s
     }
     /// Runs at the rate of the sound device: converting after the limiter would let peaks grow again.
@@ -119,6 +121,14 @@ public final class SamplePlayer: @unchecked Sendable {
         }, rounds)
         connected = true
     }
+    /// The pitch wheel, from -1 to 1 for two half steps down to up, and the modulation wheel, 0 to 127. They stay where they are put.
+    public func wheels(bend: Int, modulation: Int) {
+        queue.async { [self] in self.bend = clamp(bend, -1, 1); self.modulation = clamp(modulation, 0, 127); for s in slots { turnWheels(s) } }
+    }
+    private func turnWheels(_ s: Slot) {
+        s.sampler.sendPitchBend(wheel(bend), onChannel: 0)
+        s.sampler.sendController(1, withValue: UInt8(modulation), onChannel: 0)
+    }
     public func off(_ key: Int) {
         queue.async { [self] in
             let key = clamp(key, 0, 127)
@@ -126,6 +136,8 @@ public final class SamplePlayer: @unchecked Sendable {
         }
     }
 }
+
+private func wheel(_ bend: Int) -> UInt16 { UInt16(clamp(8192 + bend * 8192, 0, 16383)) }
 
 /// Loops one chord variation on the General MIDI synth built into macOS, or some of its tracks on samplers with a set's own sounds.
 public final class StylePlayer: @unchecked Sendable {
@@ -318,6 +330,17 @@ public final class StylePlayer: @unchecked Sendable {
                 if sequencer == nil { unit.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
                 unit.startNote(k, withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: ch)
             } else { for (unit, ch) in outs(track) { unit.stopNote(k, onChannel: ch) } }
+        }
+    }
+
+    /// The same two wheels as in `SamplePlayer`, for one track. A loop that starts anew brings its own positions.
+    public func wheels(bend: Int, modulation: Int, track: StyleTrack) {
+        queue.async { [self] in
+            guard engine.isRunning else { return }
+            for (unit, ch) in outs(track) {
+                unit.sendPitchBend(wheel(bend), onChannel: ch)
+                unit.sendController(1, withValue: UInt8(clamp(modulation, 0, 127)), onChannel: ch)
+            }
         }
     }
 

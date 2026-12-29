@@ -24,6 +24,8 @@ final class PreviewSoundTests: XCTestCase {
             let done = DispatchSemaphore(value: 0)
             player.off(key); player.on(0, in: Multisample(name: "", zones: [])) { _ in done.signal() }; done.wait()
         }
+        /// Waits until the player has done what it was asked before.
+        func settle() { let done = DispatchSemaphore(value: 0); player.on(0, in: Multisample(name: "", zones: [])) { _ in done.signal() }; done.wait() }
         func hear(_ frames: Int) throws -> [[Float]] {
             var out: [[Float]] = [[], []]
             for _ in 0..<frames / 512 {
@@ -47,6 +49,30 @@ final class PreviewSoundTests: XCTestCase {
         var s = 0.0, c = 0.0
         for (i, v) in x.enumerated() { let p = 2 * Double.pi * hz * Double(i) / rate; s += Double(v) * sin(p); c += Double(v) * cos(p) }
         return 2 * (s * s + c * c).squareRoot() / Double(x.count)
+    }
+
+    /// Musical Typing's two wheels, and that a sound loaded later starts with them where they are.
+    func testWheelsBendAndWaver() throws {
+        var z = Zone(name: "A", sampleRate: 48_000, channels: [tone(440, 0.5, frames: 96_000)])
+        z.root = 69; z.loop = SampleLoop(start: 0, end: 96_000)
+        let ms = Multisample(name: "A", zones: [z]), up = 440 * pow(2, 2.0 / 12), down = 440 * pow(2, -2.0 / 12)
+        for before in [false, true] {
+            let ear = try Ear()
+            if before { ear.player.wheels(bend: 1, modulation: 0) }
+            XCTAssertNil(ear.press(69, in: ms))
+            if !before { XCTAssertGreaterThan(level(try ear.hear(24_000)[0][12_000...], 440), 0.1); ear.player.wheels(bend: 1, modulation: 0); ear.settle() }
+            let x = try ear.hear(24_000)[0][12_000...]
+            XCTAssertGreaterThan(level(x, up), 10 * level(x, 440), "bent before the sound was loaded: \(before)")
+            ear.player.wheels(bend: -1, modulation: 0); ear.settle()
+            let y = try ear.hear(24_000)[0][12_000...]
+            XCTAssertGreaterThan(level(y, down), 10 * level(y, 440))
+            ear.player.wheels(bend: 0, modulation: 0); ear.settle()
+            let even = level(try ear.hear(48_000)[0][12_000...], 440)
+            ear.player.wheels(bend: 0, modulation: 127); ear.settle()
+            let wavers = level(try ear.hear(48_000)[0][12_000...], 440)
+            print("440 Hz without modulation \(even), with \(wavers)")
+            XCTAssertLessThan(wavers, 0.9 * even, "modulation spreads the tone over other pitches")
+        }
     }
 
     func testLoudChordsStayWithinFullScale() throws {

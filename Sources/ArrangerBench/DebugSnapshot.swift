@@ -132,6 +132,53 @@ enum DebugSnapshot {
         case "library-away": await state("library-waiting", model); model.library.lost()
         case "library-open": model.workspace = .library; model.library.side.open = [.instruments, .loops, .folders]
         case "samples": model.workspace = .samples
+        // Musical Typing with real key events, sent through the app as macOS sends them.
+        case "typing-live":
+            func check(_ ok: Bool, _ what: String) { print(ok ? "ok  " : "FAIL", what) }
+            guard let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) else { return check(false, "the main window is there") }
+            func send(_ t: NSEvent.EventType, _ code: UInt16, _ c: String, _ flags: NSEvent.ModifierFlags = []) async {
+                if let e = NSEvent.keyEvent(with: t, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code) { NSApp.postEvent(e, atStart: false) }
+                try? await Task.sleep(for: .seconds(0.15))
+            }
+            w.makeKeyAndOrderFront(nil); w.makeFirstResponder(nil); try? await Task.sleep(for: .seconds(0.3))
+            print("active:", NSApp.isActive, "key window:", NSApp.keyWindow?.title ?? "none")
+            func find(_ m: NSMenu) -> NSMenuItem? { for i in m.items { if i.title == "Musical Typing" { return i }; if let s = i.submenu, let f = find(s) { return f } }; return nil }
+            if let i = NSApp.mainMenu.flatMap(find) { check(i.keyEquivalent == "k" && i.keyEquivalentModifierMask == .command && i.isEnabled, "the menu has it on Command-K") } else { check(false, "the menu has it") }
+            let wasKey = NSApp.keyWindow === w
+            func field(_ v: NSView) -> NSTextField? { if let f = v as? NSTextField, f.isEditable { return f }; for s in v.subviews { if let f = field(s) { return f } }; return nil }
+            // Opened with the cursor in a name.
+            if let f = w.contentView.flatMap(field) { w.makeFirstResponder(f); try? await Task.sleep(for: .seconds(0.2)) }
+            check(w.firstResponder is NSText, "the cursor is in a name")
+            await send(.keyDown, 40, "k", .command)
+            // An app that macOS did not bring to the front gets no menu shortcuts. Then the menu item is chosen instead.
+            if !wasKey, !model.showsTyping { print("not in front, so the shortcut itself was not tried"); if let i = NSApp.mainMenu.flatMap(find), let m = i.menu { m.performActionForItem(at: m.index(of: i)) }; try? await Task.sleep(for: .seconds(0.4)) }
+            check(model.showsTyping, "Musical Typing opens")
+            check((NSApp.keyWindow === w) == wasKey, "and its window does not take the keyboard")
+            await send(.keyDown, 0, "ש"); check(model.heldKeys == [60], "the A key plays C4, in Hebrew too")
+            await send(.keyDown, 13, "w"); check(model.heldKeys == [60, 61], "two keys at once")
+            await send(.keyUp, 0, "a"); await send(.keyUp, 13, "w"); check(model.heldKeys.isEmpty, "and both end")
+            await send(.keyDown, 0, "a"); await send(.flagsChanged, 55, "", .command); check(model.heldKeys.isEmpty, "Command lets go of all notes")
+            await send(.keyUp, 0, "a")
+            await send(.keyDown, 0, "a"); NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: NSApp.mainMenu); check(model.heldKeys.isEmpty, "a menu lets go of all notes"); await send(.keyUp, 0, "a")
+            if let f = w.contentView.flatMap(field) {
+                w.makeFirstResponder(f); try? await Task.sleep(for: .seconds(0.2))
+                await send(.keyDown, 0, "a"); check(model.heldKeys.isEmpty && f.currentEditor()?.string.contains("a") == true, "a letter typed in a text field is text"); await send(.keyUp, 0, "a")
+                w.makeFirstResponder(nil)
+            } else { check(false, "found a text field") }
+            model.showExport(); try? await Task.sleep(for: .seconds(0.8)); await send(.keyDown, 0, "a"); check(model.export != nil && model.heldKeys.isEmpty, "nothing plays behind a sheet"); model.export = nil; try? await Task.sleep(for: .seconds(0.8))
+            await send(.keyDown, 40, "k", .command); if !wasKey { model.showsTyping = false }; check(!model.showsTyping, "it closes")
+            await send(.keyDown, 0, "a"); check(model.heldKeys.isEmpty, "then keys are only keys")
+        // Musical Typing has a window of its own, which gets a picture of its own.
+        case "typing":
+            model.showsTyping = true; for c: UInt16 in [0, 2, 5] { _ = model.typing.take(c, down: true) }; model.typing.setModulation(51)
+            try? await Task.sleep(for: .seconds(1))
+            if let v = model.typing.picture, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds), let dir = ProcessInfo.processInfo.environment["BENCH_SNAPSHOT"] {
+                NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                v.effectiveAppearance.performAsCurrentDrawingAppearance { NSColor.windowBackgroundColor.setFill(); v.bounds.fill() }
+                NSGraphicsContext.restoreGraphicsState()
+                v.cacheDisplay(in: v.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/typing-window.png"))
+            }
         case "samples-new", "samples-all":
             model.workspace = .samples
             model.addFromLibrary((0..<9).map { i in var z = Zone(name: "Recording \(i)", sampleRate: 44100, channels: [(0..<44100).map { Float(sin(Double($0) * 0.03)) * 0.3 }]); z.root = 40 + i * 5; return z }, AddRequest(place: .newMultisample, name: "Nine recordings"))

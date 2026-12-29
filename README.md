@@ -31,7 +31,10 @@ Open a whole `.KST` or `.SET` folder, or only its `PCM` folder, and every record
 - **Find the pitch** of recordings as you open them, with a mark on the ones worth checking by ear.
 - **Map** by root key, as a drum kit, or as velocity layers by loudness.
 - **Edit** level, attack, fades, trims and loops. You can zoom to the loop points and see the join.
-- **Play** with the mouse or a MIDI keyboard.
+- **Play** with the mouse, a MIDI keyboard, or the Mac's own keys: **Musical Typing (⌘K)** has the same keys as in Logic Pro.
+  A to ' are the white keys and the row above has the black ones. Z and X change the octave, C and V the velocity, 1 and 2 bend the pitch, 3 to 8 set the modulation, and Tab is the sustain pedal.
+  In the Library it plays the chosen recording on all keys, and in Styles the chosen track. The metronome is now ⇧⌘K.
+- **Right-click** a piano key to choose the samples on it or to give the chosen ones that root, lowest or highest key. Right-click a sample to detect its pitch, process it or select the others.
 - **Export** in the format that suits the job:
 
 | Format | What arrives on the keyboard | Handwork left |
@@ -50,7 +53,7 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 
 - **Open** Korg `.STY` style banks, `.PAD` pads, Pa5X `.STG` styles with their pads, and whole `.SET` folders straight from the keyboard, MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles with their chord tables.
 - **Edit** all 15 sections in a piano roll, with up to six chord variations for each Variation and two for the rest.
-- **Record** from a MIDI keyboard over the loop, with metronome and quantize.
+- **Record** from a MIDI keyboard or with Musical Typing (⌘K) over the loop, with metronome and quantize. Notes are recorded, but not pitch bend or modulation.
 - **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
 - **Sound names** come from the set's own `.PCG` files when you open the whole folder.
 - **Checklist:** what is silent or only roughly played here, what to set on the keyboard, and what differs from the original. Click a place to go there. The mixer shows the NTT, key range and Track Type of each track.

@@ -38,6 +38,7 @@ struct KeyboardStrip: View {
     /// The key the arrow keys have moved to.
     @State private var cursor = 60
     @FocusState private var focused: Bool
+    @State private var pointer = KeyPointer()
     private let band: CGFloat = 10
 
     var body: some View {
@@ -63,14 +64,24 @@ struct KeyboardStrip: View {
                 }
             }
             .contentShape(Rectangle())
+            .modifier(KeyMenu(pointer: pointer, layout: l, band: band, height: g.size.height))
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in
                 if v.startLocation.y < band { return }
                 let depth = (v.location.y - band) / max(1, g.size.height - band)
-                play(l.key(x: v.location.x, depth: depth), velocity: min(127, max(20, Int(depth * 127))))
+                let k = l.key(x: v.location.x, depth: depth)
+                // No hovering is reported while the button is down.
+                if let k, k != pointer.key { pointer.key = k }
+                play(k, velocity: min(127, max(20, Int(depth * 127))))
             }.onEnded { v in
                 play(nil)
                 // A click on a bar chooses the sample it stands for.
-                if v.startLocation.y < band, let k = l.key(x: v.startLocation.x, depth: 0), let id = Self.pick(at: k, zones, chosen: model.selection) { model.selection = [id] }
+                if v.startLocation.y < band, let k = l.key(x: v.startLocation.x, depth: 0), let id = Self.pick(at: k, zones, chosen: model.selection) {
+                    // With Shift or Command it joins the ones already chosen, or leaves them.
+                    let more = !NSEvent.modifierFlags.intersection([.shift, .command]).isEmpty
+                    guard more else { model.selection = [id]; return }
+                    let here = model.shownZones.filter { $0.low <= k && k <= max($0.low, $0.high) }.map(\.id)
+                    if here.allSatisfy(model.selection.contains) { model.selection.subtract(here) } else { model.selection.formUnion(here) }
+                }
             })
         }
         .focusable(interactions: .activate).focusEffectDisabled().focused($focused)
@@ -83,7 +94,7 @@ struct KeyboardStrip: View {
         .onKeyPress(keys: [.return], phases: [.down, .up]) { p in play(p.phase == .down ? cursor : nil); return .handled }
         .onChange(of: focused) { if !focused { play(nil) } else if let z = model.selectedZones.first { cursor = min(max(z.root, KeyLayout.first), KeyLayout.last) } }
         .onDisappear { play(nil) }
-        .help("Click to play. Lower on the key is louder. A connected MIDI keyboard plays too. The bars show which keys each sample covers; click one to choose the sample, and again for the next sample on the same keys. From the keyboard: Left and Right Arrow move, Return plays.")
+        .help("Click to play. Lower on the key is louder. A connected MIDI keyboard plays too. The bars show which keys each sample covers; click one to choose the sample, and again for the next sample on the same keys. With Shift or Command, a click adds the samples there. Right-click a key for more. From the keyboard: Left and Right Arrow move, Return plays.")
         .accessibilityRepresentation { buttons }
     }
 
@@ -150,4 +161,39 @@ struct KeyboardStrip: View {
             ctx.draw(Text(noteName(k)).font(.system(size: 10)).foregroundStyle(.black), at: CGPoint(x: r.midX, y: r.maxY - 9))
         }
     }
+}
+
+/// The right-click menu of a piano key: choose the samples that play on it, or give the chosen ones a new place.
+/// It follows the pointer itself, so that the piano is not drawn again for every move.
+@MainActor private final class KeyPointer: ObservableObject { @Published var key: Int? }
+private struct KeyMenu: ViewModifier {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var pointer: KeyPointer
+    let layout: KeyLayout, band: CGFloat, height: CGFloat
+    func body(content: Content) -> some View {
+        content.onContinuousHover { p in
+            // Where the pointer was last stays: the menu itself takes it away from the piano.
+            guard case .active(let at) = p, let k = layout.key(x: at.x, depth: min(1, max(0, (at.y - band) / max(1, height - band)))), k != pointer.key else { return }
+            pointer.key = k
+        }.contextMenu { if let key = pointer.key { items(key) } }
+    }
+    @ViewBuilder private func items(_ k: Int) -> some View {
+        let here = model.shownZones.filter { $0.low <= k && k <= max($0.low, $0.high) }, chosen = model.selectedZones, name = noteName(k)
+        Section("Samples on \(name)") {
+            ForEach(here.prefix(12)) { z in Button("Select “\(z.name)”" + (z.velLow > 1 || z.velHigh < 127 ? ", velocity \(z.velLow) to \(z.velHigh)" : "")) { model.selection = [z.id] } }
+            if here.count > 1 { Button("Select All \(here.count)") { model.selection = Set(here.map(\.id)) } }
+            if here.isEmpty { Text("None") }
+        }
+        Section(chosen.count == 1 ? "For “\(chosen[0].name)”" : "For the \(chosen.count) Selected Samples") {
+            Button("Set Root Key to \(name)") { model.placeSelection("Set Root Key") { $0.root = k } }
+            Button("Set Lowest Key to \(name)") { model.placeSelection("Set Lowest Key") { $0.low = k; $0.high = max($0.high, k) } }
+            Button("Set Highest Key to \(name)") { model.placeSelection("Set Highest Key") { $0.high = k; $0.low = min($0.low, k) } }
+        }.disabled(chosen.isEmpty)
+        if !model.showsTyping { Divider(); Button("Musical Typing") { model.showsTyping = true } }
+    }
+}
+extension AppModel {
+    /// The samples the name filter shows. Nothing out of sight may join a selection.
+    var shownZones: [Zone] { SampleTable.rows(current.zones, find: sampleFilter, order: []) }
+    func placeSelection(_ name: String, _ change: (inout Zone) -> Void) { commitEdits(); editZones(Set(selectedZones.map(\.id)), name, change) }
 }

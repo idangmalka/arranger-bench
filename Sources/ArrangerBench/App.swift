@@ -123,6 +123,8 @@ struct ArrangerBenchApp: App {
             Button("Samples") { model.workspace = .samples }.keyboardShortcut("2")
             Button("Styles") { model.workspace = .styles }.keyboardShortcut("3")
             Divider()
+            Toggle("Musical Typing", isOn: $model.showsTyping).keyboardShortcut("k")
+            Divider()
             Toggle("Show Mixer", isOn: $showMixer).disabled(model.workspace != .styles)
             Toggle("Show Checklist", isOn: $showChecklist).disabled(model.workspace != .styles)
             Toggle("Show Velocity", isOn: $showVelocity).disabled(model.workspace != .styles)
@@ -144,8 +146,8 @@ struct ArrangerBenchApp: App {
         CommandMenu("Style") {
             Group {
                 Button(model.playing ? "Stop" : "Play") { model.togglePlay() }
-                Button(model.recording ? "Stop Recording" : "Record") { model.toggleRecord() }.keyboardShortcut("r").disabled(model.devices.isEmpty || !model.midiOn)
-                Toggle("Metronome", isOn: $model.click).keyboardShortcut("k")
+                Button(model.recording ? "Stop Recording" : "Record") { model.toggleRecord() }.keyboardShortcut("r").disabled(!model.canRecord)
+                Toggle("Metronome", isOn: $model.click).keyboardShortcut("k", modifiers: [.command, .shift])
                 Divider()
                 Button("Transpose Track Up") { model.transposeTrack(1) }.keyboardShortcut(.upArrow, modifiers: .option).disabled(model.isGuitarTrack)
                 Button("Transpose Track Down") { model.transposeTrack(-1) }.keyboardShortcut(.downArrow, modifiers: .option).disabled(model.isGuitarTrack)
@@ -167,20 +169,24 @@ struct ArrangerBenchApp: App {
 
 struct ProcessItems: View {
     let model: AppModel
-    var body: some View { Group { items }.disabled(model.targetIDs.isEmpty) }
+    /// The samples a right-click was on. They are selected first, because every command works on the selection.
+    var clicked: Set<UUID>?
+    var body: some View { Group { items }.disabled(clicked?.isEmpty ?? model.targetIDs.isEmpty) }
+    private func choose() { if let clicked { model.selection = clicked } }
     @ViewBuilder private var items: some View {
-        Button("Normalize") { model.process("Normalize", "Normalizing…") { $0.normalize(); return nil } }
-        Button("Match Loudness") { model.matchLoudness() }
+        Button("Normalize") { choose(); model.process("Normalize", "Normalizing…") { $0.normalize(); return nil } }
+        Button("Match Loudness") { choose(); model.matchLoudness() }
         Divider()
-        Button("Trim Silence Before Attack") { model.process("Trim Attack", "Trimming…") { $0.trimAttack(); return nil } }
-        Button("Soften Attack (5 ms)") { model.process("Soften Attack", "Working…") { $0.fadeIn(ms: 5); return nil } }
-        Button("Fade Out (50 ms)") { model.fadeOut() }
+        Button("Trim Silence Before Attack") { choose(); model.process("Trim Attack", "Trimming…") { $0.trimAttack(); return nil } }
+        Button("Soften Attack (5 ms)") { choose(); model.process("Soften Attack", "Working…") { $0.fadeIn(ms: 5); return nil } }
+        Button("Fade Out (50 ms)") { choose(); model.fadeOut() }
         Divider()
-        Button("Find Loop") { model.autoLoop() }
+        Button("Find Loop") { choose(); model.autoLoop() }
         Button("Crossfade Loop (20 ms)") {
+            choose()
             model.process("Crossfade Loop", "Working…") { z in guard z.validLoop != nil else { return "“\(z.name)” has no loop." }; return z.crossfadeLoop() ? nil : "“\(z.name)” loops from its very start, so there is no audio before the loop to blend in." }
         }
-        Button("Remove Loop") { model.process("Remove Loop", "Working…") { $0.loop = nil; return nil } }
+        Button("Remove Loop") { choose(); model.process("Remove Loop", "Working…") { $0.loop = nil; return nil } }
     }
 }
 
@@ -217,6 +223,8 @@ struct ContentView: View {
                     Image(systemName: "pianokeys").foregroundStyle(model.heldKeys.isEmpty ? .secondary : Color.accentColor)
                         .help("Listening to \(model.devices.joined(separator: ", "))").accessibilityLabel("MIDI connected")
                 }
+                Toggle(isOn: $model.showsTyping) { Label("Musical Typing", systemImage: "keyboard") }
+                    .help("Play with the Mac's keyboard (⌘K)")
                 Button { model.openPanel() } label: { Label("Open", systemImage: "folder") }.help("Open samples, banks, styles or a project")
                 Button { model.showExport() } label: { Label("Export", systemImage: "square.and.arrow.up") }
                     .help("Export for your keyboard").disabled(!model.canExport || model.welcoming)
