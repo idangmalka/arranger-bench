@@ -633,7 +633,7 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
         func line(_ i: Int) -> SidebarCell { o.view(atColumn: 0, row: i, makeIfNecessary: true) as! SidebarCell }
         func row(_ name: String) -> Int { (0..<o.numberOfRows).first { line($0).textField!.stringValue == name } ?? -1 }
         // Every label fits beside its count, also when the scroller is always there, which takes 15 points.
-        for i in 1..<6 { let c = line(i); XCTAssertGreaterThanOrEqual(c.warning.frame.minX - 4 - c.textField!.frame.minX - (NSScroller.preferredScrollerStyle == .overlay ? 15 : 0), c.textField!.intrinsicContentSize.width, c.textField!.stringValue) }
+        for i in 1..<6 { let c = line(i); XCTAssertGreaterThanOrEqual(c.count.frame.minX - 4 - c.textField!.frame.minX - (NSScroller.preferredScrollerStyle == .overlay ? 15 : 0), c.textField!.intrinsicContentSize.width, c.textField!.stringValue) }
         XCTAssertEqual(line(1).textField!.stringValue, "All Recordings"); XCTAssertEqual(line(1).count.stringValue, 10_000.formatted()); XCTAssertEqual(o.selectedRowIndexes, [1])
         // Choosing, folding out, and the lines that can't be chosen.
         o.selectRowIndexes([row("RAM02")], byExtendingSelection: false); await until("the bank") { library.side.places == [.bank(1)] }; XCTAssertEqual(library.shownCount, 174)
@@ -664,13 +664,35 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
         c.groups.append(c.groups[6]); c.groups[8].id = "again"
         let l = BankLibrary.holding(banks); library.install(LibraryRows(c, l), l)
         XCTAssertEqual(library.side.instruments.map(\.name), ["Piano", "1", "1", "1", "2", "C2 to G2"], "bare numbers and keys come last")
-        XCTAssertEqual(library.side.instruments.map(\.detail), ["C3 to C5 · RAM03", "C2 to C3 · RAM02 no. 1", "C2 to C3 · RAM02 no. 4", "C3 to C5 · RAM01", "“Kick One” · RAM03", "RAM03"])
+        XCTAssertEqual(library.side.instruments.map(\.detail), ["C3–C5 · RAM03", "C2–C3 · 1.0 s · RAM02 no. 1", "C2–C3 · 1.0 s · RAM02 no. 4", "C3–C5 · 1.0 s · RAM01", "“Kick One” · 1.0 s · RAM03", "1.0 s · RAM03"])
         XCTAssertEqual(library.side.loops.map(\.detail), ["3.00 s · RAM04 no. 1", "3.00 s · RAM04 no. 1 (2)", "3.00 s · RAM04 no. 4"])
         let w = offscreen(NSSize(width: 240, height: 500), LibrarySidebar(side: library.side, library: library)); defer { w.close() }
         library.side.open = [.instruments]; settle(w)
         let o = library.sidebar.outline, v = try XCTUnwrap(o.view(atColumn: 0, row: 4, makeIfNecessary: true) as? SidebarCell); v.layoutSubtreeIfNeeded()
-        XCTAssertEqual(v.textField!.stringValue, "1"); XCTAssertEqual(v.detail.stringValue, "C2 to C3 · RAM02 no. 1"); XCTAssertEqual(v.textField!.accessibilityLabel(), "1, C2 to C3 · RAM02 no. 1, 3"); XCTAssertEqual(v.toolTip, "1, C2 to C3 · RAM02 no. 1")
+        XCTAssertEqual(v.textField!.stringValue, "1"); XCTAssertEqual(v.detail.stringValue, "C2–C3 · 1.0 s · RAM02 no. 1"); XCTAssertEqual(v.textField!.accessibilityLabel(), "1, C2 to C3 · 1.0 s · RAM02 no. 1, 3"); XCTAssertEqual(v.toolTip, "1, C2–C3 · 1.0 s · RAM02 no. 1")
         XCTAssertGreaterThan(o.rect(ofRow: 4).height, o.rect(ofRow: 1).height); XCTAssertFalse(v.detail.frame.intersects(v.textField!.frame.insetBy(dx: 0, dy: 1.5)), "\(v.detail.frame) \(v.textField!.frame)"); XCTAssertTrue(v.bounds.contains(v.detail.frame))
+    }
+
+    /// The search narrows the instruments too, and a name that only the instrument has finds its recordings.
+    func testTheSearchNarrowsTheSidebar() async throws {
+        var c = Catalog(); let l = BankLibrary.holding([BankIndex(url: URL(fileURLWithPath: "/nowhere/RAM01.PCM"), stamp: FileStamp(size: 1, modified: 1), samples: [], missing: [])])
+        for (i, n) in ["Flute C3", "Flute C4", "GP C3", "GP C4", "Kick"].enumerated() { c.recordings.append(Recording(left: SampleRef(bank: 0, sample: i), name: n, rate: 44100, frames: 44100)) }
+        c.groups = [RecordingGroup(id: "f", kind: .instrument, name: "Flute", members: [0, 1]), RecordingGroup(id: "p", kind: .keyMap, name: "Grand Piano", members: [2, 3]), RecordingGroup(id: "k", kind: .slices, name: "Kit", members: [4], missing: [1, 2])]
+        library.install(LibraryRows(c, l), l)
+        func left() -> [String] { (library.side.shown(library.side.instruments) + library.side.shown(library.side.loops)).map(\.name) }
+        XCTAssertEqual(left(), ["Grand Piano", "Flute", "Kit"])
+        library.search = "flu"; XCTAssertEqual(left(), ["Flute"]); XCTAssertEqual(names, ["Flute C3", "Flute C4"])
+        library.search = "piano"; XCTAssertEqual(left(), ["Grand Piano"]); XCTAssertEqual(names, ["GP C3", "GP C4"], "found by the name of their instrument")
+        library.search = "gp c4"; XCTAssertEqual(left(), ["Grand Piano"]); XCTAssertEqual(names, ["GP C4"])
+        // The chosen line stays, or nothing would say what the list shows.
+        library.side.places = [.group("f")]; XCTAssertEqual(left(), ["Grand Piano", "Flute"]); XCTAssertEqual(names, [])
+        library.clearFilters(); XCTAssertEqual(left().count, 3)
+        let w = offscreen(NSSize(width: 220, height: 500), LibrarySidebar(side: library.side, library: library)); defer { w.close() }
+        library.side.open = [.loops, .instruments]; settle(w)
+        let o = library.sidebar.outline, row = try XCTUnwrap((0..<o.numberOfRows).first { (o.item(atRow: $0) as? SidebarNode)?.name == "Kit" }), v = try XCTUnwrap(o.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarCell)
+        XCTAssertEqual(v.count.stringValue, ""); XCTAssertEqual(v.detail.stringValue, "1 of 3 slices · RAM01", "the mark stands before words, not before the number of recordings"); XCTAssertFalse(v.warning.isHidden)
+        v.layoutSubtreeIfNeeded(); XCTAssertEqual(v.warning.frame.minX, v.textField!.frame.minX, accuracy: 3); XCTAssertLessThan(v.warning.frame.maxX, v.detail.frame.minX + 3)
+        library.side.places = [.all]; library.search = "piano"; settle(w); XCTAssertFalse((0..<o.numberOfRows).contains { (o.item(atRow: $0) as? SidebarNode)?.name == "Flute" })
     }
 
     /// One recording named like a note says nothing about the others.
@@ -678,7 +700,7 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
         _ = try await open([(1...9).map { .init(name: "Crash Hit \($0)") } + [.init(name: "Crash Hit A1")], [.init(name: "Harp C3"), .init(name: "Harp G3"), .init(name: "Harp E4")]])
         let all = library.side.folders + library.side.instruments
         XCTAssertEqual(all.first { $0.name == "Crash Hit" }?.count, 10); XCTAssertEqual(all.first { $0.name == "Crash Hit" }?.detail, "RAM01")
-        XCTAssertEqual(all.first { $0.name == "Harp" }?.detail, "C3 to E4 · RAM02")
+        XCTAssertEqual(all.first { $0.name == "Harp" }?.detail, "C3–E4 · RAM02")
     }
 
     // MARK: Waveforms
@@ -777,7 +799,7 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
         try await Task.sleep(for: .milliseconds(300)); settle(w)
         XCTAssertEqual(library.side.checks, library.shownCount); let whole = library.list.scroll.frame.height
         library.side.places = [.check]; try await Task.sleep(for: .milliseconds(100)); settle(w)
-        XCTAssertLessThan(library.list.scroll.frame.height, whole - 40, "the explanation is there")
+        XCTAssertLessThan(library.list.scroll.frame.height, whole - 20, "the explanation is there")
         library.side.places = [.all]; try await Task.sleep(for: .milliseconds(100)); settle(w)
         XCTAssertEqual(library.list.scroll.frame.height, whole, "and gone")
     }
@@ -809,7 +831,7 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
     func testTheWarningsAgree() {
         let help = LibraryPreview.words(.init(.check)).1
         XCTAssertTrue(help.contains("not certain")); XCTAssertTrue(help.contains("it can be wrong")); XCTAssertFalse(help.contains("before you use it"))
-        XCTAssertTrue(LibraryCheckIntro.lead.contains("some will be wrong"))
+        XCTAssertTrue(LibraryCheckIntro.lead(100, more: false).contains("some will be wrong"))
     }
 
     func testTheListToCheckIsExplained() async throws {
@@ -817,9 +839,10 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
         let size = w.frame.size
         _ = try await checkList(); settle(w)
         let row = library.list.scroll.frame.height
-        XCTAssertTrue(library.explainsChecks); XCTAssertEqual(w.frame.size, size); XCTAssertGreaterThanOrEqual(row, 200, "the list keeps its room at the smallest size")
-        library.explainsChecks = false; settle(w); XCTAssertGreaterThan(library.list.scroll.frame.height, row + 40)
-        let next = LibraryModel(auditioner: Auditioner(silent: true), defaults: settings); XCTAssertFalse(next.explainsChecks, "it stays folded away"); next.explainsChecks = true
+        XCTAssertFalse(library.explainsChecks, "one sentence, the rest on request")
+        library.explainsChecks = true; settle(w); XCTAssertEqual(w.frame.size, size); XCTAssertGreaterThanOrEqual(library.list.scroll.frame.height, 200, "the list keeps its room at the smallest size")
+        XCTAssertGreaterThan(row, library.list.scroll.frame.height + 40)
+        let next = LibraryModel(auditioner: Auditioner(silent: true), defaults: settings); XCTAssertTrue(next.explainsChecks, "it stays as it was left"); next.explainsChecks = false
     }
 
     func testFoldingUpKeepsThePlace() async throws {

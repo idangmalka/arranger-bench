@@ -24,6 +24,7 @@ public enum TXProgram {
             out.audioBytes += z.frames * z.channels.count * 2; count += 1
             return "\(folder)/\(file).wav"
         }
+        out.names = [(m.name, [])]
         for (n, layer) in layers.enumerated() {
             let zones = try layer.indices.map { try Korg.prepare(m.zones[$0], &out.notes) }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
             short += zones.filter(\.hasShortLoop).map(\.name)
@@ -67,6 +68,7 @@ public enum TXProgram {
                 out.info.append("Keys without a sample were filled with silence, because the Pa5X needs every key covered: \(gaps.joined(separator: ", "))\(layers.count > 1 ? " (\(velocity))" : "").")
             }
             let mark = layers.count > 1 ? " v\(n + 1)" : "", name = clean(m.name, 24 - mark.count) + mark
+            out.names[0].listed.append(name)
             groups += "  <tx:group tx:name=\"\(escaped(name))\" tx:playmode=\"Normal\" tx:output=\"--\">\n\(regions)  </tx:group>\n"
             out.items.append(("\(title)/\(title).txprog", "multisample “\(name)”, \(velocity)"))
         }

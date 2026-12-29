@@ -97,7 +97,7 @@ enum DebugSnapshot {
     @MainActor private static func state(_ name: String, _ model: AppModel) async {
         let said = model.notice
         if name != "opened" { model.notice = nil }
-        let lines = (1...12).map { "Recording \($0).wav: The file is damaged." } + ["Check the root by ear for “Low string”. The pitch was hard to read."]
+        let lines = (1...12).map { "“Recording \($0).wav”: The file is damaged." } + ["Check the root by ear for “Low string”. The pitch was hard to read."]
         switch name {
         case "welcome": model.showWelcome()
         case "bar": model.endWelcome(); model.announce("Opened 88 of 100 files", lines)
@@ -120,8 +120,9 @@ enum DebugSnapshot {
             if !l.isChecking { l.side.places = [.check]; try? await Task.sleep(for: .seconds(0.5)) }
             if name == "library-kept" { l.keepBestGuesses(); try? await Task.sleep(for: .seconds(0.5)) } else { l.list.table.selectRowIndexes(name == "library-check" ? [0] : IndexSet(0..<min(8, l.shownCount)), byExtendingSelection: false) }
             for _ in 0..<50 where l.focus?.answers.isEmpty != false { try? await Task.sleep(for: .seconds(0.1)) }
-        // The same list with its explanation folded away.
-        case "library-check-short": model.workspace = .library; model.library.explainsChecks = false; model.library.side.places = [.check]; try? await Task.sleep(for: .seconds(1)); model.library.explainsChecks = false
+        // The same list with its explanation open.
+        case "library-check-long": await state("library-check", model); model.library.explainsChecks = true
+        case "library-search": model.workspace = .library; model.library.side.open = [.instruments, .loops, .folders]; model.library.search = "p"
         // Waveforms that are still to come, and one that can't be drawn.
         case "library-waiting":
             model.workspace = .library; model.library.side.places = [.all]; try? await Task.sleep(for: .seconds(4))
@@ -181,6 +182,10 @@ enum DebugSnapshot {
             model.workspace = .samples
             model.addFromLibrary((0..<14).map { i in var z = Zone(name: "Loud \(i)", sampleRate: 96000, channels: [(0..<4000).map { Float(sin(Double($0) * 0.03)) * 1.5 }]); z.root = 40 + i / 2 * 5; return z }, AddRequest(place: .newMultisample, name: "Loud"))
             try? await Task.sleep(for: .seconds(1)); model.export = .samples
+        case "export-names":
+            model.workspace = .samples
+            model.editSamples("t") { $0 = Multisample(name: "חליל", zones: [Zone(name: "חליל", sampleRate: 44100, channels: [(0..<4000).map { Float(sin(Double($0) * 0.03)) * 1.5 }])]) }
+            model.export = .samples
         case "export-overlap", "export-opening":
             // Two velocity layers that sound together, and a style with music before its first section marker.
             model.endWelcome(); model.workspace = name == "export-overlap" ? .samples : .styles
@@ -203,7 +208,7 @@ enum DebugSnapshot {
                 s.fileNotes = ["Left out, because Korg styles have no such section: Fill In BA.", "Ignored other markers: fn:x."]
             }
             // More notes than the smallest window has room for.
-            if name == "export-more" { model.editStyle("t") { $0.fileNotes! += (1...9).map { "Left out, because Korg styles have no such section: Part \($0)." } } }
+            if name == "export-more" { model.editStyle("t") { $0.fileNotes! += ["Ignored MIDI channels 1, 2: styles use channels 9–16 only.", "Only the first tempo, 90 BPM, was kept. A style has one tempo.", "The time signature changes inside the file. Only the first, 4/4, was kept."] + (1...6).map { "Variation \($0): no free track for the extra layer Pad." } } }
             if !name.hasPrefix("mixer") { model.export = .style }
             if name == "export-steps" { NSApp.windows.first { $0.isVisible }?.contentView = NSHostingView(rootView: ExportSheet(kind: .style, showsSteps: true).environmentObject(model)); model.export = nil }
         case "export-bank", "export-bank-refused":
@@ -214,6 +219,8 @@ enum DebugSnapshot {
             }
             model.workspace = .styles
             NSApp.windows.first { $0.isVisible }?.contentView = NSHostingView(rootView: ExportSheet(kind: .style, asBank: true).environmentObject(model))
+            // A Pa5X style takes a debug build some seconds.
+            if model.style.stage != nil { try? await Task.sleep(for: .seconds(12)) }
         case "chooser":
             var f = AppModel.Found(); f.korg.banks = (1...231).map { URL(fileURLWithPath: "/PCM/RAM\($0).PCM") }
             let a = URL(fileURLWithPath: "/STYLE/BANK01.STY"), b = URL(fileURLWithPath: "/PAD/BANK01.PAD")

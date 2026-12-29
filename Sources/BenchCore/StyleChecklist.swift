@@ -79,11 +79,11 @@ public extension Style {
                 (title, advice) = ("Key/Chord: \(chords.count == 1 ? "" : "mostly ")\(main)", "The key and chord each track was recorded in. The mixer shows them.")
             case .trackType: (title, advice) = ("Track Type Drum: \(names(k))", "These accompaniment tracks play drum patterns, which must not follow the chords.")
             case .chordTable: (title, advice) = ("Chord Table", "Some chords play another chord variation. Set the same Chord Table on the keyboard.")
-            case .ntt: (title, advice) = ("Note Transposition Table (NTT)", "Parallel/Fifth, except on some tracks. The mixer shows them.")
-            case .keyRange: (title, advice) = ("Key range", "Some tracks stay within a range of keys. The mixer shows it.")
+            case .ntt: (title, advice) = ("Note Transposition Table (NTT)", "Parallel/Fifth, except on some tracks. Select a track in the mixer to see its own.")
+            case .keyRange: (title, advice) = ("Key range", "Some tracks stay within a range of keys. Select a track in the mixer to see it.")
             case .tempo: (title, advice) = ("Tempo changes", "The original changes its tempo here. The changes are left out.")
             case .neverChosen: (title, advice) = ("Chord variations that never play", "The original Chord Table seems never to choose them.")
-            case .unknown: (title, advice) = ("Unknown track settings", "The file holds settings nobody has identified. Compare these tracks with the original.")
+            case .unknown: (title, advice) = ("Track settings this app can't read", "The file holds more settings for some tracks. Compare these tracks with the original.")
             }
             return StyleCheck(kind: k, title: title, advice: advice, places: places)
         }

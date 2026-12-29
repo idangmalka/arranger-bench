@@ -633,7 +633,7 @@ final class AppModel: ObservableObject {
         var rest: [URL] = []
         for u in out.korg.other {
             let given = direct.contains(u.standardizedFileURL), t = type(u)
-            if types.contains(t), (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) == 0 { out.skip("“\(u.lastPathComponent)” is empty: the file holds 0 bytes."); continue }
+            if types.contains(t), (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) == 0 { out.skip("“\(u.lastPathComponent)” is empty (0 bytes)."); continue }
             if types.contains(t), t != "pcg", t != "pcm" { if given || !used.contains(u.standardizedFileURL.path.lowercased()) { rest.append(u) } } else if t == "pcm" || t == "pcg" && given {
                 out.skip("“\(u.lastPathComponent)” can't be read as a Korg \(t == "pcm" ? "sample" : "Sound") bank. Either it is damaged, or it is another kind of file with the same ending. If it came from the keyboard, copy it from there again.")
             } else if given { out.skip("“\(u.lastPathComponent)” is not a supported format.") }

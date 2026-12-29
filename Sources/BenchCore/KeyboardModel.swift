@@ -86,9 +86,9 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
 
     /// How to bring a whole style in. The first two arguments leave out steps the style does not need.
     /// Without `chordsKnown`, the style does not say for every chord variation which chords it is for.
-    public func styleSteps(setChords: Bool = true, chordTable: Bool = true, chordsKnown: Bool = true, trackTypes: Bool = false) -> [String] {
+    public func styleSteps(setChords: Bool = true, chordTable: Bool = true, chordsKnown: Bool = true, volumes: Bool = true, trackTypes: Bool = false) -> [String] {
         guard isPa else { return ["This keyboard has no arranger styles. Choose a Pa model."] }
-        let hand = "listed in the keyboard notes"
+        let hand = "listed in the keyboard notes", mix = volumes ? "tempo and track volumes" : "tempo"
         let table = chordTable ? ["Go to \(chordTablePage) and choose which chords play which chord variation" + (chordsKnown ? ", as \(hand)." : ". The style does not name the chords for all of them, so choose by ear where the keyboard notes list none.")] : []
         let types = trackTypes ? ["Go to \(trackTypePage) and set the Track Type where the keyboard notes name one. Do this in every section."] : []
         if self == .pa5x {
@@ -99,7 +99,7 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
                 + (setChords ? ["In Style Edit > Main, set each track's Chord Root and Type as \(hand)."] : [])
                 + types + table
                 + ["Choose Save Style from the page menu. For a new style, touch To and open the folder it should go to. Do not touch a style in that folder, because it would be replaced.",
-                   "For a new style, or if you changed them, go back to the Home page, set the tempo and track volumes \(hand), and save the style again. The import leaves both out."]
+                   "For a new style, or if you changed them, go back to the Home page, set the \(mix) \(hand), and save the style again. The import leaves \(volumes ? "both" : "it") out."]
         }
         return [copyStep("file"),
                 "Press STYLE PLAY. For a style that came from the keyboard, select that same style first. A Factory style must be copied to a User location before you can change it. Press RECORD, then choose to record a new Style, or to edit the current one.",
@@ -108,7 +108,7 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
             + (setChords ? ["In the Record pages, set each track's Key/Chord as \(hand), or the track will follow chords from the wrong key."] : [])
             + types + table
             + ["Write the Style. Pick an empty User location for a new one.",
-               "For a new style, or if you changed them, set the tempo and track volumes \(hand)."
+               "For a new style, or if you changed them, set the \(mix) \(hand)."
                 + (isRecent ? " If you still hear other sounds than you chose, tick Original Sound Set on the Main > Volume page." : "") + " Then write the Style Settings."]
     }
     /// How to bring in a file that holds one chord variation. No keyboard notes come with it, so `trackTypes` names each track, as in "Acc 1 to Guitar".

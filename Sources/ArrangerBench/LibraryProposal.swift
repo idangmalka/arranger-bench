@@ -36,7 +36,7 @@ struct LibraryProposal: Identifiable {
             if marked(r) || c.standing?.certainty == .check { doubts.append("Check the sound by ear") } else if c.standing?.pick == .unheard { doubts.append("Best guess, not listened to") }
             if place != .newDrumKit, group?.kind != .keyMap, !isUnpitched, let d = c.root?.doubt { doubts.append(d) }
             if r.pairing == .probablePair { doubts.append("Left and right may not belong together") }
-            if r.pairing == .otherSideMissing { doubts.append("Other side not found") }
+            if r.pairing == .otherSideMissing { doubts.append("Other side missing") }
             lines.append(Line(recording: r, bank: bankNames.indices.contains(r.left.bank) ? bankNames[r.left.bank] : "", own: doubts))
         }
         arrange()

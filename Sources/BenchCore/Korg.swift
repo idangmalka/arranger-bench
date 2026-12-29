@@ -249,6 +249,10 @@ public enum Korg {
         public var notes: [String] = []
         /// Facts about how the export is arranged. Nothing is wrong with these.
         public var info: [String] = []
+        /// What the keyboard will list for each multisample: plain letters, cut short, with marks for sides and layers.
+        public var names: [(name: String, listed: [String])] = []
+        /// The same for samples whose names have letters that the files cannot hold.
+        public var samples: [(name: String, listed: [String])] = []
         public var audioBytes = 0
     }
 
@@ -277,6 +281,7 @@ public enum Korg {
             while !names.isDisjoint(with: titles()) { tag = " \(again)"; again += 1 }
             names.formUnion(titles())
             let sampleNames = ms.shortNames(16)
+            out.names.append((ms.name, titles()))
             for (ln, layer) in layers.enumerated() {
                 let zones = try layer.indices.map { try prepare(ms.zones[$0], &out.notes) }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
                 let owner = try owners(zones, in: ms.name, &out.notes)
@@ -320,6 +325,8 @@ public enum Korg {
                 }
             }
         }
+        var told = Set<String>()
+        for z in list.flatMap(\.zones) where !z.name.allSatisfy(\.isASCII) && told.insert(z.name).inserted { out.samples.append((z.name, [String(asciiFold(z.name).prefix(16))])) }
         if layered { out.info.append("Each velocity layer is its own multisample. Set the velocity ranges listed here in the keyboard's Sound Edit.") }
         if stereoUsed { out.info.append("Stereo samples became left and right multisample pairs.") }
         out.notes += limitNotes(samples: count, bytes: out.audioBytes, shortLoops: short, for: model)

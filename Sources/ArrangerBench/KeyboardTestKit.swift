@@ -192,7 +192,7 @@ struct KeyboardTestKitSheet: View {
             Text("No export of this app has been tried on a real keyboard yet. This makes a small folder with sounds\(model.keyboard.isPa ? " and a style" : "") of its own, and a one-page checklist that says what you should see and hear.").fixedSize(horizontal: false, vertical: true)
             Picker("Keyboard", selection: Binding(get: { model.keyboard }, set: { model.choose($0) })) { ForEach(KeyboardModel.allCases) { Text($0.rawValue).tag($0) } }.fixedSize()
             Divider()
-            WarningLine("Back up the keyboard first. The checklist says how. Its steps only add new things, as long as you save to empty locations.")
+            NoteLine(.init(.danger, "Back up the keyboard first, and save only to empty locations.", "The checklist says how to make the backup. Its steps only add new things, as long as you save to empty locations."))
         } content: {
             switch kit {
             case .success(let k):

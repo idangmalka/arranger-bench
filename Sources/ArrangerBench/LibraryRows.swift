@@ -11,7 +11,7 @@ struct LibraryFilter: Equatable {
         static func of(_ s: Double) -> Length { s < 0.5 ? .tiny : s < 2 ? .short : s <= 10 ? .medium : .long }
     }
     enum Loop: String, CaseIterable { case any = "Loop or Not", yes = "Has a Loop", no = "No Loop Stored" }
-    enum Channels: String, CaseIterable { case any = "Mono and Stereo", stereo = "Stereo", mono = "Mono", missing = "Other Side Not Found" }
+    enum Channels: String, CaseIterable { case any = "Mono and Stereo", stereo = "Stereo", mono = "Mono", missing = "Other Side Missing" }
     var lengths = Set<Length>(), loop = Loop.any, channels = Channels.any
     /// Leaves out what is not known to sound right: decoded from the audio alone with several answers, also when the best guess was kept without listening, or not decoded at all.
     var soundOnly = false
@@ -78,12 +78,17 @@ struct LibraryRows: Sendable {
         let groups = c.groups.map { g in (group: g, all: g.members.filter(c.recordings.indices.contains).map { c.recordings[$0] }) }
         let ranges = c.groups.map { g in c.keyRange(of: g).map { $0.count == 1 ? noteName($0.lowerBound) : "\(noteName($0.lowerBound)) to \(noteName($0.upperBound))" } }
         func says(_ s: String) -> Bool { s.filter(\.isLetter).count >= 3 }
+        let shared = Dictionary(c.groups.map { (Line(place: place(of: $0.kind), name: $0.name, text: ""), 1) }, uniquingKeysWith: +)
         func make(_ i: Int, exact: Bool) -> String {
             let (g, all) = groups[i]
             guard let first = all.first else { return "" }
             var parts: [String] = []
             if !says(g.name) || g.name == ranges[i], let n = all.first(where: { says($0.name) })?.name { parts.append("“\(n)”") }
-            if let k = ranges[i] { if k != g.name { parts.append(k) } } else if g.kind == .slices { parts.append(seconds(all.reduce(0) { $0 + $1.duration })) }
+            if let k = ranges[i] { if k != g.name { parts.append(k.replacingOccurrences(of: " to ", with: "–")) } } else if g.kind == .slices { parts.append(seconds(all.reduce(0) { $0 + $1.duration })) }
+            // How long its longest recording is tells a pluck from a pad, where the name tells nothing.
+            if g.kind != .slices, !says(g.name) || g.name == ranges[i] || shared[Line(place: place(of: g.kind), name: g.name, text: "")]! > 1, let long = all.map(\.duration).max(), long > 0 {
+                parts.append(String(format: long < 10 ? "%.1f s" : "%.0f s", long))
+            }
             if bankNames.indices.contains(first.left.bank) { parts.append(bankNames[first.left.bank] + (exact ? " no. \(first.left.sample + 1)" : "")) }
             return parts.joined(separator: " · ")
         }
@@ -127,6 +132,22 @@ struct LibraryRows: Sendable {
     }
 
     func group(_ id: String) -> RecordingGroup? { groupAt[id].map { catalog.groups[$0] } }
+
+    /// The rows whose names hold every word, and those of a group whose own name does. With them, the groups that hold any of the first
+    /// or have such a name. Nil for a search of nothing.
+    func search(_ text: String) -> (rows: [Bool], groups: Set<String>)? {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return nil }
+        var named = [Bool](repeating: false, count: count), groups = Set<String>()
+        for i in catalog.search(text) { named[Int(i)] = true }
+        var all = named
+        for g in catalog.groups {
+            let own = words.allSatisfy { g.name.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+            if own { for m in g.members where all.indices.contains(m) { all[m] = true } }
+            if own || g.members.contains(where: { named.indices.contains($0) && named[$0] }) { groups.insert(g.id) }
+        }
+        return (all, groups)
+    }
 
     /// Nil means every row. In playing order for a single group.
     func rows(in places: Set<LibraryPlace>, marked: (Recording) -> Bool) -> [Int32]? {

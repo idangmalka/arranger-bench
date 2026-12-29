@@ -358,6 +358,8 @@ public enum GM {
     Fret Noise,Breath Noise,Seashore,Bird Tweet,Telephone,Helicopter,Applause,Gunshot
     """.split(separator: ",").map(String.init)
 
+    public static let kits = [(0, "Standard"), (8, "Room"), (16, "Power"), (24, "Electronic"), (25, "Analog"), (32, "Jazz"), (40, "Brush"), (48, "Orchestra")]
+
     public static let drums: [Int: String] = [
         35: "Kick 2", 36: "Kick 1", 37: "Side Stick", 38: "Snare 1", 39: "Clap", 40: "Snare 2", 41: "Low Tom 2",
         42: "Closed Hat", 43: "Low Tom 1", 44: "Pedal Hat", 45: "Mid Tom 2", 46: "Open Hat", 47: "Mid Tom 1",

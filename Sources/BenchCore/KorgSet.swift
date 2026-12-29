@@ -330,7 +330,7 @@ public enum KorgSet {
     static let chordTypes = ["Maj", "Maj6", "Maj7", "Maj7b5", "sus4", "sus2", "Maj7sus4", "m", "m6", "m7", "m7b5", "mM7", "7", "7b5", "7sus4",
                              "dim", "dimM7", "aug", "7aug", "Maj7aug", "1+5", "1+8", "b5", "dim7"]
 
-    static let unknownChordNote = "Some tracks were recorded on a chord type this app does not know. Their key and chord is shown as Not set."
+    static let unknownChordNote = "Some tracks were recorded on a chord type this app does not know. The mixer shows no key and chord for them."
 
     /// Reads everything but the tempo, which is in the settings.
     static func style(_ r: Resource, _ budget: inout Budget, pad: Bool = false) throws -> (style: Style, notes: [String]) {

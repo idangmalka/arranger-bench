@@ -25,23 +25,32 @@ extension AppModel {
 
     /// One reason, and every line that gives it.
     struct Cause: Equatable, Identifiable {
-        var text: String, lines: [String]
+        var text: String, lines: [String], areFiles = false, isSentence = false
+        /// The reason with how often it is given.
+        var title: String { isSentence ? "\(lines.count.formatted()) files \(text)" : areFiles ? "\(lines.count.formatted()) files: \(text)" : "\(text) (\(lines.count.formatted()) times)" }
         var id: String { lines[0] }
         /// Puts lines together that differ only in a file, a “name” or a number.
         static func group(_ lines: [String]) -> [Cause] {
-            let file = "^[^:“”]{1,120}?\\.(?i:\((AppModel.audioTypes + AppModel.bankTypes + AppModel.styleTypes).joined(separator: "|")))(?= )"
+            let file = "^“?[^:“”]{1,120}?\\.(?i:\((AppModel.audioTypes + AppModel.bankTypes + AppModel.styleTypes).joined(separator: "|")))”?(?= )"
             var out: [(key: String, cause: Cause)] = [], place: [String: Int] = [:]
             for l in lines {
-                var k = l, isFile = false
-                if let r = k.range(of: #"^[^:“”]{1,120}\.[A-Za-z0-9]{2,5}: "#, options: .regularExpression) { k.removeSubrange(r); isFile = true } else if let r = k.range(of: file, options: .regularExpression) { k.replaceSubrange(r, with: "“…”") }
+                var k = l, isFile = false, isSentence = false
+                if let r = k.range(of: #"^(“[^”]{1,120}”|[^:“”]{1,120}\.[A-Za-z0-9]{2,5}): "#, options: .regularExpression) { k.removeSubrange(r); isFile = true } else if let r = k.range(of: file, options: .regularExpression) { 
+                    // “A.wav” is empty, and with others: 3 files are empty.
+                    // Not where it says what one file is, such as a pad.
+                    let rest = k[r.upperBound...]
+                    if rest.hasPrefix(" is "), !rest.hasPrefix(" is a ") { k = "are " + k[r.upperBound...].dropFirst(4); isSentence = true } else { k.replaceSubrange(r, with: "“…”") }
+                }
+                let said = k
                 k = k.replacingOccurrences(of: "“[^”]*”", with: "“…”", options: .regularExpression).replacingOccurrences(of: "[0-9][0-9.,]*(?![A-Za-z.])", with: "…", options: .regularExpression)
                 let key = (isFile ? "file " : "") + k
-                if let i = place[key] { out[i].cause.lines.append(l); continue }
+                if let i = place[key] { out[i].cause.lines.append(l); if out[i].cause.text != sentence(said, isSentence) { out[i].cause.text = sentence(k, isSentence) }; continue }
                 place[key] = out.count
-                out.append((key, Cause(text: k.prefix(1).uppercased() + k.dropFirst(), lines: [l])))
+                out.append((key, Cause(text: sentence(said, isSentence), lines: [l], areFiles: isFile, isSentence: isSentence)))
             }
             return out.map { $0.cause.lines.count == 1 ? Cause(text: $0.cause.lines[0], lines: $0.cause.lines) : $0.cause }
         }
+        private static func sentence(_ s: String, _ goesOn: Bool) -> String { goesOn ? s : s.prefix(1).uppercased() + s.dropFirst() }
     }
 
     /// The work that has the window now. Shown with a count where there is one.
@@ -70,7 +79,7 @@ struct MessageBar: View {
             // A single short line needs no details to open.
             if isAlone, let l = notice.lines.first {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { title; Text(l).lineLimit(1).fixedSize(); Spacer(minLength: 0) }
+                    HStack(spacing: 10) { title; Text(l.leftToRight).lineLimit(1).fixedSize(); Spacer(minLength: 0) }
                     HStack(spacing: 10) { title; Spacer(minLength: 0); details }
                 }
             } else { title; if let s = notice.summary { Text(s).lineLimit(1).help(s) }; Spacer(minLength: 0); if !notice.lines.isEmpty || !notice.earlier.isEmpty { details } }
@@ -81,7 +90,7 @@ struct MessageBar: View {
             .background(.bar)
             .accessibilityElement(children: .contain).accessibilityLabel("Message")
     }
-    private var title: some View { Text(notice.title).fontWeight(.semibold).lineLimit(1).truncationMode(.middle).layoutPriority(1).help(notice.title) }
+    private var title: some View { Text(notice.title.leftToRight).fontWeight(.semibold).lineLimit(1).truncationMode(.middle).layoutPriority(1).help(notice.title) }
     private var details: some View {
         Button(model.showsDetails ? "Hide \(notice.areSteps ? "Steps" : "Details")" : notice.areSteps ? "Import Steps" : "Show Details") { model.showsDetails.toggle() }
     }
@@ -156,10 +165,10 @@ private struct NoticeDetails: View {
         VStack(alignment: .leading, spacing: 8) {
             if notice.areSteps { ForEach(Array(notice.lines.enumerated()), id: \.offset) { Text($0.element) } } else {
                 ForEach(AppModel.Cause.group(notice.lines)) { c in
-                    if c.lines.count == 1 { Text(c.text) } else {
-                        DisclosureGroup("\(c.text) (\(c.lines.count) times)") {
+                    if c.lines.count == 1 { Text(c.text.leftToRight) } else {
+                        DisclosureGroup(c.title) {
                             VStack(alignment: .leading, spacing: 4) {
-                                ForEach(Array(c.lines.prefix(200).enumerated()), id: \.offset) { Text($0.element) }
+                                ForEach(Array(c.lines.prefix(200).enumerated()), id: \.offset) { Text($0.element.leftToRight) }
                                 if c.lines.count > 200 { Text("and \(c.lines.count - 200) more") }
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 18)
                         }

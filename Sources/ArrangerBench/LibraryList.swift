@@ -103,7 +103,7 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
 @MainActor final class LibraryListController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSFilePromiseProviderDelegate {
     private static let columns: [(id: LibraryColumn, title: String, width: CGFloat, right: Bool)] = [
         (.name, "Name", 190, false), (.wave, "Waveform", 130, false), (.length, "Length", 72, true), (.loop, "Loop", 48, false),
-        (.channels, "Channels", 76, false), (.rate, "Rate", 74, true), (.bank, "Bank", 72, false)]
+        (.channels, "Channels", 134, false), (.rate, "Rate", 74, true), (.bank, "Bank", 72, false)]
     private unowned let library: LibraryModel
     let table = LibraryTable(), scroll = NSScrollView()
     private var shown: [Int32] = [], applying = false, positions: [Int32: Int]?
@@ -120,7 +120,7 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         let header = NSMenu(); header.delegate = self
         for x in Self.columns {
             let c = NSTableColumn(identifier: .init(x.id.rawValue))
-            c.title = x.title; c.width = x.width; c.minWidth = x.id == .name ? 160 : 44; c.headerCell.alignment = x.right ? .right : .left
+            c.title = x.title; c.width = x.width; c.minWidth = x.id == .name ? 160 : x.id == .channels ? 134 : 44; c.headerCell.alignment = x.right ? .right : .left
             if x.id != .wave { c.sortDescriptorPrototype = NSSortDescriptor(key: x.id.rawValue, ascending: true) }
             table.addTableColumn(c)
         }
@@ -206,14 +206,14 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         case .loop: return r.hasLoop ? "Loop" : ""
         case .channels:
             if r.frames == 0 { return "" }
-            switch r.pairing { case .mono: return "Mono"; case .twoChannel, .pair: return "Stereo"; case .probablePair: return "Stereo?"; case .otherSideMissing: return "One side" }
+            switch r.pairing { case .mono: return "Mono"; case .twoChannel, .pair: return "Stereo"; case .probablePair: return "Stereo?"; case .otherSideMissing: return "Other side missing" }
         case .rate: return r.rate == 0 ? "" : "\((Double(r.rate) / 1000).formatted(.number.precision(.fractionLength(0...2)))) kHz"
         case .bank: return bank
         case .wave: return ""
         }
     }
     static func spoken(_ r: Recording, _ bank: String, check: Bool) -> String {
-        ([r.name, r.frames > 0 ? String(format: "%.2f seconds", r.duration) : nil, r.hasLoop ? "loop" : nil, r.isStereo ? r.pairing == .probablePair ? "probably stereo" : "stereo" : r.pairing == .otherSideMissing ? "other side not found" : "mono", "bank \(bank)", check ? "check by ear" : nil] as [String?]).compactMap { $0 }.joined(separator: ", ")
+        ([r.name, r.frames > 0 ? String(format: "%.2f seconds", r.duration) : nil, r.hasLoop ? "loop" : nil, r.isStereo ? r.pairing == .probablePair ? "probably stereo" : "stereo" : r.pairing == .otherSideMissing ? "other side missing" : "mono", "bank \(bank)", check ? "check by ear" : nil] as [String?]).compactMap { $0 }.joined(separator: ", ")
     }
 
     func tableView(_ t: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
@@ -371,8 +371,8 @@ struct LibrarySearchField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(library) }
     func makeNSView(context: Context) -> NSSearchField {
         let f = NSSearchField()
-        f.placeholderString = "Search recordings"; f.delegate = context.coordinator; f.sendsSearchStringImmediately = true
-        f.setAccessibilityLabel("Search recordings")
+        f.placeholderString = "Search recordings and instruments"; f.delegate = context.coordinator; f.sendsSearchStringImmediately = true
+        f.setAccessibilityLabel("Search recordings and instruments")
         library.list.focusSearch = { [weak f] typed in
             guard let f else { return }
             f.window?.makeFirstResponder(f)

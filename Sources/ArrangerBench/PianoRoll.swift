@@ -116,7 +116,10 @@ struct PianoRoll: View {
                 Button("Delete") { deleteSelected() }
             } else {
                 let hint = guitar && notes.isEmpty ? "An empty guitar track. The keyboard plays notes here as strumming." : guitar ? model.strums ? "Strumming commands, heard here only as a rough guess." : "Strumming commands. Silent here, played by the keyboard's guitar." : "Click to add. Shift-drag to select, Option-drag to copy."
-                Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(hint)
+                let short = guitar && notes.isEmpty ? "Empty guitar track." : guitar ? model.strums ? "Only roughly as on the keyboard." : "Silent here." : "Click to add."
+                // Whole sentences only.
+                ViewThatFits(in: .horizontal) { Text(hint).fixedSize(); Text(short).fixedSize(); Color.clear.frame(width: 0, height: 0) }
+                    .font(.caption).foregroundStyle(.secondary).help(hint)
             }
             Spacer(minLength: 0)
             EventListToggle()

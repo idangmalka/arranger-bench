@@ -114,25 +114,25 @@ import XCTest
         m.announce("Older news", ["x.wav: y"])
         m.open(wavs + bad); await idle(m); await idle(m)
         var n = try XCTUnwrap(m.notice)
-        XCTAssertEqual(n.title, "Opened 2 of 6 files"); XCTAssertNil(n.summary); XCTAssertTrue(n.isWarning); XCTAssertEqual(m.workspace, .samples)
+        XCTAssertEqual(n.title, "Opened 2 of 6 files"); XCTAssertEqual(n.summary, "4 can't be opened."); XCTAssertTrue(n.isWarning); XCTAssertEqual(m.workspace, .samples)
         for u in bad { XCTAssertEqual(n.lines.filter { $0.contains(u.lastPathComponent) }.count, 1, u.lastPathComponent) }
         XCTAssertEqual(n.earlier.map(\.title), ["Older news"], "nothing of this action is among the older messages")
         // With a style that does open, it is named, and the count stands beside it.
         m.notice = nil; m.open(wavs + bad + [try put(Self.pa5xStyle(), "g.stg")]); await idle(m); await idle(m)
         n = try XCTUnwrap(m.notice)
-        XCTAssertEqual(n.title, "Opened “Groove” and 2 sample files"); XCTAssertTrue(n.summary?.hasPrefix("4 of 7 files could not be opened.") == true, n.summary ?? "none")
+        XCTAssertEqual(n.title, "Opened “Groove” and 2 sample files"); XCTAssertTrue(n.summary?.hasPrefix("4 of 7 files can't be opened.") == true, n.summary ?? "none")
         for u in bad { XCTAssertEqual(n.lines.filter { $0.contains(u.lastPathComponent) }.count, 1, u.lastPathComponent) }
         XCTAssertEqual(n.earlier.count, 0); XCTAssertEqual(m.workspace, .styles); XCTAssertEqual(n.action?.title, "Show Samples")
         // Nothing opens: no kind of file is named that was not meant.
         m.notice = nil; m.open(Array(bad.suffix(1)) + [bad[0]]); await idle(m)
-        XCTAssertEqual(m.notice?.title, "None of the 2 files could be opened")
-        m.notice = nil; m.open([bad[3]]); await idle(m); XCTAssertEqual(m.notice?.title, "The file could not be opened")
+        XCTAssertEqual(m.notice?.title, "2 files can't be opened")
+        m.notice = nil; m.open([bad[3]]); await idle(m); XCTAssertEqual(m.notice?.title, "The file can't be opened")
     }
     func testAProjectAndOtherFilesGiveOneReport() async throws {
         let (m, _) = model()
         m.open([try project("One", "1.abench"), try project("Two", "2.abench"), try wav("extra.wav"), try put([1], "note.txt")]); await idle(m); await idle(m)
         let n = try XCTUnwrap(m.notice)
-        XCTAssertEqual(n.title, "Only one project was opened"); XCTAssertEqual(n.summary, "1 of 4 files could not be opened, and 1 was left out.", "nothing is wrong with the second project"); XCTAssertEqual(n.lines.count, 2); XCTAssertEqual(n.earlier.count, 0)
+        XCTAssertEqual(n.title, "Only one project was opened"); XCTAssertEqual(n.summary, "1 of 4 files can't be opened, and 1 was left out.", "nothing is wrong with the second project"); XCTAssertEqual(n.lines.count, 2); XCTAssertEqual(n.earlier.count, 0)
     }
     func testBanksOpenedWithRecordingsJoinTheReport() async throws {
         let (m, _) = model(), pcm = try set(styles: 0).appendingPathComponent("PCM"), cut = pcm.appendingPathComponent("RAM02.PCM")
@@ -163,7 +163,7 @@ import XCTest
         // Whoever cancels the recordings still hears of the banks.
         m.notice = nil; try cutOff(3); m.open([gig] + wavs); await settled { m.library.state == .ready && m.progress?.total != nil }
         try XCTUnwrap(m.progress?.cancel)(); await settled { m.notice != nil }
-        n = m.notice!; XCTAssertEqual(n.title, "Opened 2 sample banks in the Library"); XCTAssertEqual(n.summary, "1 of 43 files could not be opened."); XCTAssertEqual(n.lines.count, 2, "\(n.lines)"); XCTAssertTrue(n.lines.contains("40 sample files were not opened."))
+        n = m.notice!; XCTAssertEqual(n.title, "Opened 2 sample banks in the Library"); XCTAssertEqual(n.summary, "1 of 43 files can't be opened."); XCTAssertEqual(n.lines.count, 2, "\(n.lines)"); XCTAssertTrue(n.lines.contains("40 sample files were not opened."))
     }
     func testALaterOpeningLeavesTheEarlierReport() async throws {
         let (m, _) = model(), gig = try set(styles: 0)
@@ -586,6 +586,8 @@ import XCTest
         XCTAssertEqual(c.map(\.lines.count), [322, 2, 1]); XCTAssertEqual(c.flatMap(\.lines).count, l.count, "every line is still there")
         XCTAssertEqual(c[1].text, "“…” has no clear pitch."); XCTAssertEqual(c[2].text, "Something else.")
         XCTAssertEqual(AppModel.Cause.group(["a.wav: The file is damaged."]).map(\.text), ["a.wav: The file is damaged."])
+        XCTAssertEqual(AppModel.Cause.group((1...3).map { "“a\($0).wav” is not audio that macOS can read." } + ["“a.sf2” is empty (0 bytes).", "“b.sf2” is empty (0 bytes)."] + ["c.wav: The file is damaged.", "“d.wav”: The file is damaged."]).map(\.title),
+                       ["3 files are not audio that macOS can read.", "2 files are empty (0 bytes).", "2 files: The file is damaged."])
     }
     func testNewsKeepsUnreadWarnings() {
         let (m, _) = model()

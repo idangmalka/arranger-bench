@@ -41,8 +41,8 @@ public struct SoundLabel: Equatable, Sendable {
     public var about: String
     /// Only for a number without a name: what Korg's lists say near it.
     public var hint: String?
-    public enum Origin: Sendable { case list, set, none }
-    /// Whether the name comes from Korg's list or the opened set.
+    public enum Origin: Sendable { case list, set, general, none }
+    /// Whether the name comes from Korg's list, the opened set or General MIDI.
     public var origin = Origin.none
 }
 
@@ -50,7 +50,7 @@ public extension Style {
     private static let kits = [0: "Standard", 8: "Room", 16: "Power", 24: "Electronic", 25: "Analog", 32: "Jazz", 40: "Brush", 48: "Orchestra"]
 
     func soundLabel(_ t: StyleTrack, _ d: TrackData, on model: KeyboardModel) -> SoundLabel {
-        guard let p = d.program else { return SoundLabel(title: "Not set", about: "No sound is chosen.") }
+        guard let p = d.program else { return SoundLabel(title: "Not chosen", about: "No sound is chosen.") }
         let number = "\(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\(p)", list = KorgSounds.listed(for: model), at = "Bank \(d.bankMSB ?? 0).\(d.bankLSB ?? 0), program \(p)."
         let general = t.isDrums ? Self.kits[p].map { "\($0) kit" } ?? "Drum kit \(p)" : GM.programs[clamp(p, 0, 127)]
         guard let m = d.bankMSB else { return SoundLabel(title: general, about: "Program \(p), with no bank number.") }
@@ -59,7 +59,7 @@ public extension Style {
         // From 64 up, the second bank number points to sounds a user loaded, whose names are not in the file.
         if a.isUser { return SoundLabel(title: "User sound", about: "\(at) It was loaded by a user, and its name is not in this file.") }
         // The General MIDI sounds keep the names of the menu.
-        if a.lsb == 0, t.isDrums ? m == 120 && Self.kits[p] != nil : m == 121 { return SoundLabel(title: general, about: at) }
+        if a.lsb == 0, t.isDrums ? m == 120 && Self.kits[p] != nil : m == 121 { return SoundLabel(title: general, about: at, origin: .general) }
         // Bank 0 is the XG bank in Korg's lists. A real .STG style also had 0 where the same track elsewhere names bank 99, 100 or 121,
         // so there it says nothing certain. Only in a .STY bank the numbers are known to mean what the lists say.
         let isPlain = m != 0 || korg != nil && !t.isDrums
