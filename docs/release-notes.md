@@ -28,6 +28,11 @@ You only need to do this once per version.
 - **One line instead of a wall of codes** when a Korg style opens. A checklist beside the editor has the details, and the mixer shows the NTT, key range and Track Type of each track, in full for the selected one. Point at them to read what they mean.
 - **Guitar Mode tracks** no longer open empty. You see their strumming commands by name, and they are exported. The preview strums them roughly, as a guess for the ear. You can switch that off, and only the keyboard plays them as they are meant.
 - **Set's sounds:** a style from a whole `.SET` folder plays that set's user sounds with its own recordings, as far as they are in its banks. Rough as well: no filters, envelopes, effects or pan. Not for sounds saved by a Pa5X.
+- **Copy from another style:** a section, a chord variation or one track, from any style or pad file the app opens. What can't come along is said before you copy.
+- **Insert, cut or duplicate bars** for all tracks of a section.
+- **Event list** beside the piano roll: position, note, length, velocity and controllers of a track, all of them editable.
+- **Chord Table, NTT and key range** can be edited, and are saved in `.STY` and `.STG` files. Only NTT values seen in real files are offered.
+- **A warning while you edit** says at once if a style can no longer be saved in its own Korg format, and why.
 - **Doubled notes** of a Korg style are no longer merged in the export.
 - **RX noises** of a Korg style are kept and exported. You don't hear them in the preview.
 - **First start:** choose your keyboard once. Exports and their steps follow it.
@@ -43,7 +48,7 @@ You only need to do this once per version.
 - **One chord variation** now takes its track volumes along to a Pa5X.
 - **Drum kits** keep their velocity layers: every file name says its key and velocity range. For a Pa5X it also says the drum family, so one import brings in a whole folder. Several kits each get a folder of their own.
 - **SoundFont** steps now go as far as a finished Sound.
-- **Experimental:** *Korg style bank* saves a style you opened from a `.STY` bank in that format again, in a new `.SET` folder. Everything you did not change is kept. Changed strumming commands can't be saved, and a guitar does not come along when you copy a section to a place without one. The app says so. Nobody has loaded one on a keyboard yet. Make a backup, and load the one style, not the whole folder. A Pa5X has to convert the folder first, and Korg promises that only for data from a Pa4X.
+- **Experimental:** *Korg style bank* saves a style you opened from a `.STY` bank in that format again, in a new `.SET` folder. Everything you did not change is kept. Strumming commands can be moved, repeated and cut, but new ones can't be saved, and a guitar does not come along when you copy a section to a place without one. The app says so. Nobody has loaded one on a keyboard yet. Make a backup, and load the one style, not the whole folder. A Pa5X has to convert the folder first, and Korg promises that only for data from a Pa4X.
 - **Experimental:** *Pa5X style (.STG)* saves a style you opened from a `.STG` file as a new `.STG` file. Everything you did not change is kept. What can't be saved is refused, with the reason. Nobody has loaded one on a keyboard yet. Make a backup, try it from **Drives** first, and save it to an empty User location.
 - **Experimental:** *Pa5X Sound (TX16Wx)* writes a file that a Pa5X with system 1.3 or later imports as a finished Sound, with key map, velocity layers and stereo. Nobody has tried it on a keyboard yet.
 - The export window grows with what it has to say. Warnings that repeat are put together, and the steps for your keyboard are one click away. New checks: loops too short to compress, more than 24 oscillators, velocities at which nothing plays or two layers play at once, music before the first section marker of a MIDI file, too many layers on a drum key, and more samples than a Pa1000 or Pa700 can hold.

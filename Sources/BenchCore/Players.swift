@@ -221,7 +221,7 @@ public final class StylePlayer: @unchecked Sendable {
         // Controllers from earlier in the loop still apply here, so send the last value of each.
         for t in StyleTrack.allCases where now > 0 {
             var last: [Int: (UInt8, UInt8, UInt8)] = [:]
-            for e in cv.tracks[t.rawValue].controls where e.tick < now {
+            for e in ChordVariation.inOrder(cv.tracks[t.rawValue].controls) where e.tick < now {
                 guard case let .channel(st, a, b) = e.kind, [0xB0, 0xD0, 0xE0].contains(st & 0xF0), !(st & 0xF0 == 0xB0 && (a == 0 || a == 32)) else { continue }
                 last[Int(st & 0xF0) << 8 | (st & 0xF0 == 0xB0 ? Int(a) : 0)] = (st & 0xF0, a, b)
             }

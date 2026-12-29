@@ -25,7 +25,7 @@ public enum KorgStageWriter {
 
         // Read it again with the same reader that opened it. What it finds must be what was asked for.
         var data = edit.tree.data(), back = try KorgTree(data).read()
-        func odd() -> Set<PartID> { Set((Array(edit.expected.keys) + back.style.parts.keys).filter { !same(edit.expected[$0], back.style.parts[$0]) }.map { PartID($0.element, $0.number) }).union(wrongChords(old, back, edit.expected)) }
+        func odd() -> Set<PartID> { Set((Array(edit.expected.keys) + back.style.parts.keys).filter { !same(edit.expected[$0], back.style.parts[$0]) }.map { PartID($0.element, $0.number) }).union(wrongChords(old, back, edit.expected, edit.tables)) }
         // Where tracks have different Chord Tables, an edit can change which mix stands for a chord. Then an edited track also gives up
         // the chords on which it played something else than is shown, and if that is not enough, all tracks get one table.
         var wide = Set<PartID>(), level = Set<PartID>()
@@ -38,10 +38,15 @@ public enum KorgStageWriter {
             data = edit.tree.data(); back = try KorgTree(data).read()
         }
         var out = edit.out
-        guard back.style.name == out.name, back.style.bpm == edit.bpm, wrongChords(old, back, edit.expected).isEmpty, Set(edit.expected.keys).union(back.style.parts.keys).allSatisfy({ same(edit.expected[$0], back.style.parts[$0]) }), !out.changed.isEmpty || data == source.file else {
+        guard back.style.name == out.name, back.style.bpm == edit.bpm, wrongChords(old, back, edit.expected, edit.tables).isEmpty, Set(edit.expected.keys).union(back.style.parts.keys).allSatisfy({ same(edit.expected[$0], back.style.parts[$0]) }), !out.changed.isEmpty || data == source.file else {
+            // A track without a table plays its first pattern on every chord, so some edits have no way to be right.
+            let bare = wrongChords(old, back, edit.expected, edit.tables).sorted().flatMap { id in back.sections[id]!.tracks.filter { $0.value.table == nil }.keys.sorted().map { "\(id.title), \(StyleTrack(rawValue: $0)!.title)" } }
+            guard bare.isEmpty else { out.problems.append("The file has no Chord Table this app can read for \(bare.joined(separator: "; ")), so this edit would be heard on the wrong chords. Undo it, or clear that track."); return out }
             throw FormatError("The style did not read back as it should, so nothing was saved. This is a fault in Arranger Bench.")
         }
-        var moved = 0, places: [String] = [], settled: [String] = []
+        // A Chord Table that was set here must be there to the entry.
+        guard edit.tables.allSatisfy({ id, t in back.sections[id]?.table == t }) else { throw FormatError("The Chord Table did not read back as it should, so nothing was saved. This is a fault in Arranger Bench.") }
+        var moved = 0, places: [String] = [], settled: [String] = [], unfit: [String] = []
         for p in edit.expected.keys.sorted() where !edit.expected[p]!.isEmpty {
             for t in StyleTrack.allCases {
                 let want = edit.expected[p]!.tracks[t.rawValue], has = back.style.parts[p]!.tracks[t.rawValue], place = "\(p.name), \(t.title)"
@@ -50,21 +55,25 @@ public enum KorgStageWriter {
                 let there = count(has), n = count(want).reduce(0) { $0 + max(0, $1.value - there[$1.key, default: 0]) }
                 if n > 0 { moved += n; places.append(place) }
                 if want.trackType != has.trackType { settled.append(place) }
+                // Older projects do not know these, which asks for nothing.
+                if want.ntt.map({ $0 != has.ntt }) ?? false || want.lowKey.map({ $0 != has.lowKey }) ?? false || want.highKey.map({ $0 != has.highKey }) ?? false { unfit.append(place) }
             }
         }
-        let astray = strays(old, back, edit.expected)
+        let astray = strays(old, back, edit.expected, but: Set(edit.tables.keys))
         if !astray.isEmpty { out.notes.append("On some chords the original plays another pattern than the one shown here. Your edits change what these tracks play on those chords too: \(astray.joined(separator: "; ")). Listen to them on the keyboard.") }
         if moved > 0 { out.notes.append("\(moved) note\(moved == 1 ? " overlaps" : "s overlap") another note of the same key, so \(moved == 1 ? "it ends" : "they end") at other times in the file: \(places.joined(separator: "; ")).") }
         if !settled.isEmpty { out.notes.append("The file keeps its own Track Type on \(settled.joined(separator: "; ")). It differs from what the mixer shows here. Set it on the keyboard.") }
+        if !unfit.isEmpty { out.notes.append("The file keeps its own NTT and key range on \(unfit.joined(separator: "; ")). They differ from what the mixer shows here. Set them on the keyboard, or give the whole section one NTT and key range here.") }
+        guard edit.fits.allSatisfy({ f in back.sections[f.id]?.tracks[f.track]?.patterns.contains { !$0.notes.isEmpty && (f.ntt == nil || $0.ntt == f.ntt) && (f.keys == nil || [$0.lowKey, $0.highKey] == f.keys!) } ?? false }) else { throw FormatError("The NTT or key range did not read back as it should, so nothing was saved. This is a fault in Arranger Bench.") }
         out.bank = data
         return out
     }
 
     /// Sections in which some chord would not play what is shown for it. The tracks choose their patterns on their own, so the chord
     /// variations on screen can be right and a chord still wrong. Chords that the original already plays differently are left out.
-    static func wrongChords(_ old: KorgTree.Reading, _ new: KorgTree.Reading, _ expected: [PartID: ChordVariation]) -> Set<PartID> {
+    static func wrongChords(_ old: KorgTree.Reading, _ new: KorgTree.Reading, _ expected: [PartID: ChordVariation], _ tables: [PartID: [Int]] = [:]) -> Set<PartID> {
         Set(new.sections.filter { id, now in
-            let was = old.sections[id], table = was?.table ?? now.table
+            let was = tables[id] == nil ? old.sections[id] : nil, table = tables[id] ?? was?.table ?? now.table
             return table.indices.contains { c in
                 let p = PartID(id.element, id.number, table[c])
                 func plays(_ s: KorgTree.Section, _ cv: ChordVariation?) -> Bool {
@@ -83,9 +92,9 @@ public enum KorgStageWriter {
 
     /// Tracks, with their chords, that played something else than is shown and now play something else again, or that did play what is
     /// shown and did not follow the edit. `wrongChords` leaves such chords out, so they have to be said.
-    static func strays(_ old: KorgTree.Reading, _ new: KorgTree.Reading, _ expected: [PartID: ChordVariation]) -> [String] {
+    static func strays(_ old: KorgTree.Reading, _ new: KorgTree.Reading, _ expected: [PartID: ChordVariation], but set: Set<PartID> = []) -> [String] {
         old.sections.keys.sorted().flatMap { id -> [String] in
-            guard let was = old.sections[id], let now = new.sections[id] else { return [] }
+            guard !set.contains(id), let was = old.sections[id], let now = new.sections[id] else { return [] }
             return StyleTrack.allCases.compactMap { t in
                 let i = t.rawValue
                 func plays(_ m: (music: TrackData, length: Int)?, _ d: TrackData?) -> Bool {
@@ -133,7 +142,11 @@ public enum KorgStageWriter {
         let wide: Set<PartID>
         /// What the reader should find afterwards.
         var expected: [PartID: ChordVariation] = [:], bpm: Double
-        private var late = 0, shortened = 0, lost = 0, keptSource = Set<String>(), keptSound = Set<String>(), leftOut = Set<String>(), unheard: [String] = [], fresh: [PartID] = [], progressions = Set<PartID>(), hidden = [String: Int](), untabled = Set<String>(), newSounds = false
+        /// Chord Tables that were set here and differ from the file's. All tracks of such a section get the same one.
+        var tables: [PartID: [Int]] = [:]
+        /// The NTT and key ranges that were changed.
+        var fits: [(id: PartID, track: Int, ntt: Int?, keys: [Int?]?)] = []
+        private var late = 0, shortened = 0, lost = 0, restrummed: [String] = [], keptSource = Set<String>(), keptSound = Set<String>(), leftOut = Set<String>(), unheard: [String] = [], fresh: [PartID] = [], progressions = Set<PartID>(), hidden = [String: Int](), untabled = Set<String>(), newSounds = false
         /// How this file spells the roots of its original chords, and whether it uses numbers.
         private var roots: [Int: String] = [:], hasNumbers = false
         /// Controllers and other events that this style uses somewhere.
@@ -209,7 +222,7 @@ public enum KorgStageWriter {
         }
 
         private mutating func section(_ id: PartID, _ parts: [PartID], _ place: Int) {
-            let found = reading.sections[id]!, ppq = old.ppq, before = out.changed.count, isLevel = level.contains(id)
+            let found = reading.sections[id]!, ppq = old.ppq, before = out.changed.count
             var scene = tree[session + [place]]
             /// By chord variation: what is there now, or nil where nothing is meant to be.
             let live = parts.map { p in new.parts[p].flatMap { old.parts[p] != nil || !$0.isEmpty ? $0 : nil } }
@@ -218,6 +231,8 @@ public enum KorgStageWriter {
                 out.problems.append("The time signature of \(id.title) can't be changed in a .STG file by this app. Set it back to \(shape.beats)/\(shape.beatUnit), or export a MIDI file."); return
             }
             for (k, p) in parts.enumerated() { if let cv = live[k], !cv.isEmpty { expected[p] = cv } }
+            guard let chosen = table(id, live, found.table) else { return }
+            let isLevel = level.contains(id) || tables[id] != nil
 
             for t in StyleTrack.allCases {
                 let i = t.rawValue, want = live.map { $0?.tracks[i] ?? TrackData() }, was = parts.map { old.parts[$0]?.tracks[i] ?? TrackData() }
@@ -257,9 +272,10 @@ public enum KorgStageWriter {
                 }
                 for k in own.sorted() {
                     let place = "\(parts[k].name), \(t.title)", isNew = !KorgStageClip.same(want[k], was[k])
-                    if isGuitar, !want[k].notes.isEmpty || !want[k].controls.isEmpty && !was[k].notes.isEmpty, !was.indices.contains(where: { KorgStageClip.same(was[$0], want[k]) && clip.length($0) == length(k) }) {
-                        out.problems.append("\(place) is a Guitar Mode track on the keyboard, and this app can't save changes to its strumming or its length. Undo them, or clear the track."); continue
+                    if isGuitar, !want[k].notes.isEmpty || !want[k].controls.isEmpty && !was[k].notes.isEmpty, !was.indices.contains(where: { KorgStageClip.same(was[$0], want[k]) && clip.length($0) == length(k) }), !strumming(want[k], was[k]) {
+                        out.problems.append("\(place) is a Guitar Mode track on the keyboard, and this app can only save strumming that is made of commands the track had before. Undo the others, or clear the track."); continue
                     }
+                    if isGuitar, !want[k].notes.isEmpty { restrummed.append(place) }
                     if !isGuitar, want[k].isGuitar, !want[k].notes.isEmpty, isNew {
                         out.problems.append("\(place) holds strumming commands, and this app can't put them where the original has no Guitar Mode track. Clear the track, or export a MIDI file."); continue
                     }
@@ -287,34 +303,81 @@ public enum KorgStageWriter {
                     let a = patterns.indices.contains(pattern - 1) ? patterns[pattern - 1] : TrackData(), b = was[cv - 1]
                     return a.notes.isEmpty && b.notes.isEmpty || KorgStageClip.same(a, b) && a.source == b.source
                 }
-                if !own.isEmpty || isLevel, found.table.count == KorgTree.chordNames.count, let table = text.table {
-                    for (n, c) in found.table.enumerated() where table[n] != c && !linked.contains(c - 1) {
+                if tables[id] != nil, text.table == nil, want.contains(where: { !$0.notes.isEmpty }) {
+                    out.problems.append("The Chord Table of \(id.title) can't be saved, because \(t.title) has none in this file that this app can read. Undo the change to the table, or clear that track."); continue
+                }
+                if !own.isEmpty || isLevel, chosen.count == KorgTree.chordNames.count, let table = text.table {
+                    for (n, c) in chosen.enumerated() where table[n] != c && !linked.contains(c - 1) {
                         guard isLevel || (wide.contains(id) || asShown(table[n], c)) && (own.contains(c - 1) || want[c - 1].notes.isEmpty && want.indices.contains(table[n] - 1) && !want[table[n] - 1].notes.isEmpty) else { continue }
                         if text.set(KorgTree.chordNames[n], "cv", "\(c)") { change("Chord Table of \(id.title), \(t.title)") }
                     }
                 }
+                if !isGuitar { transpose(id, t, want, &text) }
                 sounds(id, t, parts, live, want, was, &c)
 
                 if c.bytes != scene.children[at].children[midi].bytes! { scene.children[at].children[midi].bytes = c.bytes }
                 if let about, text.bytes != scene.children[at].children[about].bytes! { scene.children[at].children[about].bytes = text.bytes }
             }
 
-            if isLevel { out.notes.append("In \(id.title) the tracks had different Chord Tables. All of them now follow the one shown here" + (found.mixedTables ? ", so some chords can play another mix than in the original." : ".")) }
+            if isLevel, Set(found.tracks.values.compactMap(\.table)).count > 1 { out.notes.append("In \(id.title) the tracks had different Chord Tables. All of them now follow the one shown here" + (found.mixedTables ? ", so some chords can play another mix than in the original." : ".")) }
             for (k, p) in parts.enumerated() {
                 let was = old.parts[p]
                 if let was, !was.isEmpty, live[k]?.isEmpty ?? true {
                     change(p.name + (live[k] == nil ? " (deleted)" : " (cleared)"))
-                    if found.used.contains(k + 1), !found.table.isEmpty {
-                        let chords = found.table.enumerated().filter { $0.element == k + 1 }.map { KorgSet.chordTypes[$0.offset] }
+                    if tables[id] == nil ? found.used.contains(k + 1) : chosen.contains(k + 1), !chosen.isEmpty {
+                        let chords = chosen.enumerated().filter { $0.element == k + 1 }.map { KorgSet.chordTypes[$0.offset] }
                         if !chords.isEmpty { unheard.append("\(p.name) (\(chords.joined(separator: ", ")))") }
                     }
                 } else if was?.isEmpty ?? true, live[k]?.isEmpty == false {
                     change(p.name + " (new)")
-                    if !found.table.contains(k + 1), !(found.table.isEmpty && k == 0) { fresh.append(p) }
+                    if !chosen.contains(k + 1), !(chosen.isEmpty && k == 0) { fresh.append(p) }
                 } else if let was, let now = live[k], was.bars != now.bars { change("Length of \(p.name)") }
             }
             if out.changed.count > before, scene.children.contains(where: { $0.name.lowercased().hasSuffix(".csc") }) { progressions.insert(id) }
             tree[session + [place]] = scene
+        }
+
+        /// The NTT and the key range. A track has one of each for all chord variations, so they are written only where those that play agree,
+        /// and only with values that were seen. What is not written is named in a note.
+        private mutating func transpose(_ id: PartID, _ t: StyleTrack, _ want: [TrackData], _ text: inout KorgStageText) {
+            let playing = want.filter { !$0.notes.isEmpty && !$0.isDrumPattern && !$0.isGuitar }
+            guard !t.isDrums, !playing.isEmpty, text.value("Pattern", "type")?.lowercased() != "drum" else { return }
+            var ntt: Int?, keys: [Int?]?, made = text
+            if let v = playing[0].ntt, playing.allSatisfy({ $0.ntt == v }), TrackData.nttChoices(t, isStage: true).contains(v), let old = text.value("NTT", "value"), let kind = text.value("NTR", "value"), [old, kind] != ["\(v % 32)", "\(v / 32)"],
+               made.set("NTT", "value", "\(v % 32)"), made.set("NTR", "value", "\(v / 32)") {
+                ntt = v; text = made; change("\(id.title), \(t.title) NTT")
+            }
+            if let l = playing[0].lowKey, let h = playing[0].highKey, l <= h, playing.allSatisfy({ $0.lowKey == l && $0.highKey == h }), text.value("KeyRange", "enabled") == "true",
+               let low = text.value("KeyLow", "value"), let high = text.value("KeyHigh", "value"), [low, high] != ["\(l)", "\(h)"] {
+                guard TrackData.lowKeys.contains(l), TrackData.highKeys.contains(h) else { out.problems.append(TrackData.farKeys(t, id)); return }
+                made = text
+                if made.set("KeyLow", "value", "\(l)"), made.set("KeyHigh", "value", "\(h)") { keys = [l, h]; text = made; change("\(id.title), \(t.title) key range") }
+            }
+            if ntt != nil || keys != nil { fits.append((id, t.rawValue, ntt, keys)) }
+        }
+
+        /// Whether strumming can be written: nothing but commands and controllers that this chord variation had before, only at other times.
+        private func strumming(_ d: TrackData, _ o: TrackData) -> Bool {
+            let had = Set(o.notes.map { [$0.key, $0.velocity] }), controls = o.controls.map(\.kind)
+            func isKnown(_ e: MIDIEvent) -> Bool {
+                guard case let .channel(s, a, b) = e.kind else { return false }
+                // Letting go of a pedal or bend that the track uses is no new command.
+                return controls.contains(e.kind) || Self.kind(e).map { k in (k == [0xB0, 64] && b == 0 || s & 0xF0 == 0xE0 && a == 0 && b == 64) && o.controls.contains { Self.kind($0) == k } } ?? false
+            }
+            return !o.notes.isEmpty && d.source == o.source && d.notes.allSatisfy { had.contains([$0.key, $0.velocity]) } && d.controls.allSatisfy(isKnown)
+        }
+
+        /// The Chord Table a section is to have: the one set here, or else the file's. Nil if it can't be saved.
+        private mutating func table(_ id: PartID, _ live: [ChordVariation?], _ there: [Int]) -> [Int]? {
+            guard var want = new.chordTables?[id], want != there, live.contains(where: { $0?.isEmpty == false }) else { return there }
+            // An older bank's table stops before the last two chords.
+            if want.count < KorgTree.chordNames.count { want += there.count == KorgTree.chordNames.count ? there[want.count...] : [Int](repeating: want[0], count: KorgTree.chordNames.count - want.count)[...] }
+            // Without a table, chord variation 1 plays every chord.
+            if want == there || there.isEmpty && Set(want) == [1] { return there }
+            let silent = Set(want).filter { n in !live.indices.contains(n - 1) || live[n - 1]?.isEmpty != false }.sorted()
+            if !silent.isEmpty { out.problems.append("The Chord Table of \(id.title) gives chords to chord variation\(silent.count == 1 ? "" : "s") \(silent.map(String.init).joined(separator: ", ")), which \(silent.count == 1 ? "has" : "have") no notes. Choose another one for them."); return nil }
+            tables[id] = want
+            return want
         }
 
         private mutating func source(_ s: SourceChord?, _ k: Int, _ place: String, _ part: PartID, _ i: Int, _ text: inout KorgStageText) {
@@ -389,12 +452,13 @@ public enum KorgStageWriter {
             if !t.isDrums { for k in played { source(want[k].source, k, "\(PartID(id.element, id.number, k + 1).name), \(t.title)", PartID(id.element, id.number, k + 1), t.rawValue, &text) } }
             // In a section that was there the chords go where they go now. In a new one, where the screen says.
             if text.table != nil {
-                let there = reading.sections[id]?.table ?? [], first = (live.firstIndex { $0?.isEmpty == false } ?? 0) + 1
+                let there = tables[id] ?? reading.sections[id]?.table ?? [], first = (live.firstIndex { $0?.isEmpty == false } ?? 0) + 1
                 for (n, chord) in KorgTree.chordNames.enumerated() {
                     let cv = there.indices.contains(n) ? there[n] : (live.firstIndex { $0?.isEmpty == false && $0!.chords.contains(KorgSet.chordTypes[n]) }).map { $0 + 1 } ?? first
                     text.set(chord, "cv", "\(cv)")
                 }
             }
+            if !isGuitar { transpose(id, t, want, &text) }
             if from.element != id.element {
                 // Variations repeat and the others do not, in all files seen.
                 let turns = id.element == .variation ? "-1" : "0"
@@ -405,7 +469,7 @@ public enum KorgStageWriter {
             }
             sounds(id, t, live.indices.map { PartID(id.element, id.number, $0 + 1) }, live, want, want.map { _ in TrackData() }, &c)
             node.children[midi].bytes = c.bytes; node.children[about].bytes = text.bytes
-            out.notes.append("\(t.title) is new in \(id.title). Its other settings, such as the NTT and the key range, are those it has in \(from.title).")
+            out.notes.append("\(t.title) is new in \(id.title). Its other settings are those it has in \(from.title).")
             return node
         }
 
@@ -427,6 +491,7 @@ public enum KorgStageWriter {
             let parts = (1...id.element.chordVariations).map { PartID(id.element, id.number, $0) }, live = parts.map { p in new.parts[p].flatMap { $0.isEmpty ? nil : $0 } }, all = live.compactMap { $0 }, shape = all[0]
             guard all.allSatisfy({ ($0.beats, $0.beatUnit) == (shape.beats, shape.beatUnit) }) else { out.problems.append("Give all chord variations of \(id.title) the same time signature, because a .STG file has one for the whole section."); return }
             for (k, p) in parts.enumerated() { if let cv = live[k] { expected[p] = cv } }
+            guard table(id, live, []) != nil else { return }
             let played = StyleTrack.allCases.filter { t in all.contains { !$0.tracks[t.rawValue].notes.isEmpty || !$0.tracks[t.rawValue].controls.isEmpty } }
             guard let from = played.compactMap({ t in model(t, id, live.map { $0?.tracks[t.rawValue] ?? TrackData() }, shape, like: nil) }).first, var made = scene(from),
                   let about = made.child("SceneDescription.xml")?.bytes, let mine = KorgStageWriter.scenes.first(where: { $0.id == id }) else {
@@ -508,11 +573,12 @@ public enum KorgStageWriter {
                 out.notes.append("\(n) controller\(n == 1 ? "" : "s") of the original in patterns without notes, which \(n == 1 ? "was" : "were") not shown here, \(n == 1 ? "is" : "are") replaced by what you see: \(hidden.keys.sorted().joined(separator: "; ")).")
             }
             say(untabled) { "The file has no Chord Table this app can read for these tracks, so the keyboard may play their chord variation 1 on every chord and never these edits: \($0)." }
+            say(restrummed) { "The strumming was moved, cut or repeated on the Guitar Mode track of \($0). It has only commands that were there before, but whether the keyboard's guitar plays them well in their new places can only be heard there." }
             say(leftOut) { "Controllers that Pa5X styles do not use were left out of \($0)." }
             say(keptSource) { "The original key and chord stays on \($0), where none is chosen here." }
             say(keptSound) { "Not saved is the sound, volume or expression of \($0), because the track has no pattern there or a number is missing here." }
-            say(unheard) { "These are empty now, and some chords still choose them, so the keyboard is silent on those chords: \($0). Change the Chord Table there if that is not wanted." }
-            say(fresh.map(\.name)) { "New: \($0). On the keyboard, choose the chords that play them in the Chord Table, or they may stay silent." }
+            say(unheard) { "These are empty now, and some chords still choose them, so the keyboard is silent on those chords: \($0). Change the Chord Table if that is not wanted." }
+            say(fresh.map(\.name)) { "New: \($0). Choose the chords that play them in the Chord Table, or they may stay silent." }
             say(progressions.map(\.title)) { "The chord progression in the Chords track of \($0) stays as it was. Check that it still fits." }
             if newSounds { out.notes.append("Effects that the original adds to a track's sound stay as they were, also under a new sound.") }
             if expected.values.contains(where: { $0.tracks.contains { !$0.notes.isEmpty && $0.usesUserSound } }) { out.notes.append("Some tracks play sounds that a user loaded. Those sounds are not in this file. They must be in the same places on the keyboard, or other sounds are heard.") }

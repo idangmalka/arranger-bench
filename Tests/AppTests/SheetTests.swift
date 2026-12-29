@@ -147,6 +147,9 @@ import XCTest
         d.isGuitar = true; d.ntt = 3; d.lowKey = 22; d.highKey = 116; d.unknownSettings = true
         // The least the editor has at 1000 points with the checklist open, without its margins.
         XCTAssertLessThanOrEqual(host(TrackSettings(track: .acc1, data: d)).fittingSize.width, 580 - 24)
+        // Without strumming there is a button to change them, which needs room too.
+        var plain = d; plain.isGuitar = false
+        XCTAssertLessThanOrEqual(host(TrackSettings(track: .acc1, data: plain).environmentObject(AppModel())).fittingSize.width, 580 - 24)
         XCTAssertEqual(MixerView.explained(d).map(\.text), ["Guitar track", "NTT Parallel/No Transpose", "key range A#0 to G#8", "unknown settings"])
         XCTAssertEqual(MixerView.fits(MixerView.settings(d)), ["Guitar track, Parallel/No Transpose, A#0 to G#8, unknown settings", "Guitar track + 3 more", "4 settings"])
         XCTAssertEqual(MixerView.fits([]), [""]); XCTAssertEqual(MixerView.fits(["Parallel/Fifth"]).first, "Parallel/Fifth")

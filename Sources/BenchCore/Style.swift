@@ -145,9 +145,13 @@ public struct ChordVariation: Equatable, Sendable, Codable {
         }
     }
 
+    /// By time. Events of one tick keep their order.
+    static func inOrder(_ controls: [MIDIEvent]) -> [MIDIEvent] { controls.enumerated().sorted { ($0.element.tick, $0.offset) < ($1.element.tick, $1.offset) }.map(\.element) }
+
     static func clip(_ controls: [MIDIEvent], _ end: Int) -> [MIDIEvent] {
         var pedal = false, bent = false, release: [MIDIEvent] = [], sawPedal = false, sawBend = false
-        for e in controls {
+        // An event that was added or moved in the list can stand anywhere in it.
+        for e in inOrder(controls) {
             guard case let .channel(st, a, b) = e.kind else { continue }
             if st & 0xF0 == 0xB0, a == 64 {
                 if e.tick < end { pedal = b >= 64 } else if pedal, !sawPedal { sawPedal = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 64, d2: 0))) }
@@ -185,6 +189,8 @@ public struct Style: Equatable, Sendable, Codable {
     }
     public static let noTempoNote = "The file's tempo could not be read, so 120 BPM is used here. Type the real tempo to hear it at the right speed."
     public var parts: [PartID: ChordVariation] = [:]
+    /// Chord Tables that were set here, by section, see `setChordTable`. All others stay as the file has them.
+    public var chordTables: [PartID: [Int]]?
     public init(name: String) { self.name = name }
 
     /// A new style: every element present, empty, with General MIDI sounds chosen.

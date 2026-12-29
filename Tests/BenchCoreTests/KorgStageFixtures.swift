@@ -62,7 +62,9 @@ enum Stage {
     static func clipText(_ type: String, loops: Bool, sources: [(Int, String, String)] = [], table: ((Int) -> Int)? = nil) -> Node {
         var x = ["<CLIP type=\"PadClip\" version=\"0\" release=\"4\">", "  <RESOURCE name=\"Main.mid\"/>", "  <PARAMS>", "    <Sync start=\"\(loops ? 4 : 1)\" startrec=\"4\" sync=\"\(loops ? 2 : 3)\"/>",
                  "    <Loop number=\"\(loops ? -1 : 0)\" length=\"\(loops ? -1 : 0)\"/>", "    <Pattern type=\"\(type)\"/>", "    <Mystery a=\"&lt;1&gt;\" b='2'/>"]
-        if type != "Drum" { x += ["    <KeyLow value=\"0\"/>", "    <NTT value=\"3\"/>"] }
+        // The same number of sources gives the same settings, so that tracks differ and a style stays the same.
+        let kind = sources.reduce(0) { $0 + $1.0 } % 4
+        if type != "Drum" { x += ["    <KeyRange enabled=\"true\"/>", "    <KeyLow value=\"\([0, 21, 21, 36][kind])\"/>", "    <KeyHigh value=\"\([127, 108, 80, 96][kind])\"/>", "    <NTT value=\"\([3, 1, 0, 0][kind])\"/>", "    <NTR value=\"\(kind == 3 && type == "Accompaniment" ? 1 : 0)\"/>"] }
         x += sources.isEmpty ? ["    <ORIGINAL_CHORD/>"] : ["    <ORIGINAL_CHORD>"] + sources.map { "      <CV\($0.0) root=\"\($0.1)\" chord=\"\($0.2)\"/>" } + ["    </ORIGINAL_CHORD>"]
         if let table { x += ["    <CHORD_TABLE>"] + KorgTree.chordNames.enumerated().map { "      <\($1) cv=\"\(table($0))\"/>" } + ["    </CHORD_TABLE>"] }
         return text("ClipDescription.xml", x + ["  </PARAMS>", "</CLIP>"])

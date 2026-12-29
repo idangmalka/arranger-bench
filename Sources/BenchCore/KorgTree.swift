@@ -330,6 +330,10 @@ public struct KorgTree {
             setUp(&out.empty.tracks[i])
             for k in 0..<limit { setUp(&cvs[k].tracks[i]) }
             let type = text.first { $0.name == "Pattern" }?.attributes["type"]?.lowercased()
+            // The type of the table is one tag and its number another. As in a bank, 32 stands for the Fixed type.
+            func number(_ tag: String) -> Int? { let all = text.filter { $0.name == tag }; return all.count == 1 ? all[0].attributes["value"].flatMap(Int.init) : nil }
+            let ntt = number("NTT").flatMap { n in number("NTR").flatMap { (0...3).contains(n) && (0...1).contains($0) ? $0 * 32 + n : nil } }
+            let keys = number("KeyLow").flatMap { l in number("KeyHigh").flatMap { l >= 0 && l <= $0 && $0 < 128 && text.first { $0.name == "KeyRange" }?.attributes["enabled"] == "true" ? (l, $0) : nil } }
             let table = chordNames.compactMap { n in text.first { $0.name == n }?.attributes["cv"].flatMap(Int.init) }
             // Only the entries of a Chord Table have a "cv". A name or a number this app does not know makes the rest doubtful too.
             if hasNotes.contains(true), text.contains(where: { $0.attributes["cv"] != nil }) {
@@ -344,7 +348,7 @@ public struct KorgTree {
                 if hasNotes[k], !t.isDrums, let c = text.first(where: { $0.name == "CV\(k + 1)" })?.attributes {
                     if let root = root(c["root"]), let type = chord(c["chord"]) { cvs[k].tracks[i].source = SourceChord(root: root, type: type) } else { out.unknownChord = true }
                 }
-                if !hasNotes[k] {} else if type == "guitar" { cvs[k].tracks[i].isGuitar = true } else if type == "drum", !t.isDrums { cvs[k].tracks[i].isDrumPattern = true }
+                if !hasNotes[k] {} else if type == "guitar" { cvs[k].tracks[i].isGuitar = true } else if type == "drum", !t.isDrums { cvs[k].tracks[i].isDrumPattern = true } else if !t.isDrums { cvs[k].tracks[i].ntt = ntt; cvs[k].tracks[i].lowKey = keys?.0; cvs[k].tracks[i].highKey = keys?.1 }
                 var open: [UInt8: NoteQueue] = [:]
                 for e in music.events {
                     guard case let .channel(st, a, b) = e.kind else { continue }

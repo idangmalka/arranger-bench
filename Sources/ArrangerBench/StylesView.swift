@@ -13,10 +13,12 @@ struct StylesView: View {
             VStack(spacing: 0) {
                 transport
                 Divider()
+                // Also over an empty place, because taking a chord variation away can be what a file can't hold.
+                SaveWarning()
                 if model.cv != nil {
                     MixerView(soundName: soundName)
                     Divider()
-                    PianoRoll()
+                    TrackNotes()
                 } else {
                     ContentUnavailableView {
                         Label("\(model.part.title), chord variation \(model.part.cv) is empty", systemImage: "pianokeys")
@@ -124,13 +126,17 @@ extension AppModel {
     func createPart() {
         editStyle("Create Section") { s in
             // A new chord variation starts as a copy of the first one, which is usually what gets varied.
-            s.parts[part] = s.parts[PartID(part.element, part.number)] ?? Style.template().parts[PartID(part.element, part.number)]!
+            var first = s.parts[PartID(part.element, part.number)] ?? Style.template().parts[PartID(part.element, part.number)]!
+            // Its chords stay with the first one until the Chord Table gives it some.
+            if part.cv > 1 { first.chords = []; first.neverChosen = nil }
+            s.parts[part] = first
         }
     }
     func copyPart(to dest: PartID) {
         commitEdits()
         guard let c = cv else { return }
-        editStyle("Copy Section") { $0.parts[dest] = c }
+        // An empty one only sets a length and a time signature.
+        if c.isEmpty { editStyle("Copy Section") { $0.parts[dest] = c } } else { guard take(StyleCopy(.variation, from: part, to: dest), from: nil) else { return } }
         select(dest)
     }
     /// Changes the notes of the current track, here or in every section.
@@ -197,6 +203,7 @@ private struct PartList: View {
                         }
                     }
                 }.disabled(model.cv == nil)
+                Menu("Edit Section") { StyleJobItems(model: model) }.help("Copy from another style, change bars, and choose which chords play each variation")
                 Button("Delete This Variation") { model.editStyle("Delete Section") { $0.parts[model.part] = nil } }.disabled(model.cv == nil)
             }.controlSize(.small).padding(10).frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -346,6 +353,7 @@ struct MixerView: View {
 
 /// The settings of one track in full, because the mixer's column has room for little.
 struct TrackSettings: View {
+    @EnvironmentObject var model: AppModel
     let track: StyleTrack, data: TrackData
     /// Volume and Key/Chord are set by hand too. They have columns of their own.
     private static let none = "no Track Type, NTT or key range to set"
@@ -356,8 +364,9 @@ struct TrackSettings: View {
             if all.isEmpty { Text(Self.none) }
             ForEach(all, id: \.text) { i in Text(i.text + (i.text == all.last?.text ? "" : ",")).help(i.help) }
             if !all.isEmpty { Image(systemName: "info.circle").foregroundStyle(Color.quiet).help(all.map(\.help).joined(separator: "\n\n")) }
+            if !track.isDrums, !data.isGuitar, !data.isDrumPattern, !data.notes.isEmpty { Button("Change…") { model.styleJob = .track }.buttonStyle(.link).help("Change the NTT and the key range") }
         }.font(.caption).lineLimit(1).padding(.leading, 6).padding(.top, 4)
-            .accessibilityElement(children: .ignore).accessibilityLabel("Selected track, \(track.title): \(all.isEmpty ? "\(Self.none) on the keyboard" : all.map(\.text).joined(separator: ", "))").accessibilityHint(all.map(\.help).joined(separator: " "))
+            .accessibilityElement(children: .contain).accessibilityLabel("Selected track, \(track.title): \(all.isEmpty ? "\(Self.none) on the keyboard" : all.map(\.text).joined(separator: ", "))").accessibilityHint(all.map(\.help).joined(separator: " "))
     }
 }
 

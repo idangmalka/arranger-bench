@@ -81,6 +81,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var welcoming: Bool
     @Published var midiOn: Bool { didSet { defaults.set(!midiOn, forKey: "midiOff"); if !midiOn { for k in Array(pressed.keys) { midiNote(k, 0) } } } }
     @Published var export: ExportKind? { didSet { if export == nil, oldValue != nil { idleSoon() } } }
+    /// The open sheet for a job on the style, see `StyleJob`.
+    @Published var styleJob: StyleJob? { didSet { if styleJob == nil, oldValue != nil { idleSoon() } } }
     @Published var styleChoice: StyleChoice? { didSet { if styleChoice == nil, oldValue != nil { idleSoon() } } }
     /// Counts the styles shown, so the piano roll can go to the first notes of each.
     @Published private(set) var opened = 0
@@ -89,7 +91,7 @@ final class AppModel: ObservableObject {
     @Published var projectURL: URL?
     @Published private var undoStack: [Snapshot] = []
     @Published private var redoStack: [Snapshot] = []
-    @Published private var revision = 0 { didSet { copySoon() } }
+    @Published private(set) var revision = 0 { didSet { copySoon() } }
     @Published private var savedRevision = 0
     /// Applies text that is still being typed.
     var pendingEdit: (() -> Bool)?
@@ -162,10 +164,10 @@ final class AppModel: ObservableObject {
         if !waitingFiles.isEmpty { let u = waitingFiles; waitingFiles = []; open(u) }
     }
     /// Nothing is running, and nobody is choosing from the list of styles.
-    private var isIdle: Bool { !busy && styleChoice == nil && export == nil && !isAsking }
+    private var isIdle: Bool { !busy && styleChoice == nil && styleJob == nil && export == nil && !isAsking }
     var isAsking: Bool { asking > 0 }
     /// Files that Finder sends while a question or a file panel is up must not change what it is about.
-    private func whileAsking<T>(_ act: () -> T) -> T {
+    func whileAsking<T>(_ act: () -> T) -> T {
         asking += 1
         defer { asking -= 1; idleSoon() }
         return act()
@@ -311,6 +313,7 @@ final class AppModel: ObservableObject {
         let before = snapshot(name)
         var s = style
         change(&s)
+        s.syncChordTables()
         guard s != style else { return }
         style = s
         commit(before, merge: merge)
@@ -682,33 +685,7 @@ final class AppModel: ObservableObject {
     var firstTrack: StyleTrack { StyleTrack.allCases.first { !(cv?.tracks[$0.rawValue].notes.isEmpty ?? true) } ?? .drum }
 
     private func findStyles(_ f: Found, _ news: OpenReport) {
-        let pads = Set(f.korg.pads)
-        run("Reading styles…", total: f.styles.count, canStop: true) { job in
-            var entries: [StyleChoice.Entry] = [], problems: [String] = []
-            for u in f.styles where !job.isStopped {
-                do {
-                    let data = try Data(contentsOf: u), name = u.deletingPathExtension().lastPathComponent
-                    if data.prefix(4) == Data("MThd".utf8) || KorgTree.isTree(data) {
-                        entries.append(.init(url: u, index: nil, name: name, isPad: pads.contains(u)))
-                        // One style on its own also offers the Pads it brings along. In a whole set they would bury the styles.
-                        if f.styles.count == 1, let t = try? KorgTree(data) {
-                            let inside = t.pads(), silent = inside.filter { !$0.style.parts.isEmpty && !$0.style.hasNotes }.map { "“\($0.style.name)”" }
-                            entries += inside.enumerated().filter { $0.element.style.hasNotes }.map { .init(url: u, index: $0.offset, name: $0.element.style.name, isPad: true) }
-                            for p in inside where p.style.parts.isEmpty { problems.append("Pad “\(p.style.name)”: \(p.notes.first ?? "This pad could not be read.")") }
-                            if !silent.isEmpty { problems.append("\(silent.count) pad\(silent.count == 1 ? " has" : "s have") no notes: \(silent.joined(separator: ", ")).") }
-                        }
-                    } else if pads.contains(u) || u.pathExtension.lowercased() == "pad" {
-                        entries += try KorgSet.padNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element, isPad: true) }
-                    } else if !KorgSet.isContainer(data) {
-                        let isMIDI = ["mid", "midi", "kar"].contains(u.pathExtension.lowercased())
-                        throw FormatError("This is not a \(isMIDI ? "MIDI file" : "style this app can read"). Either it is damaged, or it is another kind of file with the same ending.")
-                    } else { entries += try KorgSet.styleNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element) } }
-                } catch { problems.append(error.naming(u)) }
-                job.step()
-            }
-            for i in entries.indices { entries[i].sounds = f.korg.sounds }
-            return (entries, problems)
-        } then: { [self] (r: (entries: [StyleChoice.Entry], problems: [String])) in
+        run("Reading styles…", total: f.styles.count, canStop: true) { Self.styleEntries(in: f, $0) } then: { [self] (r: (entries: [StyleChoice.Entry], problems: [String])) in
             var news = news
             news.failed += r.problems.count; news.problems += r.problems
             let set = f.korg.banks.isEmpty ? nil : f, hasSamples = !f.audio.isEmpty || !f.banks.isEmpty
@@ -719,35 +696,63 @@ final class AppModel: ObservableObject {
             if hasSamples { afterWork { let r = self.reports.first { $0.id == news.id } ?? news; self.openSamples(f, r.id, beside: r.style != nil || r.project != nil || set != nil && self.workspace == .library) } }
         }
     }
+    /// The styles and pads in some files, and what could not be read.
+    nonisolated static func styleEntries(in f: Found, _ job: Job) -> (entries: [StyleChoice.Entry], problems: [String]) {
+        let pads = Set(f.korg.pads)
+        var entries: [StyleChoice.Entry] = [], problems: [String] = []
+        for u in f.styles where !job.isStopped {
+            do {
+                let data = try Data(contentsOf: u), name = u.deletingPathExtension().lastPathComponent
+                if data.prefix(4) == Data("MThd".utf8) || KorgTree.isTree(data) {
+                    entries.append(.init(url: u, index: nil, name: name, isPad: pads.contains(u)))
+                    // One style on its own also offers the Pads it brings along. In a whole set they would bury the styles.
+                    if f.styles.count == 1, let t = try? KorgTree(data) {
+                        let inside = t.pads(), silent = inside.filter { !$0.style.parts.isEmpty && !$0.style.hasNotes }.map { "“\($0.style.name)”" }
+                        entries += inside.enumerated().filter { $0.element.style.hasNotes }.map { .init(url: u, index: $0.offset, name: $0.element.style.name, isPad: true) }
+                        for p in inside where p.style.parts.isEmpty { problems.append("Pad “\(p.style.name)”: \(p.notes.first ?? "This pad could not be read.")") }
+                        if !silent.isEmpty { problems.append("\(silent.count) pad\(silent.count == 1 ? " has" : "s have") no notes: \(silent.joined(separator: ", ")).") }
+                    }
+                } else if pads.contains(u) || u.pathExtension.lowercased() == "pad" {
+                    entries += try KorgSet.padNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element, isPad: true) }
+                } else if !KorgSet.isContainer(data) {
+                    let isMIDI = ["mid", "midi", "kar"].contains(u.pathExtension.lowercased())
+                    throw FormatError("This is not a \(isMIDI ? "MIDI file" : "style this app can read"). Either it is damaged, or it is another kind of file with the same ending.")
+                } else { entries += try KorgSet.styleNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element) } }
+            } catch { problems.append(error.naming(u)) }
+            job.step()
+        }
+        for i in entries.indices { entries[i].sounds = f.korg.sounds }
+        return (entries, problems)
+    }
     /// A project holds one style, so an edited one is offered for saving before another takes its place.
     func openStyle(_ e: StyleChoice.Entry, set: Found? = nil) {
         commitEdits()
         if style != keptStyle, style.hasNotes { whenSafe { ok in if ok { self.readStyle(e, set) } } } else { readStyle(e, set) }
     }
+    /// Reads one style or pad. A bank's own bytes and the names of its set's sounds come along.
+    nonisolated static func load(_ e: StyleChoice.Entry) throws -> (style: Style, notes: [String]) {
+        func read() throws -> (style: Style, notes: [String]) {
+            let data = try Data(contentsOf: e.url)
+            guard let i = e.index else {
+                if KorgTree.isTree(data) { return try KorgTree(data).style() }
+                let m = try Style.read(data, name: e.name)
+                return (m.style, m.notes)
+            }
+            let all = try KorgTree.isTree(data) ? KorgTree(data).pads() : e.isPad ? KorgSet.readPads(data) : KorgSet.readStyles(data)
+            guard all.indices.contains(i), !all[i].style.parts.isEmpty else {
+                throw FormatError(all.indices.contains(i) ? all[i].notes.first ?? "The style is damaged." : "The file changed on disk.")
+            }
+            var x = all[i]
+            // A bank that can't be written back can still be opened and edited.
+            if !e.isPad { x.style.korg = try? KorgStyleSource(bank: data, file: e.url.lastPathComponent, index: i) }
+            return x
+        }
+        var x = try read()
+        if !e.sounds.isEmpty { x.style.nameSounds(from: KorgSetIndex(soundBanks: e.sounds)) }
+        return x
+    }
     private func readStyle(_ e: StyleChoice.Entry, _ set: Found?) {
-        run("Opening “\(e.name)”…", canStop: true) { _ -> Result<(style: Style, notes: [String]), Error> in
-            func read() throws -> (style: Style, notes: [String]) {
-                let data = try Data(contentsOf: e.url)
-                guard let i = e.index else {
-                    if KorgTree.isTree(data) { return try KorgTree(data).style() }
-                    let m = try Style.read(data, name: e.name)
-                    return (m.style, m.notes)
-                }
-                let all = try KorgTree.isTree(data) ? KorgTree(data).pads() : e.isPad ? KorgSet.readPads(data) : KorgSet.readStyles(data)
-                guard all.indices.contains(i), !all[i].style.parts.isEmpty else {
-                    throw FormatError(all.indices.contains(i) ? all[i].notes.first ?? "The style is damaged." : "The file changed on disk.")
-                }
-                var x = all[i]
-                // A bank that can't be written back can still be opened and edited.
-                if !e.isPad { x.style.korg = try? KorgStyleSource(bank: data, file: e.url.lastPathComponent, index: i) }
-                return x
-            }
-            return Result {
-                var x = try read()
-                if !e.sounds.isEmpty { x.style.nameSounds(from: KorgSetIndex(soundBanks: e.sounds)) }
-                return x
-            }
-        } then: { [self] r in
+        run("Opening “\(e.name)”…", canStop: true) { _ in Result { try Self.load(e) } } then: { [self] r in
             switch r {
             case .success(let x):
                 var s = x.style

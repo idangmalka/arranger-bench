@@ -50,6 +50,11 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 
 - **Open** Korg `.STY` style banks, `.PAD` pads, Pa5X `.STG` styles with their pads, and whole `.SET` folders straight from the keyboard, MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles with their chord tables.
 - **Edit** all 15 sections in a piano roll, with up to six chord variations for each Variation and two for the rest.
+- **Copy** a section, a chord variation or a single track from another style or pad file, or within the style. The app says beforehand what can't come along.
+- **Insert, cut or duplicate bars** for all tracks of a section at once.
+- **Event list:** every note and controller of a track with its exact position and value, to read or to change. The list button beside the piano roll shows it.
+- **Chord Table, NTT and key range** can be changed, and go back into `.STY` and `.STG` files. The Mac's preview ignores the NTT and the key range.
+- **A warning while you edit**, not only at export, if a Korg style can no longer be saved in its own format.
 - **Record** from a MIDI keyboard over the loop, with metronome and quantize.
 - **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
 - **Sound names** come from the set's own `.PCG` files when you open the whole folder.
@@ -105,12 +110,12 @@ Korg styles often hit one key twice at the same moment. All hits are exported. T
 
 If the style came from a `.STY` bank, choose **Korg style bank** under Format in the export window. You get a new `.SET` folder with only that style. The original file is never changed.
 
-- **Saved:** notes, controllers, sounds, expression, bars, time signature, tempo, name, and the key and chord of a track.
-- **Kept as it was:** everything else, also what the app does not show, such as effects. That includes strumming on Guitar Mode tracks, the Chord Table, and the Track Type, NTT and key range of each track.
+- **Saved:** notes, controllers, sounds, expression, bars, time signature, tempo, name, the key and chord of a track, the Chord Table, and the NTT and key range of a track. For the NTT the app offers only values found in public Korg styles, and for the key range only limits between the lowest and the highest found there. The oldest kind of bank has no known place for the NTT, so there it stays.
+- **Kept as it was:** everything else, also what the app does not show, such as effects. That includes the Track Type of each track, and all settings of Guitar Mode tracks.
 - **Not saved:** mixer volumes. The app says so.
-- **Not copied:** strumming commands, when you copy a section to a place where the original has no Guitar Mode track. Tempo changes inside a section and the Chord Table are not copied either. The app names the places.
+- **Not copied:** strumming commands, when you copy a section to a place where the original has no Guitar Mode track. Tempo changes inside a section are not copied either. A whole section brings its Chord Table, a single chord variation does not. The app names the places.
 - **Not in the folder:** user sounds and samples that the style plays. They must already be on the keyboard.
-- **Refused, with the reason:** what the app can't do safely. For example, changed strumming commands, new notes on an empty Guitar Mode track, or a new length for a section with strumming. You can clear a Guitar Mode track, and then change the length too.
+- **Refused, with the reason:** what the app can't do safely. For example, strumming commands that a Guitar Mode track did not have before, new notes on an empty one, or a style larger than any seen. The commands a track has can be moved, repeated and cut, and so can the bars around them. Whether the keyboard's guitar then plays them well can only be heard there.
 
 | Keyboard | What Korg's manual says about loading such a folder |
 |---|---|
@@ -128,11 +133,11 @@ If the style came from a `.STY` bank, choose **Korg style bank** under Format in
 
 If the style came from a `.STG` file, choose Pa5X as the keyboard and **Pa5X style (.STG)** under Format in the export window. You get a new `.STG` file. The file you opened is never changed.
 
-- **Saved:** notes, controllers, sounds, volume, expression, bars, tempo, name, the key and chord of a track, and chord variations or sections you add, copy, clear or delete.
+- **Saved:** notes, controllers, sounds, volume, expression, bars, tempo, name, the key and chord of a track, the Chord Table, the NTT and key range of a track, and chord variations or sections you add, copy, clear or delete.
 - **Kept as it was:** everything else, also what the app does not show, such as effects, Keyboard Sets, pads and the chord progression of an intro or ending.
-- **Changed along with your edit:** each track has a Chord Table of its own. If two chord variations shared a pattern and you change one, the app gives it its own pattern and points the right chords to it. The export window lists it. Where tracks choose their patterns in different ways, an edit can also be heard on chords for which the app shows something else. The keyboard notes name those tracks and chords.
+- **Changed along with your edit:** each track has a Chord Table of its own. If you change the table of a section, all its tracks follow the new one. If two chord variations shared a pattern and you change one, the app gives it its own pattern and points the right chords to it. The export window lists it. Where tracks choose their patterns in different ways, an edit can also be heard on chords for which the app shows something else. The keyboard notes name those tracks and chords.
 - **Said, not done:** user sounds and samples are not in the file. If you delete a chord variation that some chords still choose, the keyboard is silent on those chords.
-- **Refused, with the reason:** another time signature, changed strumming on Guitar Mode tracks, RX noises, more than 32 bars, an original key with a sharp or flat that this file spells nowhere, and a new track or section when the style has nothing like it to show how one is stored.
+- **Refused, with the reason:** another time signature, strumming commands that a Guitar Mode track did not have before, RX noises, more than 32 bars, an original key with a sharp or flat that this file spells nowhere, and a new track or section when the style has nothing like it to show how one is stored.
 
 You can try the file without loading it: put it in an ordinary folder on a USB stick, touch the style's name on the keyboard, then **Drives**, and open it from there. Nothing in the memory changes until you choose **Save Style**.
 

@@ -8,7 +8,7 @@ import XCTest
         for _ in 0..<40 {
             let m = AppModel(); var seen: [([Multisample], Style)] = [(m.banks, m.style)]
             for i in 0..<150 {
-                switch Int.random(in: 0..<10) {
+                switch Int.random(in: 0..<14) {
                 case 0: m.editSamples("a") { _ = $0.add([smallZone("s\(i)", frames: 50)]) }
                 case 1: m.addMultisample(copy: Bool.random())
                 case 2: m.removeMultisample()
@@ -18,6 +18,10 @@ import XCTest
                 case 6: m.createPart()
                 case 7: m.editPart("n") { $0.tracks[2].notes.append(StyleNote(tick: i, length: 5, key: 40, velocity: 80)) }
                 case 8: if let z = m.current.zones.randomElement() { m.remove([z.id]) }
+                case 9: m.editStyle("b") { s in _ = s.apply(BarJob.allCases.randomElement()!, 0..<1, to: [m.part]) }
+                case 10: m.take(StyleCopy(StyleCopy.What.allCases.randomElement()!, from: m.part, to: PartID(.variation, Int.random(in: 1...4), Int.random(in: 1...6)), track: .bass), from: nil)
+                case 11: m.editStyle("c") { $0.setChordTable((0..<24).map { _ in Int.random(in: 1...6) }, for: m.part) }
+                case 12: m.editPart("e") { $0.tracks[2].add(.controller(11), value: i % 128, at: i, on: .bass) }
                 default: m.editSamples("x") { $0.autoMap() }
                 }
                 if seen.last!.0 != m.banks || seen.last!.1 != m.style { seen.append((m.banks, m.style)) }

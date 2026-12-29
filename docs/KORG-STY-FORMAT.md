@@ -286,13 +286,17 @@ What is written:
 - The element mask of version 5 follows the notes: a section that gets its first note is added, and one that loses its last is taken out. The mask of older versions, and the bit of any other section, stay.
 - A drum pattern has no key and chord, also on an accompaniment track. One that is chosen there is not saved, and the writer says so.
 - Notes of one key that overlap can end at other times, because the file does not say which end belongs to which note. The writer counts them and names the track.
-- Strumming commands stay as they are, or are cleared. A cleared guitar track becomes a guitar pattern without events, with its old key and chord: the 13 files hold 28 such patterns. Commands that were copied to a track
+- Strumming commands can get other times, be repeated or be left out, so bars can be inserted, cut and duplicated around them. Only commands and controllers that the track had in that chord variation are written, in one phrase, and only if all its phrases name the same chord. Patterns of 1 to 20 bars of 4/4 were seen, and a longer one is refused.
+  Some commands set the chord for those after them, and what that does in a new place is not known, so the writer says to listen. A cleared guitar track becomes a guitar pattern without events, with its old key and chord: the 13 files hold 28 such patterns. Commands that were copied to a track
   without a guitar pattern are left out, and the writer names the track. It also says so when a section around strumming is edited.
-- Track Type, NTT and key range stay as the bank has them. The writer names the tracks where the mixer shows something else, as after a copy.
+- A Chord Table that was set in the app is written entry by entry, for as many chords as the bank's table has. Each entry must name a chord variation with notes.
+- NTT and key range are written for bass and accompaniment tracks, for the whole section, where they are in the sound block (see above). Only NTT values that the 505 styles hold are taken: 0 to 3 on a bass, 0 to 3, 32 and 35 on an accompaniment. The lowest key can be 0 to 83 and the highest 33 to 127, the ends of what was seen on any track. Not every key between them was seen, and on a bass no lowest key above 36.
+  The sound block `02000008` has no known place for the NTT, so there it stays. Guitar Mode tracks and drum patterns keep theirs. That these bytes mean what the names say is inferred from the banks, not from a keyboard.
+- Track Type stays as the bank has it. The writer names the tracks where the mixer shows something else, as after a copy.
 - A new tempo changes one byte of the settings. A new name changes the table entry of the style, and that of the settings only if both held the same name. In 136 of the 505 styles they differ, and there the settings keep theirs. The older name inside the style stays, as it does in 98 of the real styles.
 - The bank holds the one style and its settings, at the place they had.
 
-What is refused, because nothing seen shows how to do it safely: a new length for a section with guitar phrases, changed commands or other notes on a guitar track, an edit to a track whose phrases were recorded in different chords, deleting a
+What is refused, because nothing seen shows how to do it safely: commands that were not on a guitar track before, or other notes on one, an edit to a track whose phrases were recorded in different chords, deleting a
 chord variation that the Chord Table picks, the last one of a section or any in a version before 5, sections that an older style has no room for, more than 32 bars, and a style larger than the largest of the 505. The writer also refuses a bank that it can't first reproduce byte for byte.
 
 **Checked** with the 505 styles and 74 more from 32 Pa600, Pa700 and Pa1000 files of KORG-Tools, some of them near-empty test styles. `KORG_BANKS=<folder>` runs the same test:
@@ -303,8 +307,8 @@ chord variation that the Chord Table picks, the last one of a section or any in 
 - korg-set-builder reads all 3,243: lengths, index, compression and its checksum, and 187,680 sound entries. It had to be told the number of the newer table, `05010018`, which it does not list. It read the tempo in the 1,271
   whose settings it knows. It does not read notes, so a separate Python reader did, and found the same 5.6 million notes as the app.
 
-A second reader, written in Python from this document and the bytes, is in `scripts/sty-check`. It chose 10,588 edits of 24 kinds in the 505 styles by itself. The app wrote 10,279 of them, and refused 309 with a reason.
-In the written ones every requested change was there and nothing else differed, but for what is listed above: 4,169 overlapping notes that swapped ends, each counted by the app, and 558 notes without length, on keys that were edited or copied, that now have 1 tick.
+A second reader, written in Python from this document and the bytes, is in `scripts/sty-check`. It chose 14,499 edits of 34 kinds in the 505 styles by itself, among them bars inserted, cut and duplicated, copies from other styles, Chord Tables, NTT and key ranges. The app wrote 14,144 of them, and refused 355 with a reason: 150 without a key and chord on a new track, 158 copies whose bars, kind of track or strumming do not fit, 16 with unknown strumming commands, and 31 that would make a style larger than any seen.
+In the written ones every requested change was there and nothing else differed, but for what is listed above: 4,065 overlapping notes that swapped ends, each counted by the app, and 2,412 notes without length, on keys that were edited or copied, that now have 1 tick.
 All 505 untouched styles kept their bytes. An earlier run had found faults in the element mask, the ends of bends and pedals, the key and chord of drum patterns and the ends of notes. Each has a test now.
 
 **Not proved:** that a keyboard takes such a file. In particular, whether it minds one phrase as long as the section, a changed style with the original's version history (field 6) and date (field 5), or a bank with one style.

@@ -48,7 +48,7 @@ enum DebugSnapshot {
                     }
                     await state(String(s), model); try? await Task.sleep(for: .seconds(0.8))
                     if NSApp.windows.contains(where: { $0.sheetParent != nil }) { await sheet(String(s)) } else { await shot(String(s)) }
-                    model.progress = nil; model.styleChoice = nil; model.export = nil; model.library.proposal = nil; await wait(0.6)
+                    model.progress = nil; model.styleChoice = nil; model.export = nil; model.styleJob = nil; model.library.proposal = nil; await wait(0.6)
                 }
                 exit(0)
             }
@@ -151,6 +151,19 @@ enum DebugSnapshot {
         case "guitar":
             model.endWelcome(); model.workspace = .styles
             if let p = model.checks.first(where: { $0.kind == .guitar })?.places.first { model.select(p.part); if let t = p.track { model.track = t } }
+        case "event-list", "job-copy", "job-copy-track", "job-bars", "job-table", "job-track", "save-warning", "save-warning-empty":
+            // The jobs of the style editor, on the style that is open.
+            model.endWelcome(); model.workspace = .styles; model.select(model.style.exportedParts.first ?? model.part); model.track = .bass
+            switch name {
+            case "event-list":
+                UserDefaults.standard.setVolatileDomain([AppModel.playOnSelectKey: false, "showEvents": true], forName: UserDefaults.argumentDomain)
+            case "save-warning": model.editPart("t") { $0.bars = 40 }; try? await Task.sleep(for: .seconds(4))
+            case "save-warning-empty": model.editStyle("t") { $0.parts[model.part] = nil }; try? await Task.sleep(for: .seconds(4))
+            case "job-copy-track":
+                NSApp.windows.first { $0.isVisible }?.contentView = NSHostingView(rootView: StyleCopySheet(other: model.style, entries: ["Slow Waltz", "Pop Ballad"].enumerated().map { .init(url: URL(fileURLWithPath: "/STYLE/BANK01.STY"), index: $0, name: $1) }, what: .track).environmentObject(model))
+            default: model.styleJob = StyleJob(rawValue: String(name.dropFirst(4)))
+            }
+            try? await Task.sleep(for: .seconds(1))
         case "set-sounds":
             // The first style in the chooser that plays with the set's recordings. A snapshot makes no sound.
             guard let c = model.styleChoice else { break }
