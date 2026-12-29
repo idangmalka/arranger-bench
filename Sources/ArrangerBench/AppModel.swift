@@ -39,9 +39,18 @@ final class AppModel: ObservableObject {
     @Published private(set) var added = Set<UUID>()
     /// Words that hide the samples without them. Empty shows all.
     @Published var sampleFilter = ""
-    @Published var style = Style.template() { didSet { knownChecks = nil } }
+    @Published var style = Style.template() { didSet { knownChecks = nil; knownNotes = nil } }
     private var knownChecks: [StyleCheck]?
+    private var knownNotes: (keyboard: KeyboardModel, notes: [String])?
     /// What the style on screen says to check. Worked out once for each change, because many views ask.
+    /// What the export window will warn of for the chosen keyboard, without what the checklist says anyway.
+    var exportNotes: [String] {
+        guard !style.exportedParts.isEmpty else { return [] }
+        if let k = knownNotes, k.keyboard == keyboard { return k.notes }
+        let hasGuitar = checks.contains { $0.kind == .guitar }, n = style.exportNotes(for: keyboard).filter { !(hasGuitar && $0.contains(": Set the Track Type to Guitar")) }
+        knownNotes = (keyboard, n)
+        return n
+    }
     var checks: [StyleCheck] { if let c = knownChecks { return c }; let c = style.checks; knownChecks = c; return c }
     /// The track whose bank and program numbers are open.
     @Published var numbersFor: StyleTrack?
@@ -835,9 +844,10 @@ final class AppModel: ObservableObject {
             if !overflow.isEmpty { aside.append("\(before.isEmpty ? "" : "Your key map was left as it is. ")\(overflow.count) sample\(overflow.count == 1 ? "" : "s") found no free keys and went into “Added Samples”.") }
             let mystery = r.zones.filter { !$0.hasPitch }
             // The samples that began a multisample here, and became a kit because most of them have no pitch.
-            let fresh = before.isEmpty ? r.zones : overflow, kit = Multisample.isMostlyUnpitched(fresh) ? Set(fresh.map(\.id)) : []
+            let fresh = before.isEmpty ? r.zones : overflow, kit = Multisample.isKit(fresh) ? Set(fresh.map(\.id)) : []
             if !kit.isEmpty, fresh.contains(where: \.hasPitch) { lines.append(Self.kitLine(fresh)) }
             let loose = mystery.filter { !kit.contains($0.id) }
+            tellAboutTakes(of: r.zones, &lines, &aside)
             if !loose.isEmpty, mystery.count < r.zones.count { lines.append(Self.unpitchedLine(loose, in: current)) }
             let doubtful = r.zones.filter { $0.detected?.isUncertain == true && !$0.rootFromFile && !kit.contains($0.id) }
             if !doubtful.isEmpty { lines.append("Check the root by ear for \(Self.names(doubtful, in: current)). The pitch was hard to read.") }
@@ -849,6 +859,7 @@ final class AppModel: ObservableObject {
             // Reasons that are already there came first, but a reader looks for what is wrong with these files.
             news.problems = lines + news.problems; news.aside += aside
             if beside, !none, news.action == nil || news.style != nil && news.action?.title == "Show Checklist" { news.action = .init(title: "Show Samples") { [weak self] in self?.workspace = .samples } }
+            if news.action == nil, !crowded(r.zones).isEmpty { news.action = .init(title: "Make Velocity Layers") { [weak self] in self?.layerByLoudness() } }
             guard !news.problems.isEmpty || !news.aside.isEmpty || beside else { return keep(news) }
             tell(news)
         }
@@ -864,11 +875,23 @@ final class AppModel: ObservableObject {
             b.insert(m, at: at + i); i += 1
         }
     }
+    /// Of these samples, the roots they share with others although only one can lie on that key.
+    private func crowded(_ zones: [Zone]) -> [Int] { let new = Set(zones.map(\.id)); return current.crowdedRoots.filter { r in current.zones.contains { $0.root == r && new.contains($0.id) } } }
+    /// Several recordings of one note: layers if their names say how hard they were played, and otherwise a warning.
+    private func tellAboutTakes(of zones: [Zone], _ lines: inout [String], _ aside: inout [String]) {
+        let new = Set(zones.map(\.id)), mine = current.zones.filter { new.contains($0.id) }
+        let made = Multisample.takes(mine, drums: true).filter { g in g.allSatisfy { $0.low == g[0].low } && zip(g, g.dropFirst()).allSatisfy { $0.velHigh < $1.velLow } }.count
+        if made > 0 { aside.append("By their names, \(made == 1 ? "one note has" : "\(made) notes have") soft and loud recordings. They became velocity layers.") }
+        let r = crowded(zones)
+        guard !r.isEmpty else { return }
+        lines.append("\(r.count == 1 ? "\(noteName(r[0])) has" : "\(r.count) notes have") more than one recording: \(r.prefix(8).map { k in "\(noteName(k)) (\(current.zones.count { $0.root == k }))" }.joined(separator: ", "))\(r.count > 8 ? " and \(r.count - 8) more" : ""). Only one can lie on its own key, so the others are on keys beside it and sound wrong there. If they are soft and loud recordings, make velocity layers of them.")
+    }
     /// For a mixed batch in which most samples have no pitch.
     static func kitLine(_ zones: [Zone]) -> String {
         // A kick or a tom can seem to have a pitch, so only the sure ones are named.
         let pitched = zones.filter { $0.rootFromFile || $0.detected?.isUncertain == false }, one = pitched.count == 1
-        let what = "Most of these \(zones.count) samples have no clear pitch, so all were laid out as a drum kit: one key each from C2, each at its own pitch."
+        let what = "Most of these \(zones.count) samples have no clear pitch, so all were laid out as a drum kit: each at its own pitch on a key of its own."
+        if Multisample.isNamedAsKit(zones), !Multisample.isMostlyUnpitched(zones) { return "By their names these are drums, so they were laid out as a drum kit: each at its own pitch, on the key a General MIDI kit has it on. To play them as notes, choose Map > Auto Map by Root Key." }
         return pitched.isEmpty ? what : what + " \(names(pitched)) \(one ? "has" : "have") a pitch. To play \(one ? "it" : "them") as notes, open \(one ? "it" : "them") in a multisample of \(one ? "its" : "their") own."
     }
     static func unpitchedLine(_ zones: [Zone], in made: Multisample) -> String {
@@ -1324,8 +1347,11 @@ final class AppModel: ObservableObject {
         editBanks("Add from Library") { $0 = b }
         bank = at; selectFirst(of: zones); workspace = .samples
         let mystery = maps != nil || request.place == .newDrumKit ? [] : zones.filter { !$0.hasPitch }
-        if !mystery.isEmpty, mystery.count < zones.count { lines.append(Multisample.isMostlyUnpitched(zones) && (request.place != .currentMultisample || current.zones.count == zones.count) ? Self.kitLine(zones) : Self.unpitchedLine(mystery, in: current)) }
-        if !lines.isEmpty { announce("Added \(many(zones.count, "recording"))", lines, warning: true) }
+        if !mystery.isEmpty, mystery.count < zones.count { lines.append(Multisample.isKit(zones) && (request.place != .currentMultisample || current.zones.count == zones.count) ? Self.kitLine(zones) : Self.unpitchedLine(mystery, in: current)) }
+        var aside: [String] = []
+        if maps == nil { tellAboutTakes(of: zones, &lines, &aside) }
+        let offer = maps == nil && !crowded(zones).isEmpty ? Notice.Action(title: "Make Velocity Layers") { [weak self] in self?.layerByLoudness() } : nil
+        if !lines.isEmpty { announce("Added \(many(zones.count, "recording"))", lines + aside, warning: true, action: offer) } else if !aside.isEmpty { announce("Added \(many(zones.count, "recording"))", aside, warning: false) }
     }
 
     // MARK: News

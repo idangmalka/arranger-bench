@@ -287,6 +287,7 @@ public extension Multisample {
     /// Gives samples without a pitch one key each, as far from the pitched ones as possible, and maps the rest by root.
     /// Returns those for which no key was left. The outer notes keep at least half an octave beyond their root.
     mutating func mapPitched() -> [Zone] {
+        layerByName()
         let roots = zones.filter(\.hasPitch).map(\.root), noises = zones.filter { !$0.hasPitch }
         guard let first = roots.min(), let last = roots.max(), !noises.isEmpty else { autoMap(); return [] }
         let above = max(0, 127 - last - 6), below = max(0, first - 6), n = noises.count
@@ -336,9 +337,9 @@ public extension Multisample {
         let pitched = new.filter(\.hasPitch)
         if zones.isEmpty {
             zones = new
-            return Self.isMostlyUnpitched(new) ? mapDrums() : mapPitched()
+            return Self.isKit(new) ? mapDrums() : mapPitched()
         }
-        if pitched.count == new.count, isAutoMapped { zones += new; autoMap(); return [] }
+        if pitched.count == new.count, isAutoMapped { zones += new; layerByName(); autoMap(); return [] }
         var free = Set(0...127)
         for z in zones { free.subtract(z.low...max(z.low, z.high)) }
         var left: [Zone] = []
@@ -347,7 +348,7 @@ public extension Multisample {
             if hasPitch, free.contains(z.root) {
                 while z.low < z.root, !Set(z.low...z.root).isSubset(of: free) { z.low += 1 }
                 while z.high > z.root, !Set(z.root...z.high).isSubset(of: free) { z.high -= 1 }
-            } else if !hasPitch, let k = (36...127).first(where: free.contains) ?? (0..<36).last(where: free.contains) {
+            } else if !hasPitch, let k = SampleNames.drumKeys(z.name).first(where: free.contains) ?? (36...127).first(where: free.contains) ?? (0..<36).last(where: free.contains) {
                 z.low = k; z.high = k; z.root = k
             } else { left.append(z); continue }
             free.subtract(z.low...z.high)
@@ -356,14 +357,30 @@ public extension Multisample {
         return left
     }
 
-    /// Drum mode: one sample per key, from C2 up and then down from B1, each at its original pitch.
+    /// Drum mode: every sample at its original pitch on a key of its own. One whose name says which drum it is goes to that drum's key in a
+    /// General MIDI kit, if that is free. The others follow from C2 up and then down from B1. Soft and loud hits of one drum, by their names, share its key.
     /// Takes out and returns the samples for which no key was left.
     @discardableResult
-    mutating func mapDrums() -> [Zone] {
-        let keys = Array(36...127) + (0..<36).reversed()
-        let left = Array(zones.dropFirst(keys.count))
-        zones = Array(zones.prefix(keys.count))
-        for (i, k) in zip(zones.indices, keys) { zones[i].low = k; zones[i].high = k; zones[i].root = k; zones[i].tune = 0 }
+    mutating func mapDrums(byName: Bool = true) -> [Zone] {
+        if byName { layerByName(drums: true) }
+        // The zone whose key each one takes: its own, or for a harder hit that of the softest one.
+        var lead = Array(zones.indices)
+        // Only hits that never sound together can share a key.
+        for g in byName ? Self.takePlaces(zones, drums: true) : [] where zip(g, g.dropFirst()).allSatisfy({ zones[$0].velHigh < zones[$1].velLow }) { for i in g { lead[i] = g[0] } }
+        var free = Array(36...127) + (0..<36).reversed(), keys = [Int?](repeating: nil, count: zones.count)
+        func place(_ i: Int, _ wished: [Int]?) {
+            guard keys[lead[i]] == nil, let k = wished == nil ? free.first : wished!.first(where: free.contains) else { return }
+            keys[lead[i]] = k; free.removeAll { $0 == k }
+        }
+        if byName { for i in zones.indices { place(i, SampleNames.drumKeys(zones[i].name)) } }
+        for i in zones.indices { place(i, nil) }
+        var left: [Zone] = [], kept: [Zone] = []
+        for (i, var z) in zones.enumerated() {
+            guard let k = keys[lead[i]] else { left.append(z); continue }
+            z.low = k; z.high = k; z.root = k; z.tune = 0
+            kept.append(z)
+        }
+        zones = kept
         return left
     }
 

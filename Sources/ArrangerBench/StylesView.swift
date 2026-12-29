@@ -82,8 +82,8 @@ struct StylesView: View {
                 }
                 Spacer(minLength: 0)
                 Toggle(isOn: $showsChecklist) {
-                    HStack(spacing: 4) { Image(systemName: "checklist"); Text("Checklist"); if !model.checks.isEmpty { Text("\(model.checks.count)").monospacedDigit().foregroundStyle(.secondary) } }
-                }.toggleStyle(.button).fixedSize().help("What to set on the keyboard, and what differs from the original").accessibilityLabel("Checklist, \(model.checks.count) entries")
+                    HStack(spacing: 4) { Image(systemName: "checklist"); Text("Checklist"); if model.checks.count + model.exportNotes.count > 0 { Text("\(model.checks.count + model.exportNotes.count)").monospacedDigit().foregroundStyle(.secondary) } }
+                }.toggleStyle(.button).fixedSize().help("What to set on the keyboard, and what differs from the original").accessibilityLabel("Checklist, \(model.checks.count + model.exportNotes.count) entries")
             }
         }.padding(10)
     }

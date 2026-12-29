@@ -9,7 +9,7 @@ struct ChecklistPanel: View {
     @State var open = Set<StyleCheck.Kind>()
 
     var body: some View {
-        let checks = model.checks, notes = model.style.fileNotes ?? []
+        let checks = model.checks, notes = model.style.fileNotes ?? [], export = SheetNote.list(model.exportNotes)
         VStack(spacing: 0) {
             HStack {
                 Text("Checklist").font(.headline)
@@ -24,7 +24,8 @@ struct ChecklistPanel: View {
                         if !here.isEmpty { group(g.rawValue) { ForEach(here) { entry($0) } } }
                     }
                     if !notes.isEmpty { group("From the original file") { ForEach(notes, id: \.self) { Text($0).font(.callout).fixedSize(horizontal: false, vertical: true) } } }
-                    if checks.isEmpty, notes.isEmpty { Text("Nothing to check. The export steps say how to bring the style to your keyboard.").foregroundStyle(.secondary) }
+                    if !export.isEmpty { group("When you export for the \(model.keyboard.rawValue)") { ForEach(export) { NoteLine($0).font(.callout) } } }
+                    if checks.isEmpty, notes.isEmpty, export.isEmpty { Text(model.style.exportedParts.isEmpty ? "The style has no notes yet." : "Nothing to check. The export steps say how to bring the style to your keyboard.").foregroundStyle(.secondary) }
                     if !checks.isEmpty { Text("Saved as a text file when you export the whole style.").font(.caption).foregroundStyle(.secondary) }
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
             }

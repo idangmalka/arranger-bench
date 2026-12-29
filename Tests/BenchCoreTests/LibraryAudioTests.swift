@@ -54,7 +54,7 @@ final class LibraryAudioTests: XCTestCase {
     /// Seeds were tried until each kind of answer was there.
     private static func burst(_ seed: Int, _ frames: Int = 2400, silence: Bool = false) -> [Double] { var g = FakeKorg.Random(seed); return FakeKorg.burst(&g, frames: frames, silence: false) + [Double](repeating: 0, count: silence ? 1200 : 0) }
     /// The first answer is wrong and the second one right.
-    private static let unsure = burst(23)
+    private static let unsure = burst(14)
     private static let sure = burst(36)
 
     func testDecodesAndRemembers() async throws {
@@ -169,7 +169,8 @@ final class LibraryAudioTests: XCTestCase {
     func testOneCompressedSideHelpsTheOther() async throws {
         // Two sides alike, both compressed. Silence at its end proves the right one of the first pair. In the second one it is right but unsure.
         func like(_ seed: Int, _ hiss: Double, _ frames: Int) -> [Double] { var g = FakeKorg.Random(seed); return Self.unsure.prefix(frames).map { ($0 * 0.8 + hiss * (g.next() - 0.5)).rounded() } }
-        let x = Self.unsure, l = try await library([[S(name: "Hit L", codes: FakeKorg.encode(x)), S(name: "Hit R", codes: FakeKorg.encode(like(23, 1500, 2200) + [Double](repeating: 0, count: 1500))), S(name: "Hit too R", codes: FakeKorg.encode(like(23, 1500, 2200)))]])
+        let x = Self.unsure, too = like(5, 1500, 2200)
+        let l = try await library([[S(name: "Hit L", codes: FakeKorg.encode(x)), S(name: "Hit R", codes: FakeKorg.encode(like(23, 1500, 2200) + [Double](repeating: 0, count: 1500))), S(name: "Hit too R", codes: FakeKorg.encode(too))]])
         let all = audio(l), alone = try await all.clip(recording(l, 0)), other = try await all.clip(recording(l, 1)), pair = recording(l, 0, 1), both = try await all.clip(pair)
         XCTAssertEqual(alone.certainty, .check); XCTAssertEqual(other.certainty, .proved); XCTAssertLessThan(FakeKorg.quality(x, alone.zone.channels[0]), 20)
         XCTAssertGreaterThan(FakeKorg.quality(x, both.zone.channels[0]), 20); XCTAssertEqual(both.certainty, .check, "It keeps the mark")
@@ -178,7 +179,7 @@ final class LibraryAudioTests: XCTestCase {
         // A side chosen by ear is sure enough to help. One that was kept without listening is not, and nor is one that nobody has kept.
         let second = recording(l, 0, 2), right = recording(l, 2)
         let before = try await all.clip(right)
-        XCTAssertEqual(before.certainty, .check); XCTAssertGreaterThan(FakeKorg.quality(like(23, 1500, 2200), before.zone.channels[0]), 20)
+        XCTAssertEqual(before.certainty, .check); XCTAssertGreaterThan(FakeKorg.quality(too, before.zone.channels[0]), 20)
         for (keep, helps) in [(nil, false), (false, false), (true, true)] as [(Bool?, Bool)] {
             let all = audio(l)
             if let keep { _ = await all.accept([right], byEar: keep) }

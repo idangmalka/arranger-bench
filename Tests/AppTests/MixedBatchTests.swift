@@ -41,7 +41,26 @@ import BenchCore
         let m = try await open([file("note.wav", hz: 261.63), file("a.wav", hz: nil), file("b.wav", hz: nil), file("c.wav", hz: nil)])
         XCTAssertEqual(m.current.zones.map(\.low), [36, 37, 38, 39]); XCTAssertTrue(m.current.parked.isEmpty)
         let said = try XCTUnwrap(m.notice).lines; XCTAssertEqual(said.count, 1, "\(said)")
-        XCTAssertTrue(said[0].contains("drum kit: one key each from C2") && said[0].contains("“note” has a pitch"), said[0])
+        XCTAssertTrue(said[0].contains("drum kit: each at its own pitch on a key of its own") && said[0].contains("“note” has a pitch"), said[0])
+    }
+    func testSeveralRecordingsOfOneNoteAreSaidAndCanBecomeLayers() async throws {
+        let m = try await open([file("a.wav", hz: 130.81), file("b.wav", hz: 261.63), file("c.wav", hz: 261.63), file("d.wav", hz: 523.25)])
+        let n = try XCTUnwrap(m.notice); XCTAssertTrue(n.isWarning); XCTAssertTrue(n.lines.contains { $0.hasPrefix("C4 has more than one recording: C4 (2).") }, "\(n.lines)")
+        XCTAssertEqual(n.action?.title, "Make Velocity Layers"); n.action?.run()
+        XCTAssertTrue(m.current.crowdedRoots.isEmpty); XCTAssertEqual(try zone(m, "b").low, try zone(m, "c").low); XCTAssertNotEqual(try zone(m, "b").velLow, try zone(m, "c").velLow)
+        m.undo(); XCTAssertEqual(m.current.crowdedRoots, [60])
+    }
+    func testDrumsWithAPitchAreAKitByTheirNames() async throws {
+        let m = try await open([file("Kick.wav", hz: 65.4), file("Tom Low.wav", hz: 98), file("Snare.wav", hz: nil), file("Tom High.wav", hz: 196)])
+        XCTAssertEqual(try ["Kick", "Snare", "Tom Low", "Tom High"].map { try zone(m, $0).low }, [36, 38, 41, 50])
+        XCTAssertTrue(try XCTUnwrap(m.notice).lines.contains { $0.hasPrefix("By their names these are drums") })
+    }
+    /// The checklist once said that there was nothing to check while the export window warned.
+    func testTheChecklistHasTheWarningsOfTheExport() {
+        let m = AppModel(); m.endWelcome(); XCTAssertEqual(m.exportNotes, [], "an empty style has nothing to export")
+        m.editStyle("t") { $0.parts[PartID(.variation, 1)]!.tracks[StyleTrack.bass.rawValue].notes = [StyleNote(tick: 0, length: 100, key: 5, velocity: 100)] }
+        XCTAssertTrue(m.exportNotes.contains { $0.hasPrefix("Some notes lie below C0") }, "\(m.exportNotes)"); XCTAssertEqual(m.exportNotes, m.style.exportNotes(for: m.keyboard))
+        m.choose(.pa700); XCTAssertFalse(m.exportNotes.contains { $0.contains("Pa5X") }, "they follow the keyboard")
     }
     /// An edit without a selection goes to the rows on screen, so both must be found by the same names.
     func testTheFilterFindsTheNamesOnScreen() {
@@ -52,7 +71,9 @@ import BenchCore
     func testACutFileAndEqualNames() async throws {
         let m = try await open([file("Soft/C4.wav", hz: 261.63), file("Loud/C4.wav", hz: 261.63, claim: 132_300), file("open.wav", hz: 440, claim: 0xFFFF_FFFF)])
         XCTAssertEqual(Set(m.current.zones.map(\.name)), ["C4 (Soft)", "C4 (Loud)", "open"])
-        let said = try XCTUnwrap(m.notice).lines; XCTAssertEqual(said.count, 1, "\(said)")
+        let said = try XCTUnwrap(m.notice).lines; XCTAssertEqual(said.count, 2, "\(said)")
+        XCTAssertEqual(said[1], "By their names, one note has soft and loud recordings. They became velocity layers.")
+        XCTAssertEqual(try ["C4 (Soft)", "C4 (Loud)"].map { let z = try zone(m, $0); return [z.root, z.low, z.velLow, z.velHigh] }, [[60, 0, 1, 63], [60, 0, 64, 127]])
         XCTAssertTrue(said[0].hasPrefix("“C4 (Loud)” is incomplete. It holds 0.75 of the 1.50 seconds"), said[0])
     }
 }

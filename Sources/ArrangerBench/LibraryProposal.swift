@@ -77,13 +77,16 @@ struct LibraryProposal: Identifiable {
             source = group.kind == .keyMap ? "Keys come from the set's own key map." : "Notes come from the names, the octave from the sound."
         } else {
             let pitched = tagged.filter { $0.1.root?.note != nil }.count
-            let drums = place == .newDrumKit || pitched * 2 < tagged.count
+            let drums = place == .newDrumKit || pitched * 2 < tagged.count || Multisample.isNamedAsKit(on.map { Zone(name: $0.name, sampleRate: 44100, channels: []) })
+            // The layout goes by the real names.
+            var tags: [UUID: String] = [:]
             isDrums = drums
-            source = drums ? "One recording per key from C2 up, each at its own pitch." : "Root keys come from the sound and the names."
+            source = drums ? "A key for each drum, by its name where that says which one it is, and each at its own pitch." : "Root keys come from the sound and the names."
             // Parts of 128, each laid out over the whole keyboard, because a multisample holds no more.
             for a in stride(from: 0, to: tagged.count, by: 128) {
                 var m = Multisample(name: name, zones: tagged[a..<min(a + 128, tagged.count)].map { r, c in
                     var z = c.zone
+                    z.id = UUID(); tags[z.id] = z.name; z.name = r.name
                     if !drums, let n = c.root?.note { z.root = n; z.tune = 0; z.rootFromFile = true }
                     if !drums { z.detected = c.root?.detected }
                     return z
@@ -92,6 +95,7 @@ struct LibraryProposal: Identifiable {
                 made.append(m)
                 if !left.isEmpty { var more = Multisample(name: name, zones: left); more.mapDrums(); made.append(more) }
             }
+            for m in made.indices { for z in made[m].zones.indices { made[m].zones[z].name = tags[made[m].zones[z].id]! } }
             // Handed over as one, so that it is one step to undo.
             if made.count > 1 { made = [Multisample(name: name, zones: made.flatMap(\.zones))] }
         }

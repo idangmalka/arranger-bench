@@ -164,7 +164,8 @@ public extension Catalog {
             var left = rows.compactMap { clip($0.id) }, made: [Multisample] = []
             while !left.isEmpty {
                 var m = Multisample(name: made.isEmpty ? group.name : "\(group.name) \(made.count + 1)", zones: left)
-                left = m.mapDrums(); made.append(m)
+                // The slices of a loop follow each other, whatever they are called.
+                left = m.mapDrums(byName: group.kind != .slices); made.append(m)
             }
             return made
         }

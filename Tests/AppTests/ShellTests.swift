@@ -33,7 +33,9 @@ import XCTest
     func wav(_ name: String, in d: URL? = nil) throws -> URL {
         let u = (d ?? dir).appendingPathComponent(name)
         try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try AudioFiles.wav(smallZone("x", frames: 8000)).write(to: u)
+        // Another first letter is another note, or they would be several recordings of one, which is worth a warning.
+        var z = smallZone("x", frames: 8000); z.root = 48 + Int(u.lastPathComponent.utf8.first!) % 32 * 2
+        try AudioFiles.wav(z).write(to: u)
         return u
     }
     func put(_ bytes: [UInt8], _ path: String) throws -> URL {
@@ -158,7 +160,7 @@ import XCTest
         var n = try XCTUnwrap(m.notice)
         XCTAssertEqual(n.title, "Opened 42 of 43 files"); XCTAssertTrue(n.isWarning); XCTAssertEqual(n.lines.filter { $0.contains("RAM02.PCM") }.count, 1, "\(n.lines)"); XCTAssertEqual(n.earlier.count, 0)
         // With nothing wrong the banks are named as well.
-        m.notice = nil; _ = try set(styles: 0); m.open([gig, wavs[0]]); await idle(m); await settled { m.library.state == .ready }
+        m.notice = nil; _ = try set(styles: 0); m.open([gig, try wav("z.wav")]); await idle(m); await settled { m.library.state == .ready }
         XCTAssertEqual(m.notice?.title, "Opened 1 sample file and 3 sample banks"); XCTAssertEqual(m.notice?.isWarning, false)
         // Whoever cancels the recordings still hears of the banks.
         m.notice = nil; try cutOff(3); m.open([gig] + wavs); await settled { m.library.state == .ready && m.progress?.total != nil }
@@ -187,7 +189,7 @@ import XCTest
         m.open([gig, try wav("a.wav")]); await idle(m); await settled { m.library.state == .ready }
         let notes = try XCTUnwrap(m.library.keyMap?.notes); XCTAssertEqual(notes.count, 1)
         XCTAssertEqual(m.notice?.title, "Opened 1 sample file and 3 sample banks"); XCTAssertEqual(m.notice?.lines, notes); XCTAssertEqual(m.notice?.earlier.count, 0)
-        m.notice = nil; try cutOff(2); m.open([gig, try wav("a.wav")]); await idle(m); await settled { m.library.state == .ready }
+        m.notice = nil; try cutOff(2); m.open([gig, try wav("b.wav")]); await idle(m); await settled { m.library.state == .ready }
         XCTAssertEqual(m.notice?.lines.count, 2); XCTAssertEqual(m.notice?.lines.last, notes[0])
         // The Library alone says the same.
         m.notice = nil; m.open([gig]); await idle(m); await settled { m.library.state == .ready }

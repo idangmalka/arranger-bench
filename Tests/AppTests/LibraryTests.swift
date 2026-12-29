@@ -592,12 +592,13 @@ final class Switch: @unchecked Sendable { private let lock = NSLock(); private v
     func testAPauseLosesNothing() async throws {
         _ = try await open([(0..<60).map { .init(name: "S\($0)", codes: true, frames: 6000, seed: $0) }])
         var texts: [String] = []
-        await until("the search") { library.side.work?.text == "Checking compressed recordings" }
+        // Waits for what happens and not for a time, because a busy Mac can take any time. scripts/test.sh ends a test that hangs.
+        for await w in library.side.$work.values where w?.text == "Checking compressed recordings" { break }
         library.pauseSecondPass(); XCTAssertTrue(library.side.paused); XCTAssertNil(library.side.work)
         let watch = library.side.$work.sink { if let w = $0 { texts.append(w.text) } }
         // Going on at once, while the old one is still winding up.
         library.resumeSecondPass(); XCTAssertFalse(library.side.paused)
-        await until("the end", 60) { library.side.work == nil && !texts.isEmpty }
+        for await w in library.side.$work.values where w == nil && !texts.isEmpty { break }
         XCTAssertFalse(library.side.paused); XCTAssertEqual(Set(texts), ["Checking compressed recordings"]); XCTAssertTrue(library.rows.catalog.recordings.allSatisfy { library.standing(of: $0) != nil })
         watch.cancel()
     }

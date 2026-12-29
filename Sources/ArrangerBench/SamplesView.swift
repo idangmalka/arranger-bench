@@ -61,7 +61,7 @@ struct SamplesView: View {
                 Button("Detect Pitch") { model.detect() }.help("Find the root key and tuning").disabled(model.targetIDs.isEmpty)
                 Menu("Map") {
                     Button("Auto Map by Root Key") { model.editSamples("Auto Map") { $0.autoMap() } }
-                    Button("Drum Map, One per Key from C2") { model.drumMap() }
+                    Button("Drum Map, Drums by Name") { model.drumMap() }
                     Button("Velocity Layers by Loudness") { model.layerByLoudness() }
                 }.fixedSize().help("Mapping always covers the whole multisample")
                 Menu("Process") { ProcessItems(model: model) }.fixedSize()
