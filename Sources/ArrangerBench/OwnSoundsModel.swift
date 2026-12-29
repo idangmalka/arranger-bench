@@ -150,19 +150,15 @@ extension AppModel {
             own.entries.removeAll { $0.id == id }; own.pending[id] = nil
         case .failure(is Project.ChangedOnDisk):
             // Another copy of the app has changed it. That one stays, and this one goes on as a sound of its own.
-            var mine = banks.first { $0.soundID == id && !$0.zones.isEmpty } ?? own.pending[id] ?? m
-            own.pending[id] = nil; own.versions[id] = []; own.entries.removeAll { $0.id == id }
-            mine.soundID = UUID(); mine.soundVersion = UUID()
-            own.versions[mine.soundID!] = [mine.soundVersion!]
-            if let i = banks.firstIndex(where: { $0.soundID == id && !$0.zones.isEmpty }) {
-                var s = style
-                s.rename(own: id, to: mine.own!)
-                banks[i] = mine
-                if s != style { style = s }
-                fetchOwnSounds()
-            }
+            var mine = own.pending[id] ?? m
+            let new = UUID(), line = own.versions[id] ?? [], isHere = mine.soundVersion.map(line.contains) == true
+            mine.soundID = new
+            own.pending[id] = nil; own.failed[id] = nil; own.versions[id] = nil; own.entries.removeAll { $0.id == id }
+            own.versions[new] = line.union(mine.soundVersion.map { [$0] } ?? [])
+            // Another project may be open by now, whose sound was never part of this.
+            if isHere { renameSound(id, to: new) }
             loadShelf(); shelve([mine])
-            announce("“\(mine.name)” was also changed by another copy of the app", ["My Sounds now has both versions. This project goes on with yours."], warning: true)
+            announce("“\(mine.name)” was also changed by another copy of the app", ["Both versions are kept in My Sounds." + (isHere ? " This project goes on with yours." : "")], warning: true)
         case .failure(let e):
             // It is tried again with the next edit and when the app ends, and spoken of once.
             defer { own.failed[id] = m.soundVersion }
@@ -226,6 +222,7 @@ extension AppModel {
             switch r {
             case .success(let x):
                 if let v = x.sound.soundVersion, x.warnings.isEmpty, own.versions[id]?.contains(v) != true { own.versions[id] = [v] }
+                if let e = x.entry { own.recent.insert(id); own.entries = (own.entries.filter { $0.id != id } + [e]).sorted { $0.name.lowercased() < $1.name.lowercased() } }
                 if !x.warnings.isEmpty { announce("“\(x.sound.name)” is damaged", x.warnings, warning: true) }
                 then(x.sound)
             case .failure(is SoundShelf.Gone): own.entries.removeAll { $0.id == id }; announce("The sound is no longer in My Sounds", warning: true)
@@ -373,7 +370,11 @@ extension AppModel {
             let m = sound(k.id)!
             // Undo may have brought back what is ready already.
             if let x = own.making[k], x.version != m.soundVersion { x.task.cancel(); own.making[k] = nil }
-            if let x = own.made[k], x.version == m.soundVersion, x.sound.missing.isDisjoint(with: first) || own.tried[k] == first { continue }
+            if let x = own.made[k], x.version == m.soundVersion, x.sound.missing.isDisjoint(with: first) || own.tried[k] == first {
+                // What is still being made was meant for another section or chord, and would leave out keys of this one.
+                own.making[k]?.task.cancel(); own.making[k] = nil
+                continue
+            }
             if own.unfit[k] == .some(m.soundVersion) { continue }
             if let x = own.making[k], x.version == m.soundVersion, x.first == first { continue }
             own.making[k]?.task.cancel()

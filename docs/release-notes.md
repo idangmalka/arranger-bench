@@ -7,43 +7,22 @@ The app is not notarized by Apple, so macOS blocks it the first time:
 
 You only need to do this once per version.
 
-## New: play with the Mac's keyboard
+## New: make styles with your own samples
 
-- **Musical Typing (⌘K)** has the same keys as in Logic Pro: notes on A to ', octave on Z and X, velocity on C and V, bend, modulation and sustain. It plays samples, a recording in the Library, or the chosen track of a style, and it records into the piano roll. The metronome is now ⇧⌘K.
-- **Right-click a piano key** to choose the samples on it, or to give the chosen samples that root, lowest or highest key. **Right-click a sample** to detect its pitch, process it or select the others.
+- **Import Samples…** in the Sound menu of every style track turns your files into a sound, and the track plays it at once.
+- **My Sounds** keeps every multisample and drum kit you make, so it is there the next time you open the app, in any project. The list is at the left in Samples. For a sound of an older project, choose **Multisample > Keep “…” in My Sounds**.
+- **Use in Style** in Samples gives a sound to Drum, Perc, Bass or Acc 1 to 5.
+- **All sections:** a track gets the sound in the section on screen, where it has no notes yet, and wherever it had the same sound before. If other sections keep another sound, the app says so and offers **Use in Every Section**.
+- **The piano roll and the event list** name the keys of a drum kit after your samples. **Remap Drums** works for your own kits, also on other tracks.
+- **The checklist** marks notes for which your sound has no sample.
+- **Projects keep their own copy** of the sounds a style plays, so deleting one from My Sounds changes no project.
 
-## Samples and drum kits
+## Good to know
 
-- **Drums go to their usual keys.** Samples named after a drum land on its General MIDI key: kick on C2, snare on D2, closed hi-hat on F#2. The names decide this, so check them.
-- **Soft and hard takes** of one note or drum, by their names, share its key as velocity layers.
-- **Several samples on one root key** at the same velocities are pointed out, with a button that makes velocity layers.
-- **A noise among notes** no longer takes keys from them. It gets a key of its own, and its row is marked.
-- **A WAV or AIFF that breaks off** opens, with a note of how much is there and how much there should be.
-- **Files with the same name** are told apart by their folder, root key or number.
-
-## Styles
-
-- **Copy from another style:** a section, a chord variation or one track, from any style or pad file the app opens. What can't come along is said before you copy.
-- **Insert, cut or duplicate bars** for all tracks of a section.
-- **Event list** beside the piano roll: position, note, length, velocity and controllers of a track, all of them editable.
-- **Chord Table, NTT and key range** can be edited, and are saved in `.STY` and `.STG` files. Only NTT values seen in real files are offered.
-- **Built-in sounds have names,** from the sound lists in Korg's manuals for the keyboard you chose. What is not in a list stays a number.
-- **Warnings while you edit:** the checklist now says what an export for your keyboard would leave out or change. A line above the editor says when a Korg style can no longer be saved in its own format.
-- **Strumming commands** can be moved, repeated and cut in a Korg style bank. New ones still can't be saved.
-
-## Library
-
-- **Check by Ear is about a fifth shorter:** 3,315 instead of 4,184 recordings on one large set, and the best guess is right more often. After the update the app searches your compressed recordings once more. What you chose by ear stays.
-- **A recording that is not on the list can still be wrong.** None of 971 was that could be compared with an uncompressed copy. In a harder test with recordings unlike those the app learned from, 4 of 1,760 were, about 1 in 440. All of them come from one set.
-- **The search narrows the instruments too**, and the background search waits while you listen.
-
-## Projects
-
-- Projects saved by this version cannot be opened by older ones. Older projects open here.
-
-## Screens
-
-- Shorter texts, with the details a click away. In the export window, dangers have a warning mark, and names that the keyboard will list differently are shown.
+- **An exported style does not hold your samples.** It names a number, and the keyboard plays the sound it has there. Export your sounds from Samples, put them on the keyboard, and type their numbers under **Bank and Program Numbers**. The checklist and the export window remind you.
+- **A very large sound** may not play on every key in Styles. The app says so. In Samples it plays in full.
+- **My Sounds takes room on the disk,** because it holds a copy of the audio.
+- A project whose style plays your own sounds needs this version or a later one. Other projects still open in 0.4.0, and older projects open here.
 
 **Be careful with `.KST` folders:** on a Pa5X, loading a whole `.KST` that holds samples deletes every user sample already in the keyboard. This app never writes a `.KST`. Its exports are imported, which adds to what is there. The one exception is the experimental style bank, from which you load a single style.
 

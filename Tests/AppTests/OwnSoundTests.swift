@@ -158,6 +158,44 @@ import XCTest
         m.editStyle("t") { s in for p in s.parts.keys { s.parts[p]!.tracks[StyleTrack.acc1.rawValue].isGuitar = true } }
         m.useCurrentSound(on: .acc1); XCTAssertNil(own(m, .acc1)); XCTAssertEqual(m.notice?.title, "Acc 1 keeps its guitar here")
     }
+    /// Both have Lute open, and `b` has changed it since.
+    private func clash() async throws -> (a: AppModel, id: UUID, first: Multisample) {
+        let a = await app(); sampled(a); a.useCurrentSound(on: .bass); await kept(a); let id = a.current.soundID!
+        let b = await app(); b.openSound(id); await idle(b); b.editSamples("t") { $0.name = "Theirs" }; await kept(b)
+        return (a, id, a.current)
+    }
+    func testAConflictFoundInAnotherProjectKeepsTheEdit() async throws {
+        let (m, id, first) = try await clash()
+        m.editSamples("t") { $0.name = "Mine" }; m.replaceForTest(style: .template(), sounds: [], banks: [first])
+        m.writeShelf(); await settled { !m.own.writing }; await kept(m)
+        XCTAssertEqual(m.shelf!.list().entries.map(\.name), ["Mine", "Theirs"]); XCTAssertEqual(m.current.soundID, id, "the open project was never part of this"); XCTAssertFalse(m.isDirty)
+    }
+    func testUndoAndSavingAfterAConflict() async throws {
+        let (m, id, _) = try await clash()
+        m.editSamples("t") { $0.name = "V2" }; m.editSamples("u") { $0.name = "V3" }; m.undo()
+        let u = dir.appendingPathComponent("saved.abench"); m.pickSaveURL = { u }; m.save(); await idle(m); XCTAssertFalse(m.isDirty)
+        m.writeShelf(); await settled { !m.own.writing }; await kept(m)
+        let new = m.current.soundID!; XCTAssertNotEqual(new, id); XCTAssertEqual(own(m, .bass), m.current.own); XCTAssertTrue(m.isDirty, "the file on the disk still names the other one")
+        func names() -> [String] { m.shelf!.list().entries.map(\.name) }
+        XCTAssertEqual(names(), ["Theirs", "V2"])
+        m.redo(); XCTAssertEqual(m.current.soundID, new); XCTAssertEqual(own(m, .bass)?.name, "V3"); await kept(m); XCTAssertEqual(names(), ["Theirs", "V3"])
+        m.undo(); m.undo(); XCTAssertEqual(m.current.name, "Lute"); XCTAssertEqual(own(m, .bass)?.id, new); XCTAssertTrue(m.isDirty); await kept(m); XCTAssertEqual(names(), ["Lute", "Theirs"])
+        m.editSamples("t") { $0.name = "V4" }; await kept(m); XCTAssertEqual(names(), ["Theirs", "V4"], "and no third one")
+    }
+    func testEditingTheNewestJustReadMakesNoSecondSound() async throws {
+        let a = await app(); sampled(a); await kept(a); let id = a.current.soundID!
+        let c = await app(), b = await app(); b.openSound(id); await idle(b); b.editSamples("t") { $0.name = "Theirs" }; await kept(b)
+        c.openSound(id); await idle(c); c.editSamples("t") { $0.name = "Next" }; await kept(c)
+        XCTAssertEqual(c.current.soundID, id); XCTAssertEqual(c.shelf!.list().entries.map(\.name), ["Next"])
+    }
+    func testGoingToAnotherSectionAndQuicklyBackKeepsTheKeys() async {
+        let m = await app(), t = StyleTrack.acc1.rawValue
+        m.editSamples("t") { $0.name = "Big"; $0.zones = (0..<100).flatMap { i in (0..<3).map { v in var z = smallZone("p", frames: 200); z.low = 20 + i; z.high = 20 + i; z.root = 20 + i; z.velLow = v * 42 + 1; z.velHigh = v * 42 + 42; return z } } }
+        m.editStyle("t") { s in s.parts[self.v1]!.tracks[t].notes = [StyleNote(tick: 0, length: 100, key: 20, velocity: 90)]; s.parts[self.v2]!.tracks[t].notes = [StyleNote(tick: 0, length: 100, key: 119, velocity: 90)] }
+        m.select(v1); m.useCurrentSound(on: .acc1); m.editStyle("t") { s in s.parts[self.v2]!.tracks[t].own = s.parts[self.v1]!.tracks[t].own }
+        await settled { m.ownTracks[t]?.missing.contains(20) == false }; let ready = m.ownTracks
+        m.select(v2); m.select(v1); try? await Task.sleep(for: .milliseconds(800)); XCTAssertEqual(m.ownTracks, ready)
+    }
     func testARefusedKitIsNoEdit() async throws {
         let a = await app(); a.editSamples("t") { $0.name = "Kit"; $0.zones = [smallZone("Kick"), smallZone("Snare")]; $0.mapDrums() }; await kept(a)
         let m = await app(); var s = Style.template(); for p in s.parts.keys { s.parts[p]!.tracks[StyleTrack.acc1.rawValue].isGuitar = true }

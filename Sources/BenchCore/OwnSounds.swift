@@ -90,13 +90,15 @@ public final class SoundShelf: @unchecked Sendable {
         return Entry(id: id, name: m.name, samples: m.zones.count, seconds: o.seconds, bytes: o.bytes, date: o.date, isKit: m.isKit, version: m.soundVersion, mark: o.mark)
     }
     /// The sound with its audio. A damaged one gets a new id, so that it never takes the place of what is left of the original.
-    public func read(_ id: UUID) throws -> (sound: Multisample, warnings: [String]) {
+    public func read(_ id: UUID) throws -> (sound: Multisample, warnings: [String], entry: Entry?) {
         try queue.sync {
             guard FileManager.default.fileExists(atPath: url(id).path) else { throw Gone() }
+            // Before the audio: if it changes in between, a later write is refused and nothing is lost.
+            let e = entry(id)
             let r = try Project.open(url(id))
             guard var m = r.project.banks.first, !m.zones.isEmpty else { throw FormatError(r.warnings.first ?? "The sound has no samples.") }
             m.soundID = r.warnings.isEmpty ? id : UUID()
-            return (m, r.warnings)
+            return (m, r.warnings, r.warnings.isEmpty ? e : nil)
         }
     }
     /// `over` is the entry this replaces, or nil for a new sound. Throws `Gone` if it was deleted, and `Project.ChangedOnDisk` if another copy of the app changed it.

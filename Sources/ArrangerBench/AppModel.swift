@@ -378,6 +378,25 @@ final class AppModel: ObservableObject {
         refreshPlayback()
     }
 
+    /// Gives a sound another id everywhere in this project, also in what undo and redo bring back. It is no step of its own, because undoing it
+    /// would bring back the clash it ends, but the project has changed.
+    func renameSound(_ id: UUID, to new: UUID) {
+        func change(_ b: inout [Multisample], _ l: inout [UUID: Multisample], _ s: inout Style) {
+            for i in b.indices where b[i].soundID == id { b[i].soundID = new }
+            if var m = l.removeValue(forKey: id) { m.soundID = new; l[new] = m }
+            if let o = (b.first { $0.soundID == new } ?? l[new])?.own { s.rename(own: id, to: o) }
+        }
+        func change(_ x: inout Snapshot) { change(&x.banks, &x.sounds, &x.style); lastRevision += 1; x.revision = lastRevision }
+        for i in undoStack.indices { change(&undoStack[i]) }
+        for i in redoStack.indices { change(&redoStack[i]) }
+        var b = banks, l = sounds, s = style
+        change(&b, &l, &s)
+        banks = b; sounds = l
+        if s != style { style = s }
+        lastRevision += 1; revision = lastRevision
+        fetchOwnSounds()
+    }
+
     // MARK: Project
 
     private var project: Project { Project(banks: banks, style: style, model: keyboard, sounds: spareSounds) }
