@@ -397,7 +397,7 @@ final class StyleTests: XCTestCase {
                                        MIDIEvent(100, .channel(status: 0x90, d1: 60, d2: 90))]; f.endTick = 2000
         let r = try Style.read(f.data(), name: "p")
         XCTAssertEqual(r.style.parts[PartID(.variation, 1)]?.bars, 2)
-        XCTAssertEqual(r.notes.count, 2)
+        XCTAssertEqual(r.notes.count, 3); XCTAssertEqual(r.style.tempoUnknown, true)
     }
 
     // MARK: Reviewer findings

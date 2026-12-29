@@ -79,7 +79,7 @@ public final class StylePlayer: @unchecked Sendable {
         guard let cv = style.parts[part] else { return }
         try prepare()
         let resume = progress ?? 0
-        halt()
+        halt(keepClock: true)
         let beats = Double(cv.length(style.ppq)) / Double(style.ppq)
         let s = AVAudioSequencer(audioEngine: engine)
         try s.load(from: Self.preview(style, part, muted, click).data(), options: [])
@@ -92,6 +92,10 @@ public final class StylePlayer: @unchecked Sendable {
         // Starting mid-loop skips the sound choices at tick 0, so send them directly.
         for t in StyleTrack.allCases {
             let d = cv.tracks[t.rawValue], ch = UInt8(t.channel)
+            // Clear what the previous section left behind: modulation, pan, pedal, bend.
+            synth.sendController(121, withValue: 0, onChannel: ch)
+            synth.sendController(10, withValue: 64, onChannel: ch)
+            synth.sendController(7, withValue: UInt8(clamp(d.volume ?? 100, 0, 127)), onChannel: ch)
             synth.sendProgramChange(UInt8(clamp(d.program ?? 0, 0, 127)), bankMSB: t.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch)
             synth.sendController(11, withValue: UInt8(clamp(d.expression ?? 127, 0, 127)), onChannel: ch)
         }
@@ -104,6 +108,15 @@ public final class StylePlayer: @unchecked Sendable {
         }
         // Notes already sounding at this point would otherwise stay silent until the loop comes round.
         let now = Int(resume * Double(cv.length(style.ppq)))
+        // Controllers from earlier in the loop still apply here, so send the last value of each.
+        for t in StyleTrack.allCases where now > 0 {
+            var last: [Int: (UInt8, UInt8, UInt8)] = [:]
+            for e in cv.tracks[t.rawValue].controls where e.tick < now {
+                guard case let .channel(st, a, b) = e.kind, [0xB0, 0xD0, 0xE0].contains(st & 0xF0), !(st & 0xF0 == 0xB0 && (a == 0 || a == 32)) else { continue }
+                last[Int(st & 0xF0) << 8 | (st & 0xF0 == 0xB0 ? Int(a) : 0)] = (st & 0xF0 | UInt8(t.channel), a, b)
+            }
+            for (st, a, b) in last.values { synth.sendMIDIEvent(st, data1: a, data2: b) }
+        }
         // They start a moment after the release above: at the same instant the synth drops them.
         if now > 0 {
             for t in StyleTrack.allCases where !muted.contains(t.rawValue) && !t.isDrums {
@@ -115,8 +128,9 @@ public final class StylePlayer: @unchecked Sendable {
         lock.withLock { clock = Clock(start: Date(), offset: resume, seconds: beats * 60 / clamp(style.bpm, 20, 400)) }
     }
 
-    private func halt() {
-        lock.withLock { clock = nil }
+    /// While rebuilding, the old clock stays readable so that recording misses nothing.
+    private func halt(keepClock: Bool = false) {
+        if !keepClock { lock.withLock { clock = nil } }
         guard connected else { return }
         // Only silence what was playing: a needless All Notes Off can land after the next start and cut its first notes.
         guard let running = sequencer else { return }

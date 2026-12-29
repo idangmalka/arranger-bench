@@ -142,13 +142,16 @@ public enum SoundFont {
 
         // Zones often share one sample. Decoding it once lets them share the memory too.
         struct Key: Hashable { var a: Int, b: Int, att: Int }
-        var cache: [Key: [Float]] = [:]
-        func audio(_ a: Int, _ b: Int, _ att: Int) -> [Float] {
+        var cache: [Key: [Float]] = [:], decoded = 0
+        func audio(_ a: Int, _ b: Int, _ att: Int) throws -> [Float] {
             let key = Key(a: a, b: b, att: att)
             if let hit = cache[key] { return hit }
             let gain = Float(pow(10, -Double(att) / 200))
             let base = pcm.lowerBound, total = pcm.count / 2
             let lo = clamp(a, 0, total), hi = clamp(b, lo, total)
+            // A small damaged file can ask for the same audio thousands of times.
+            decoded += (hi - lo) * 4
+            guard decoded <= Korg.maxDecodedBytes else { throw FormatError("The SoundFont unpacks to more than 3 GB, which is too much to open.") }
             let x = (lo..<hi).map {
                 Float(Int16(bitPattern: UInt16(r.bytes[base + $0 * 2]) | UInt16(r.bytes[base + $0 * 2 + 1]) << 8)) / 32768 * gain
             }
@@ -158,7 +161,7 @@ public enum SoundFont {
         var out: [Multisample] = []
         for i in 0..<max(0, insts.count - 1) {
             var ms = Multisample(name: insts[i].0), global: [Int: Int] = [:]
-            var sides: [(sample: Int, zone: Int)] = []
+            var sides: [(sample: Int, zone: Int, pan: Int)] = []
             let from = insts[i].1, to = insts[i + 1].1
             guard from <= to, to < bags.count else { throw FormatError("The SoundFont's instrument table is damaged.") }
             for b in from..<to {
@@ -172,8 +175,8 @@ public enum SoundFont {
                 func s(_ k: Int) -> Int { Int(Int16(truncatingIfNeeded: g[k] ?? 0)) }
                 let a = h.start + s(Gen.start) + 32768 * s(Gen.startC)
                 let e = h.end + s(Gen.end) + 32768 * s(Gen.endC)
-                let x = audio(a, e, clamp(s(Gen.attenuation), 0, 1440))
-                guard x.count > 1, h.rate > 0 else { continue }
+                var x = try audio(a, e, clamp(s(Gen.attenuation), 0, 1440))
+                guard x.count > 1, (1000...768_000).contains(h.rate) else { continue }
                 var z = Zone(name: h.name, sampleRate: h.rate, channels: [x])
                 let kr = g[Gen.keyRange] ?? 0x7F00, vr = g[Gen.velRange] ?? 0x7F00
                 z.low = min(kr & 0xFF, 127); z.high = clamp(kr >> 8, z.low, 127)
@@ -191,18 +194,23 @@ public enum SoundFont {
                                                end: h.le + s(Gen.loopEnd) + 32768 * s(Gen.loopEndC) - a))
                 }
                 // Join the second half of a stereo pair to the first.
-                if h.type == 2 || h.type == 4,
-                   let k = sides.lastIndex(where: { side in
-                       let o = ms.zones[side.zone]
-                       return side.sample == h.link && !o.isStereo && o.frames == z.frames
-                           && o.low == z.low && o.high == z.high && o.velLow == z.velLow && o.velHigh == z.velHigh
-                   }) {
-                    let n = sides[k].zone
-                    ms.zones[n].channels = h.type == 2 ? [ms.zones[n].channels[0], x] : [x, ms.zones[n].channels[0]]
+                // It is either linked in the sample table, or two mono samples panned hard left and right.
+                let pan = s(Gen.pan), linked = h.type == 2 || h.type == 4
+                if let k = sides.lastIndex(where: { side in
+                    let o = ms.zones[side.zone]
+                    guard !o.isStereo, o.sampleRate == z.sampleRate, o.low == z.low, o.high == z.high, o.velLow == z.velLow, o.velHigh == z.velHigh,
+                          abs(o.frames - z.frames) <= max(64, z.frames / 20) else { return false }
+                    return linked ? side.sample == h.link : headers[side.sample].type == 1 && o.root == z.root && o.tune == z.tune && abs(pan) >= 400 && abs(side.pan) >= 400 && (pan < 0) != (side.pan < 0)
+                }) {
+                    let n = sides[k].zone, isRight = linked ? h.type == 2 : pan > 0
+                    var other = ms.zones[n].channels[0]
+                    let long = max(other.count, x.count)
+                    other += [Float](repeating: 0, count: long - other.count); x += [Float](repeating: 0, count: long - x.count)
+                    ms.zones[n].channels = isRight ? [other, x] : [x, other]
                     if ms.zones[n].name.hasSuffix("_L") || ms.zones[n].name.hasSuffix("_R") { ms.zones[n].name.removeLast(2) }
                 } else {
                     ms.zones.append(z)
-                    sides.append((sid, ms.zones.count - 1))
+                    sides.append((sid, ms.zones.count - 1, pan))
                 }
             }
             if !ms.zones.isEmpty { out.append(ms) }

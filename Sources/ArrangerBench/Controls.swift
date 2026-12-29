@@ -1,55 +1,81 @@
 import BenchCore
 import SwiftUI
 
-/// A number or key name that can be typed or stepped. Text is applied on Return or when focus leaves.
+/// Text being typed, and where it belongs. It keeps the action from the moment typing began,
+/// so choosing another sample cannot send the value to the wrong one.
+@MainActor private final class Draft {
+    var commit: (() -> Void)?
+    var target: ((String) -> Void)?
+    func finish() { let c = commit; commit = nil; c?() }
+}
+
+/// The text field behind every editable value. It applies on Return, when focus leaves, and before the app saves,
+/// exports, undoes or quits.
+struct EntryField: View {
+    @EnvironmentObject var model: AppModel
+    let label: String
+    let shown: String
+    var placeholder = ""
+    /// Applies the text, or ignores it if it makes no sense.
+    let apply: (String) -> Void
+    @State private var text = ""
+    @State private var draft = Draft()
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField(label, text: Binding(get: { text }, set: { t in
+            guard t != text else { return }
+            text = t
+            guard focused else { return }
+            let apply = apply, before = shown
+            // Later keystrokes replace the text but keep the first action.
+            if draft.commit == nil { draft.target = { if $0 != before { apply($0) } } }
+            let target = draft.target
+            draft.commit = { target?(t) }
+            model.pendingEdit = { [draft] in draft.finish() }
+        }), prompt: placeholder.isEmpty ? nil : Text(placeholder))
+            .labelsHidden().textFieldStyle(.roundedBorder).focused($focused)
+            .onSubmit { draft.finish(); text = shown }
+            .accessibilityLabel(label)
+            .onAppear { text = shown }
+            .onDisappear { draft.finish() }
+            .onChange(of: shown) { text = shown }
+            .onChange(of: focused) { if !focused { draft.finish(); text = shown } }
+    }
+}
+
+/// A whole number or key name that can be typed or stepped.
 struct ValueField: View {
     let label: String
     let value: Int
     let range: ClosedRange<Int>
     var isKey = false
+    /// The chosen items do not share one value.
+    var mixed = false
     var width: CGFloat = 56
+    /// Steps each item from its own value. Without it, a step sets the shown value plus or minus one.
+    var step: ((Int) -> Void)?
     let set: (Int) -> Void
-    @State private var text = ""
-    @FocusState private var focused: Bool
 
-    private func show(_ v: Int) -> String { isKey ? noteName(v) : String(v) }
-    private func apply() {
-        if let v = isKey ? noteNumber(text) : Int(text.trimmingCharacters(in: .whitespaces)) {
-            let c = min(max(v, range.lowerBound), range.upperBound)
-            if c != value { set(c) }
-            text = show(c)
-        } else { text = show(value) }
-    }
+    private func move(_ by: Int) { if let step { step(by) } else { set(min(max(value + by, range.lowerBound), range.upperBound)) } }
     var body: some View {
         HStack(spacing: 2) {
-            TextField(label, text: $text).labelsHidden().textFieldStyle(.roundedBorder).monospacedDigit().frame(width: width)
-                .focused($focused).onSubmit(apply)
-                .accessibilityLabel(label)
-            Stepper(label, value: Binding(get: { value }, set: { v in set(min(max(v, range.lowerBound), range.upperBound)) }), in: range).labelsHidden()
+            EntryField(label: label, shown: mixed ? "" : isKey ? noteName(value) : String(value), placeholder: mixed ? "Mixed" : "") { t in
+                guard let v = isKey ? noteNumber(t) : Int(t.trimmingCharacters(in: .whitespaces)) else { return }
+                set(min(max(v, range.lowerBound), range.upperBound))
+            }.monospacedDigit().frame(width: width)
+            Stepper(label) { move(1) } onDecrement: { move(-1) }.labelsHidden()
+                .accessibilityLabel(label).accessibilityValue(mixed ? "Mixed" : isKey ? noteName(value) : String(value))
         }
-        .onAppear { text = show(value) }
-        .onChange(of: value) { text = show(value) }
-        .onChange(of: focused) { if !focused { apply() } }
     }
 }
 
-/// Text that commits on Return or when focus leaves, so each keystroke is not an edit.
 struct NameField: View {
     let label: String
     let value: String
     let set: (String) -> Void
-    @State private var text = ""
-    @FocusState private var focused: Bool
-    private func apply() {
-        let t = text.trimmingCharacters(in: .whitespaces)
-        if t.isEmpty { text = value } else if t != value { set(t) }
-    }
     var body: some View {
-        TextField(label, text: $text).textFieldStyle(.roundedBorder).focused($focused).onSubmit(apply)
-            .accessibilityLabel(label)
-            .onAppear { text = value }
-            .onChange(of: value) { text = value }
-            .onChange(of: focused) { if !focused { apply() } }
+        EntryField(label: label, shown: value) { let t = $0.trimmingCharacters(in: .whitespaces); if !t.isEmpty { set(t) } }
     }
 }
 
@@ -104,17 +130,36 @@ struct AxisScroller: View {
     }
 }
 
+/// Pinch zoom measured from where the pinch began, so closing the fingers zooms back out.
+private struct PinchZoom: ViewModifier {
+    @Binding var view: Viewport
+    let total: Double, minSpan: Double
+    @State private var origin: Viewport?
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(MagnifyGesture().onChanged { v in
+            if origin == nil { origin = view }
+            var next = origin!
+            next.zoom(1 / max(0.01, v.magnification), around: next.start + next.span * v.startAnchor.x, total: total, minSpan: minSpan)
+            view = next
+        }.onEnded { _ in origin = nil })
+    }
+}
+
 private struct HorizontalScroll: ViewModifier {
+    /// The monitor outlives many redraws, so it always asks for the newest action.
+    @MainActor final class Latest { var act: (CGFloat) -> Void = { _ in } }
     let act: (CGFloat) -> Void
+    @State private var latest = Latest()
     @State private var inside = false
     @State private var monitor: Any?
     func body(content: Content) -> some View {
-        content.onHover { inside = $0 }
+        latest.act = act
+        return content.onHover { inside = $0 }
             .onAppear {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { e in
                     let sideways = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY)
                     guard inside, sideways else { return e }
-                    act(-e.scrollingDeltaX * (e.hasPreciseScrollingDeltas ? 1 : 12))
+                    latest.act(-e.scrollingDeltaX * (e.hasPreciseScrollingDeltas ? 1 : 12))
                     return nil
                 }
             }
@@ -122,6 +167,7 @@ private struct HorizontalScroll: ViewModifier {
     }
 }
 extension View {
+    func pinchZoom(_ view: Binding<Viewport>, total: Double, minSpan: Double) -> some View { modifier(PinchZoom(view: view, total: total, minSpan: minSpan)) }
     /// Reports sideways scrolling in points, leaving vertical scrolling alone.
     func onHorizontalScroll(_ act: @escaping (CGFloat) -> Void) -> some View { modifier(HorizontalScroll(act: act)) }
 }

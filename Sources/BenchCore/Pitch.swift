@@ -7,6 +7,7 @@ public struct PitchEstimate: Equatable, Sendable, Codable {
     public var confidence: Double
     public init(frequency: Double, confidence: Double) { self.frequency = frequency; self.confidence = confidence }
     private var exact: Double { 69 + 12 * log2(frequency / 440) }
+    var isUsable: Bool { frequency.isFinite && frequency > 0.01 && frequency < 1e6 && (0...1).contains(confidence) }
     public var note: Int { clamp(Int(exact.rounded()), 0, 127) }
     /// Worth checking by ear: bells, toms and noisy sounds can fool any detector.
     public var isUncertain: Bool { confidence < 0.9 }
@@ -68,7 +69,12 @@ public enum PitchDetector {
         let minTau = max(2, Int(sr / maxHz))
         guard minTau < maxTau - 1 else { return nil }
         var tau = minTau, trust = 1.0
-        while tau < maxTau, norm[tau] >= 0.12 { tau += 1 }
+        /// The depth of a dip between samples: a short period rarely falls exactly on one.
+        func depth(_ t: Int) -> Float {
+            let a = norm[t - 1], b = norm[t], c = norm[t + 1], curve = a - 2 * b + c
+            return b <= a && b <= c && curve > 0 ? b - (a - c) * (a - c) / (8 * curve) : b
+        }
+        while tau < maxTau, depth(tau) >= 0.12 { tau += 1 }
         if tau < maxTau {
             // Take the bottom of the whole dip; noise makes small false bottoms on the way down.
             var end = tau

@@ -39,6 +39,8 @@ public struct MIDIFile {
             var t = ByteReader(Array(body))
             try parse(&t)
             seen += 1
+            // Some styles state too long a track, which swallows the chord table behind it.
+            if let at = Optional(from + 8 + t.pos), at + 8 <= r.pos, r.bytes[at..<at + 4].elementsEqual("CASM".utf8) { r.pos = at; break }
         }
         guard seen > 0 else { throw FormatError("The MIDI file has no tracks.") }
         trailer += r.bytes[r.pos...]

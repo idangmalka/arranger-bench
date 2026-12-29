@@ -64,11 +64,20 @@ public struct TrackData: Equatable, Sendable, Codable {
     public var bankLSB: Int?
     public var program: Int?
     public var expression: Int?
+    /// Mixer volume. Korg drops it from MIDI imports, so it is listed in the keyboard notes and used for listening.
+    public var volume: Int?
     public var notes: [StyleNote] = []
     /// Pitch bend, modulation and other controllers, carried through untouched.
     public var controls: [MIDIEvent] = []
     public var source: SourceChord?
     public init() {}
+}
+
+/// First in, first out, without shifting the whole list on every pop.
+struct NoteQueue {
+    private var items: [Int] = [], head = 0
+    mutating func push(_ i: Int) { items.append(i) }
+    mutating func pop() -> Int? { guard head < items.count else { return nil }; head += 1; return items[head - 1] }
 }
 
 public struct ChordVariation: Equatable, Sendable, Codable {
@@ -86,13 +95,23 @@ public struct ChordVariation: Equatable, Sendable, Codable {
     public func barTicks(_ ppq: Int) -> Int { max(1, ppq * 4 * beats / beatUnit) }
     public func length(_ ppq: Int) -> Int { bars * barTicks(ppq) }
 
-    /// Drops or shortens anything past the last bar.
+    /// Drops or shortens anything past the last bar. A pedal or bend whose release is cut off is released at the end.
     public mutating func clip(_ ppq: Int) {
         let end = length(ppq)
         for t in tracks.indices {
+            var pedal = false, bent = false, release: [MIDIEvent] = [], sawPedal = false, sawBend = false
+            for e in tracks[t].controls {
+                guard case let .channel(st, a, b) = e.kind else { continue }
+                if st & 0xF0 == 0xB0, a == 64 {
+                    if e.tick < end { pedal = b >= 64 } else if pedal, !sawPedal { sawPedal = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 64, d2: 0))) }
+                } else if st & 0xF0 == 0xE0 {
+                    if e.tick < end { bent = !(a == 0 && b == 64) } else if bent, !sawBend { sawBend = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 0, d2: 64))) }
+                }
+            }
             tracks[t].notes.removeAll { $0.tick >= end }
             for n in tracks[t].notes.indices { tracks[t].notes[n].length = min(tracks[t].notes[n].length, end - tracks[t].notes[n].tick) }
             tracks[t].controls.removeAll { $0.tick >= end }
+            tracks[t].controls += release
         }
     }
 }
@@ -101,6 +120,8 @@ public struct Style: Equatable, Sendable, Codable {
     public var name: String
     public var ppq = 480
     public var bpm = 120.0
+    /// True while the opened file named no tempo and nobody has set one.
+    public var tempoUnknown: Bool?
     public var parts: [PartID: ChordVariation] = [:]
     public init(name: String) { self.name = name }
 
@@ -182,19 +203,23 @@ public extension Style {
             let us = d.reduce(0) { $0 << 8 | Int($1) }
             return us > 0 ? 60_000_000 / Double(us) : nil
         }
+        if tempos.isEmpty {
+            style.tempoUnknown = true
+            notes.append("The file names no tempo, so 120 BPM is used here. Type the real tempo to hear it at the right speed.")
+        }
         if let t = tempos.first { style.bpm = clamp((t * 100).rounded() / 100, 30, 300) }
         if Set(tempos).count > 1 { notes.append("Only the first tempo, \(Int(style.bpm.rounded())) BPM, was kept. A style has one tempo.") }
 
         // Pair notes across the whole file first, so a note-off landing on the next marker is not lost.
-        var raw: [RawNote] = [], open: [Int: [Int]] = [:]
+        var raw: [RawNote] = [], open: [Int: NoteQueue] = [:]
         for e in f.events {
             guard case let .channel(st, a, b) = e.kind else { continue }
             let ch = Int(st & 15), id = ch << 8 | Int(a)
             if st & 0xF0 == 0x90, b > 0 {
-                open[id, default: []].append(raw.count)
+                open[id, default: NoteQueue()].push(raw.count)
                 raw.append(RawNote(tick: e.tick, end: -1, ch: ch, key: Int(a), vel: Int(b)))
-            } else if st & 0xF0 == 0x80 || st & 0xF0 == 0x90, var q = open[id], !q.isEmpty {
-                raw[q.removeFirst()].end = e.tick; open[id] = q
+            } else if st & 0xF0 == 0x80 || st & 0xF0 == 0x90, let i = open[id]?.pop() {
+                raw[i].end = e.tick
             }
         }
         let fileEnd = max(f.endTick, raw.map { max($0.end, $0.tick + 1) }.max() ?? 0)
@@ -220,14 +245,14 @@ public extension Style {
         let setupEnd = isYamaha ? (sections.first?.from ?? 0) : 0
 
         // Sounds that were in force before each section starts, by channel.
-        struct Setup { var msb: Int?, lsb: Int?, prog: Int?, expr: Int? }
+        struct Setup { var msb: Int?, lsb: Int?, prog: Int?, expr: Int?, vol: Int? }
         func setup(_ ch: Int, before tick: Int) -> Setup {
             var s = Setup()
             for e in f.events {
                 if e.tick >= tick { break }
                 guard case let .channel(st, a, b) = e.kind, Int(st & 15) == ch else { continue }
                 if st & 0xF0 == 0xC0 { s.prog = Int(a) }
-                if st & 0xF0 == 0xB0 { if a == 0 { s.msb = Int(b) } else if a == 32 { s.lsb = Int(b) } else if a == 11 { s.expr = Int(b) } }
+                if st & 0xF0 == 0xB0 { if a == 0 { s.msb = Int(b) } else if a == 32 { s.lsb = Int(b) } else if a == 11 { s.expr = Int(b) } else if a == 7 { s.vol = Int(b) } }
             }
             return s
         }
@@ -267,6 +292,10 @@ public extension Style {
             }
             let bar = shape.barTicks(f.ppq)
             shape.bars = max(1, (sec.to - sec.from + bar - 1) / bar)
+            // A last note or an end marker a few ticks late must not add a silent bar.
+            let over = sec.to - sec.from - (shape.bars - 1) * bar
+            if shape.bars > 1, over <= f.ppq / 8, !inside.contains(where: { $0.tick - sec.from >= (shape.bars - 1) * bar }) { shape.bars -= 1 }
+            guard shape.bars <= 999 else { throw FormatError("\(first.title) would be \(shape.bars) bars long. The file is damaged, or is not a style.") }
             if shape.bars > 32 { long.append(first.title) }
 
             for layout in layouts {
@@ -283,7 +312,9 @@ public extension Style {
                     cv.tracks[t].source = drums ? nil : layout.sources[t]
                     // Yamaha sections stand alone, so one section's fade must not leak into the next.
                     let s = isPlain ? Setup() : setup(ch, before: isYamaha ? setupEnd : sec.from)
-                    cv.tracks[t].bankMSB = s.msb; cv.tracks[t].bankLSB = s.lsb; cv.tracks[t].program = s.prog; cv.tracks[t].expression = s.expr
+                    cv.tracks[t].bankMSB = s.msb; cv.tracks[t].bankLSB = s.lsb; cv.tracks[t].program = s.prog; cv.tracks[t].expression = s.expr; cv.tracks[t].volume = s.vol
+                    // Sounds are often chosen a few ticks in. Anything before the first note is still the starting sound.
+                    let firstNote = inside.first { $0.ch == ch }?.tick ?? sec.to
                     var pedal = false, bent = false
                     for e in f.events where e.tick >= sec.from && e.tick <= sec.to {
                         guard case let .channel(st, a, b) = e.kind, Int(st & 15) == ch, st & 0xF0 != 0x90, st & 0xF0 != 0x80 else { continue }
@@ -299,12 +330,12 @@ public extension Style {
                         if isStart, (isPedal && b < 64) || (isBend && a == 0 && b == 64) { continue }
                         if isPedal { pedal = b >= 64 }
                         if isBend { bent = !(a == 0 && b == 64) }
-                        if kind == 0xC0, isStart { cv.tracks[t].program = Int(a); continue }
-                        if kind == 0xB0, [0, 11, 32].contains(a), isStart {
+                        if kind == 0xC0, isStart || e.tick <= firstNote { cv.tracks[t].program = Int(a); continue }
+                        if kind == 0xB0, isStart && [0, 11, 32].contains(a) || (a == 0 || a == 32) && e.tick <= firstNote {
                             if a == 0 { cv.tracks[t].bankMSB = Int(b) } else if a == 32 { cv.tracks[t].bankLSB = Int(b) } else { cv.tracks[t].expression = Int(b) }
                             continue
                         }
-                        if kind == 0xB0, a == 7 { continue }
+                        if kind == 0xB0, a == 7 { if isStart || e.tick <= firstNote || cv.tracks[t].volume == nil { cv.tracks[t].volume = Int(b) }; continue }
                         // Yamaha bank numbers mean nothing on a Korg.
                         if isYamaha, (kind == 0xB0 && (a == 0 || a == 32)) || (kind == 0xC0 && drums) { continue }
                         cv.tracks[t].controls.append(MIDIEvent(tick, .channel(status: kind | UInt8(t + 8), d1: a, d2: b)))
@@ -323,7 +354,7 @@ public extension Style {
         guard !style.parts.isEmpty else { throw FormatError("No style sections with any length were found.") }
 
         func list(_ x: some Sequence<String>) -> String { var seen = Set<String>(); return x.filter { seen.insert($0).inserted }.joined(separator: ", ") }
-        if isPlain { notes.insert("No style markers were found, so the whole file was placed in Variation 1.", at: 0) }
+        if isPlain { notes.insert("No style markers were found, so the whole file was placed in Variation 1. If it came from a Korg, only one section was exported: export it again holding SHIFT, or use Copy This To to move it to the section it belongs to.", at: 0) }
         // One line per problem, however many sections share it.
         for (n, parts) in planNotes.sorted(by: { ($0.value[0], $0.key) < ($1.value[0], $1.key) }) { notes.append("\(parts.joined(separator: ", ")): \(n)") }
         if !unusable.isEmpty { notes.append("Left out, because Korg styles have no such section: \(list(unusable)).") }
@@ -408,7 +439,7 @@ struct Casm {
         }
         guard !groups.isEmpty else { return ([Variation()], live.isEmpty ? [] : ["no part of this section plays on ordinary chords."]) }
         func rank(_ g: (records: [Int], chords: [Int])) -> Int {
-            for (n, c) in [2, 0, 10, 8, 19].enumerated() where g.chords.contains(c) { return n }
+            for (n, c) in [0, 8, 10, 19, 2].enumerated() where g.chords.contains(c) { return n }
             return 100 - g.chords.count
         }
         groups.sort { rank($0) < rank($1) }
@@ -498,7 +529,8 @@ public extension Style {
         var out: [StyleNote] = [], last: [Int: Int] = [:]
         for n in notes.sorted(by: { ($0.tick, -$0.length) < ($1.tick, -$1.length) }) {
             if let i = last[n.key] {
-                if out[i].tick == n.tick { continue }
+                // Doubled hits are louder together, so the one that stays takes the higher velocity.
+                if out[i].tick == n.tick { out[i].velocity = max(out[i].velocity, n.velocity); continue }
                 out[i].length = min(out[i].length, n.tick - out[i].tick)
             }
             last[n.key] = out.count
@@ -536,11 +568,17 @@ public extension Style {
         return out
     }
 
+    /// The steps for this style on this keyboard, with only the settings it really needs.
+    func importSteps(for model: KeyboardModel) -> [String] {
+        let used = exportedParts.map { parts[$0]! }
+        return model.styleSteps(setChords: used.contains { $0.tracks.contains { $0.source != nil && !$0.notes.isEmpty } }, chordTable: used.contains { !$0.chords.isEmpty })
+    }
+
     /// What a MIDI file cannot carry, written out to follow at the keyboard.
     func sheet(for model: KeyboardModel) -> String {
         var s = ["\(name): keyboard notes for \(model.rawValue)", "Written by Arranger Bench", "", "IMPORT"]
-        s += model.styleSteps.enumerated().map { "\($0 + 1). \($1)" }
-        s += ["", "SET BY HAND", "Tempo: \(bpm.formatted(.number.precision(.fractionLength(0...2)))) BPM"]
+        s += importSteps(for: model).enumerated().map { "\($0 + 1). \($1)" }
+        s += ["", "SET BY HAND", tempoUnknown == true ? "Tempo: the file named none. Keep the original style's tempo." : "Tempo: \(bpm.formatted(.number.precision(.fractionLength(0...2)))) BPM"]
         for id in exportedParts {
             let cv = parts[id]!
             s += ["", "\(id.title.uppercased()), CHORD VARIATION \(id.cv)  (\(cv.bars) bar\(cv.bars == 1 ? "" : "s"), \(cv.beats)/\(cv.beatUnit), marker \(id.marker))"]
@@ -550,6 +588,7 @@ public extension Style {
                 guard !d.notes.isEmpty else { continue }
                 var line = "  " + t.title.padding(toLength: 7, withPad: " ", startingAt: 0)
                 line += d.program.map { "sound \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\($0)" } ?? "no sound chosen"
+                if let v = d.volume { line += ", volume \(v)" }
                 if let k = d.source { line += ", Key/Chord \(k.name)" }
                 s.append(line)
             }
@@ -587,12 +626,16 @@ public extension Style {
         let minorBefore = from.type.hasPrefix("m") || from.type.hasPrefix("dim")
         let minorAfter = type.hasPrefix("m") || type == "dim"
         var k = key + shift
+        // First bring altered chords back to a plain major or minor chord, then shape that to the new one.
+        let degree = ((k - root) % 12 + 12) % 12, minorTarget = type.hasPrefix("m") || type == "dim"
+        if degree == 6, ["dim", "dim7", "m7b5"].contains(from.type), type != "dim" { k += 1 } else if degree == 8, from.type.hasSuffix("aug") { k -= 1 } else if degree == 5, from.type.hasSuffix("sus4"), type != "sus4" { return clamp(k - (minorTarget ? 2 : 1), 0, 127) }
         switch ((k - root) % 12 + 12) % 12 {
         case 3 where minorBefore && !minorAfter: k += type == "sus4" ? 2 : 1
         case 4 where !minorBefore && minorAfter: k -= 1
         case 4 where type == "sus4": k += 1
         case 7 where type == "dim": k -= 1
         case 10 where type == "Maj" || type == "Maj7": k += 1
+        case 11 where type == "sus4": k -= 1
         case 11 where type == "7" || type == "m7" || type == "m": k -= 1
         case 11 where type == "dim": k -= 2
         default: break

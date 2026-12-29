@@ -4,7 +4,7 @@ A free Mac app for preparing samples and styles for Korg Pa arranger keyboards. 
 
 **[Download the latest version](https://github.com/idangmalka/arranger-bench/releases/latest)** (macOS 14 or later, Apple Silicon and Intel)
 
-> **Not yet tried on a real keyboard.** The exports follow Korg's manuals and have been read back correctly by independent software. Back up your keyboard before importing anything, and please [report how it goes](https://github.com/idangmalka/arranger-bench/issues).
+> **Not yet tried on a real keyboard.** The exports follow Korg's manuals, and the sample formats were read back correctly by [libgig](https://www.linuxsampler.org/libgig/). Back up your keyboard before importing anything, and please [report how it goes](https://github.com/idangmalka/arranger-bench/issues).
 
 This is an independent project. It is not affiliated with or endorsed by Korg or Yamaha.
 
@@ -17,7 +17,7 @@ The app is not notarized by Apple, so macOS blocks it once. Open it, dismiss the
 ![Sample editor](docs/samples.png)
 
 - **Open** WAV, AIFF, FLAC, MP3 and other audio, whole folders, Korg KMP, KSF and KSC, and SF2.
-- **Find the pitch** of every sample, with a mark on the ones worth checking by ear.
+- **Find the pitch** of recordings as you open them, with a mark on the ones worth checking by ear.
 - **Map** by root key, as a drum kit, or as velocity layers by loudness.
 - **Edit** level, attack, fades, trims and loops. You can zoom to the loop points and see the join.
 - **Play** with the mouse or a MIDI keyboard.
@@ -30,7 +30,7 @@ Korg multisamples cannot hold velocity layers or stereo, so each layer and side 
 ![Style editor](docs/styles.png)
 
 - **Open** Korg `.STY` banks and `.SET` folders straight from the keyboard, MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles with their chord tables.
-- **Edit** all 15 sections, with up to six chord variations each, in a piano roll.
+- **Edit** all 15 sections in a piano roll, with up to six chord variations for each Variation and two for the rest.
 - **Record** from a MIDI keyboard over the loop, with metronome and quantize.
 - **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
 - **Export** a MIDI file with Korg's section markers, plus a text file listing what to set on the keyboard.
@@ -41,7 +41,9 @@ Playback uses the Mac's built-in General MIDI sounds, so a style will sound diff
 
 Click **Export** and choose your model. The app shows that model's limits, warns about anything that will not survive, and gives the import steps. It covers the Pa5X, Pa4X, Pa1000, Pa700, Pa3X, Pa900, Pa600 and Pa300, plus KRONOS and Triton for samples.
 
-A style's tempo, track volumes and Key/Chord do not travel in a MIDI import. The text file lists them so you can set them by hand.
+A style's tempo, track volumes and Key/Chord do not travel in a MIDI import. The text file lists the ones the app knows, so you can set them by hand.
+
+To bring a style from the keyboard as MIDI instead of `.STY`, open it in Style Record, go to the Export SMF page, **hold SHIFT** and touch Execute. Without SHIFT you get one section only.
 
 ## What it cannot do
 
@@ -69,4 +71,4 @@ You need Xcode 16 or later.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). See also the [third-party notices](THIRD-PARTY.md).

@@ -37,25 +37,50 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
         return s
     }
 
-    public var styleSteps: [String] {
+    private var isRecent: Bool { [.pa4x, .pa1000, .pa700].contains(self) }
+    private var importPage: String { isRecent ? "Style/Pad Record > Import/Export > Import SMF" : "Style Record > Import: Import SMF" }
+
+    /// How to bring a whole style in. The last two arguments leave out steps the style does not need.
+    public func styleSteps(setChords: Bool = true, chordTable: Bool = true) -> [String] {
         guard isPa else { return ["This keyboard has no arranger styles. Choose a Pa model."] }
+        let hand = "listed in the keyboard notes"
         if self == .pa5x {
-            return ["Open Style Edit, then Menu > Import/Export > Import SMF, and select the file.",
-                    "Set the file type to “MIDI file of an exported Style/Pad”.",
-                    "Touch Execute. Sounds are imported only into empty tracks.",
-                    "Set tempo and track volumes in Home mode, then save the Style."]
+            return ["Copy the file to a USB stick and plug it into the keyboard.",
+                    "Go to Style Edit. For a new style, touch New Style in the menu. For a style you exported from the keyboard, open that style first.",
+                    "Choose Menu > Import/Export > Import SMF and select the file. Set the file type to “MIDI file of an exported Style/Pad” and touch Execute. Sounds are imported only into empty tracks."]
+                + (setChords ? ["In Style Edit > Main, set each track's Chord Root and Type as \(hand)."] : [])
+                + ["For a new style, set the tempo and track volumes \(hand).", "Choose Save Style from the page menu."]
         }
-        let menu = [.pa4x, .pa1000, .pa700].contains(self) ? "Style/Pad Record > Import/Export > Import SMF" : "Style Record > Import: Import SMF"
-        return ["Open \(menu) and select the file.",
-                "Tick Initialize for a new Style. Leave it off if the file came from a Style already on the keyboard.",
-                "Hold SHIFT and touch Execute, so that every section is imported.",
-                "Set tempo and track volumes in the Style Settings, then save the Style."]
+        return ["Copy the file to a USB stick formatted as FAT32 and plug it into the keyboard.",
+                "Press STYLE PLAY. For a style you exported from the keyboard, select that same style first. Press RECORD, then choose to record a new Style, or to edit the current one.",
+                "Go to \(importPage) and select the file. Tick Initialize only for a new Style.",
+                "Hold SHIFT and touch Execute, so that every section is imported."]
+            + (setChords ? ["In the Record pages, set each track's Key/Chord as \(hand), or the track will follow chords from the wrong key."] : [])
+            + (chordTable ? ["In the Chord Table, choose which chords play which chord variation, as \(hand)."] : [])
+            + ["Write the Style. Pick an empty User location for a new one.",
+               "For a new style, set the tempo and track volumes \(hand) and write the Style Settings."
+                + (isRecent ? " If you hear other sounds, tick Original Sound Set on the Main > Volume page." : "")]
+    }
+    /// How to bring in a file that holds one chord variation.
+    public func singleSteps(_ part: PartID) -> [String] {
+        guard isPa else { return styleSteps() }
+        let target = "\(part.title), chord variation \(part.cv)"
+        if self == .pa5x {
+            return ["In Style Edit, select \(target).", "Choose Menu > Import/Export > Import SMF and select the file.", "Touch Execute, then save the Style."]
+        }
+        return ["Select the style and press RECORD to edit it.", "Go to \(importPage) and select the file.", "Set To E/CV to \(target).",
+                "Touch Execute without holding SHIFT, then write the Style."]
     }
     public var sampleSteps: [String] {
         switch self {
-        case .pa5x: ["Open Sample Edit > Menu > Import/Export > Import.", "Import each KMP file in the export, then build a Sound from the multisamples."]
-        case .workstation: ["Load the KSC file from the Disk or Media page. It loads every multisample in the export."]
-        default: ["Open Sampling, then choose Import.", "Import each KMP file in the export, then build a Sound from the multisamples."]
+        case .pa5x: ["Copy the exported folder to a USB stick and plug it into the keyboard.", "Open Sample Edit > Menu > Import/Export > Import, and import each KMP file in the export.",
+                     "In Sound Edit, start from an initialized Sound, and choose the multisample by name for its oscillator. Then save the Sound."]
+        case .workstation: ["Copy the export to a USB stick or disk.", "Load the KSC file from the Disk or Media page. It loads every multisample in the export.", "Build a Program from the multisamples."]
+        default: ["Copy the exported folder to a USB stick formatted as FAT32 and plug it into the keyboard.",
+                  "Press SOUND, then RECORD to enter Sampling mode. Choose Import from the page menu, and import each KMP file in the export.",
+                  "Leave Sampling mode, and start a new Sound" + (isRecent ? " with Initialize Sound in the page menu" : "") + ".",
+                  "On the Sound's Basic > OSC page, choose the RAM bank and pick the multisample by name. Then write the Sound."]
         }
     }
+    public static let exportFromKorg = "On the keyboard, open the style in Style Record, go to the Export SMF page, hold SHIFT and touch Execute. SHIFT exports the whole style, not one section."
 }

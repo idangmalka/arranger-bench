@@ -4,14 +4,13 @@ import SwiftUI
 struct PianoRoll: View {
     @EnvironmentObject var model: AppModel
     @State private var selected = Set<UUID>()
-    @State private var grid = 4            // steps per quarter note
     @State private var view = Viewport()   // in ticks
     @State private var drag: Drag?
     @State private var box: CGRect?
     @State private var everywhere = false
     @State private var velocityDraft: Double?
     @FocusState private var focused: Bool
-    private static var clipboard: [StyleNote] = []
+    private static var clipboard: (notes: [StyleNote], ppq: Int) = ([], 480)
 
     private struct Drag { var ids: Set<UUID>; var resize: Bool; var ticks = 0; var keys = 0; var copy = false }
     private let rowH: CGFloat = 14, gutter: CGFloat = 74
@@ -19,6 +18,7 @@ struct PianoRoll: View {
     private var cv: ChordVariation { model.cv ?? ChordVariation() }
     private var notes: [StyleNote] { cv.tracks[model.track.rawValue].notes }
     private var ppq: Int { model.style.ppq }
+    private var grid: Int { model.recordGrid }   // steps per quarter note
     private var step: Int { max(1, ppq / grid) }
     private var length: Int { cv.length(ppq) }
     private func y(_ key: Int) -> CGFloat { CGFloat(127 - key) * rowH }
@@ -41,6 +41,7 @@ struct PianoRoll: View {
                         .onAppear { fit(w); reveal(sv) }
                         .onChange(of: model.track) { selected = []; reveal(sv) }
                         .onChange(of: model.part) { selected = []; fit(w); reveal(sv) }
+                        .onChange(of: ppq) { selected = []; fit(w); reveal(sv) }
                         .onChange(of: length) { view.clampTo(Double(length), minSpan: Double(ppq)) }
                     }
                     AxisScroller(view: $view, total: Double(length)).padding(.leading, gutter).padding(.vertical, 3)
@@ -63,9 +64,9 @@ struct PianoRoll: View {
     private var tools: some View {
         HStack(spacing: 12) {
             Text(model.track.title).fontWeight(.semibold)
-            Picker("Grid", selection: $grid) {
+            Picker("Grid", selection: $model.recordGrid) {
                 ForEach([(1, "1/4"), (2, "1/8"), (3, "1/8 triplet"), (4, "1/16"), (6, "1/16 triplet"), (8, "1/32")], id: \.0) { Text($0.1).tag($0.0) }
-            }.fixedSize().onChange(of: grid) { model.recordGrid = grid }
+            }.fixedSize()
             Button("Quantize") {
                 let s = step, end = length
                 change("Quantize", selected.isEmpty ? Set(notes.map(\.id)) : selected) { n in
@@ -164,7 +165,7 @@ struct PianoRoll: View {
                 }
                 let bar = cv.barTicks(ppq), beat = max(1, bar / max(1, cv.beats))
                 // Hide lines that would crowd together when zoomed out.
-                let line = CGFloat(step) * k >= 5 ? step : CGFloat(beat) * k >= 5 ? beat : bar
+                let line = CGFloat(step) * k >= 5 ? step : CGFloat(beat) * k >= 5 ? beat : bar * max(1, Int((5 / (Double(bar) * k)).rounded(.up)))
                 for t in stride(from: max(0, Int(view.start) / line * line), through: min(length, Int(view.start + view.span)), by: line) {
                     let a = t % bar == 0 ? 0.7 : t % beat == 0 ? 0.35 : 0.13
                     ctx.fill(Path(CGRect(x: px(t), y: 0, width: t % bar == 0 ? 1.5 : 0.75, height: size.height)), with: .color(.secondary.opacity(a)))
@@ -193,7 +194,7 @@ struct PianoRoll: View {
         .frame(width: w, height: h, alignment: .topLeading).clipped()
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0).onChanged { v in dragging(v, k, rect) }.onEnded { _ in dropped() })
-        .gesture(MagnifyGesture().onChanged { v in view.zoom(1 / max(0.5, min(2, 1 + (v.magnification - 1) * 0.15)), total: Double(length), minSpan: Double(ppq)) })
+        .pinchZoom($view, total: Double(length), minSpan: Double(ppq))
         .onHorizontalScroll { d in view.start += d / k; view.clampTo(Double(length), minSpan: Double(ppq)) }
         .accessibilityRepresentation { accessibleNotes }
     }
@@ -224,6 +225,7 @@ struct PianoRoll: View {
     private func dragging(_ v: DragGesture.Value, _ k: CGFloat, _ rect: (StyleNote) -> CGRect) {
         let keys = NSEvent.modifierFlags
         if drag == nil, box == nil {
+            model.commitEdits()
             focused = true
             let hit = notes.last { $0.tick < length && rect($0).insetBy(dx: -1, dy: -1).contains(v.startLocation) }
             if let hit {
@@ -278,10 +280,12 @@ struct PianoRoll: View {
         model.editPart("Delete Notes") { $0.tracks[model.track.rawValue].notes.removeAll { ids.contains($0.id) } }
         selected = []
     }
-    private func copy() { Self.clipboard = notes.filter { selected.contains($0.id) } }
+    private func copy() { Self.clipboard = (notes.filter { selected.contains($0.id) }, ppq) }
     /// Pastes at the same position, so a pattern can be carried to another section or track.
     private func paste() {
-        let new = Self.clipboard.filter { $0.tick < length }.map { StyleNote(tick: $0.tick, length: min($0.length, length - $0.tick), key: $0.key, velocity: $0.velocity) }
+        let scale = Double(ppq) / Double(Self.clipboard.ppq)
+        let new = Self.clipboard.notes.map { StyleNote(tick: Int(Double($0.tick) * scale), length: max(1, Int(Double($0.length) * scale)), key: $0.key, velocity: $0.velocity) }
+            .filter { $0.tick < length }.map { StyleNote(tick: $0.tick, length: min($0.length, length - $0.tick), key: $0.key, velocity: $0.velocity) }
         guard !new.isEmpty else { return }
         model.editPart("Paste Notes") { $0.tracks[model.track.rawValue].notes += new }
         selected = Set(new.map(\.id))

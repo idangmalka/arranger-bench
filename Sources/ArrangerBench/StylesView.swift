@@ -47,9 +47,12 @@ struct StylesView: View {
             HStack(spacing: 14) {
                 NameField(label: "Style name", value: model.style.name) { n in model.editStyle("Rename Style") { $0.name = n } }.frame(width: 180)
                 HStack(spacing: 4) {
-                    TextField("Tempo", value: Binding(get: { model.style.bpm }, set: { v in model.editStyle("Change Tempo") { $0.bpm = min(max(v, 30), 300) } }), format: .number.precision(.fractionLength(0...2)))
-                        .textFieldStyle(.roundedBorder).frame(width: 56)
-                    Text("BPM").foregroundStyle(.secondary)
+                    EntryField(label: "Tempo", shown: model.style.bpm.formatted(.number.precision(.fractionLength(0...2)).grouping(.never))) { t in
+                        guard let v = Double(t.replacingOccurrences(of: ",", with: ".")) else { return }
+                        model.editStyle("Change Tempo") { $0.bpm = min(max(v, 30), 300); $0.tempoUnknown = nil }
+                    }.frame(width: 56)
+                    Text(model.style.tempoUnknown == true ? "BPM ?" : "BPM").foregroundStyle(model.style.tempoUnknown == true ? .orange : .secondary)
+                        .help(model.style.tempoUnknown == true ? "The file named no tempo. Type the real one." : "Beats per minute")
                 }
                 if let cv = model.cv {
                     // Notes past the end are kept, so shortening and lengthening again loses nothing.
@@ -153,7 +156,7 @@ private struct MixerView: View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
             GridRow {
                 Text("Track"); Text("").gridCellColumns(2); Text("Sound"); Text("Recorded in").help("The key and chord this track was played in. Set the same Key/Chord on the keyboard.")
-                Text("Bank"); Text("LSB"); Text("Program"); Text("Expression"); Text("")
+                Text("Bank"); Text("LSB"); Text("Program"); Text("Volume").help("Heard here and listed in the keyboard notes. Set it by hand on the keyboard."); Text("Expression"); Text("")
             }.font(.caption).foregroundStyle(.secondary)
             ForEach(StyleTrack.allCases) { row($0) }
         }.padding(.horizontal, 12).padding(.vertical, 8)
@@ -177,6 +180,7 @@ private struct MixerView: View {
             number("Bank", d.bankMSB, t, \.bankMSB)
             number("Bank LSB", d.bankLSB, t, \.bankLSB)
             number("Program", d.program, t, \.program)
+            number("Volume", d.volume, t, \.volume)
             ExpressionSlider(track: t, value: d.expression ?? 127)
         }
         .controlSize(.small).opacity(model.effectiveMutes.contains(t.rawValue) ? 0.5 : 1)
@@ -225,8 +229,11 @@ private struct MixerView: View {
         model.editPart("Choose Sound") { $0.tracks[t.rawValue].bankMSB = msb; $0.tracks[t.rawValue].bankLSB = 0; $0.tracks[t.rawValue].program = p }
     }
     private func number(_ label: String, _ v: Int?, _ t: StyleTrack, _ key: WritableKeyPath<TrackData, Int?>) -> some View {
-        TextField("–", value: Binding<Int?>(get: { v }, set: { n in model.editPart("Change \(label)") { $0.tracks[t.rawValue][keyPath: key] = n.map { min(max($0, 0), 127) } } }), format: .number)
-            .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 44).accessibilityLabel("\(t.title) \(label)")
+        EntryField(label: "\(t.title) \(label)", shown: v.map(String.init) ?? "", placeholder: "–") { text in
+            let text = text.trimmingCharacters(in: .whitespaces)
+            guard text.isEmpty || Int(text) != nil else { return }
+            model.editPart("Change \(label)") { $0.tracks[t.rawValue][keyPath: key] = Int(text).map { min(max($0, 0), 127) } }
+        }.multilineTextAlignment(.trailing).frame(width: 44)
     }
 }
 

@@ -22,7 +22,16 @@ struct SamplePlan: Sendable {
     var items: [String] = []
 
     static func make(_ list: [Multisample], _ format: SampleFormat, _ model: KeyboardModel, name: String) throws -> SamplePlan {
-        var p = SamplePlan()
+        var p = SamplePlan(), list = list
+        // Every file meant for a Korg must respect its limits, whatever the format.
+        if format == .kit || format == .soundFont && model.isPa {
+            list = try list.map { m in Multisample(name: m.name, zones: try m.zones.map { try Korg.prepare($0, &p.notes) }) }
+        } else if format == .wav, list.contains(where: { $0.zones.contains { !KeyboardModel.sampleRates.contains($0.sampleRate) || $0.frames > KeyboardModel.maxSampleFrames } }) {
+            p.notes.append("Some files are outside what Korg keyboards load: 11,025–48,000 Hz and about a million frames. They are exported unchanged.")
+        }
+        if format != .korg, list.contains(where: { $0.zones.contains { $0.korgLevel != 0 } }) {
+            p.notes.append("Korg's level offsets are not included in this format, so the balance between samples may differ.")
+        }
         switch format {
         case .korg:
             let e = try Korg.export(list, named: name, for: model)
@@ -44,7 +53,7 @@ struct SamplePlan: Sendable {
             if !model.readsSoundFonts { p.notes.append("The \(model.rawValue) manual does not list SoundFont import. Choose Korg multisamples.") }
             p.files = [("\(clean(name)).sf2", try SoundFont.write(out, name: name))]
             p.items = out.map(\.name)
-            p.steps = model.sampleSteps.prefix(1) + ["Select the SF2 file."]
+            p.steps = model.isPa ? ["Copy the file to a USB stick and plug it into the keyboard.", "Open the Import page as for a KMP file, and select the SF2 file."] : []
         case .wav, .kit:
             var used = Set<String>()
             for m in list {
@@ -57,7 +66,7 @@ struct SamplePlan: Sendable {
                 }
             }
             if p.files.isEmpty { throw FormatError("There are no samples to export.") }
-            p.steps = format == .kit ? ["Load the WAV files as samples.", "Create a Drum Kit, and give each key below its sample."] : []
+            p.steps = format == .kit ? ["Copy the folder to a USB stick and load the WAV files in Sampling mode.", "Create a Drum Kit, and give each key below its sample."] : []
         }
         return p
     }
@@ -81,6 +90,7 @@ struct ExportSheet: View {
     @State private var everything = true
     @State private var plan: Result<SamplePlan, Error>?
 
+    private var target: KeyboardModel { kind == .style && !model.keyboard.isPa ? .pa4x : model.keyboard }
     private var list: [Multisample] { everything ? model.banks : [model.current] }
     private var name: String { everything && model.banks.count > 1 ? model.projectURL?.deletingPathExtension().lastPathComponent ?? model.current.name : model.current.name }
 
@@ -88,7 +98,7 @@ struct ExportSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(kind == .style ? "Export Style" : "Export Samples").font(.title2.bold())
             Form {
-                Picker("Keyboard", selection: $model.keyboard) {
+                Picker("Keyboard", selection: Binding(get: { target }, set: { model.choose($0) })) {
                     ForEach(KeyboardModel.allCases.filter { kind == .samples || $0.isPa }) { Text($0.rawValue).tag($0) }
                 }
                 if kind == .samples {
@@ -111,8 +121,7 @@ struct ExportSheet: View {
             }
         }
         .padding(20).frame(width: 540)
-        .task(id: "\(model.keyboard.rawValue)\(format.rawValue)\(everything)") { await prepare() }
-        .onAppear { if !model.keyboard.isPa, kind == .style { model.keyboard = .pa4x } }
+        .task(id: "\(target.rawValue)\(format.rawValue)\(everything)") { await prepare() }
     }
 
     private var ready: Bool {
@@ -121,7 +130,7 @@ struct ExportSheet: View {
         return false
     }
     private var checks: [String] {
-        if kind == .style { return model.style.exportNotes(for: model.keyboard) }
+        if kind == .style { return model.style.exportNotes(for: target) }
         if case .success(let p) = plan { return p.notes }
         return []
     }
@@ -140,8 +149,8 @@ struct ExportSheet: View {
                 Text("\(p.files.count) file\(p.files.count == 1 ? "" : "s"), \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
             }
             ForEach(checks, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true) }
-            if checks.isEmpty { Label("Ready for the \(model.keyboard.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
-            let steps = kind == .style ? model.keyboard.styleSteps : (try? plan?.get())?.steps ?? []
+            if checks.isEmpty { Label("Ready for the \(target.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
+            let steps = kind == .style ? model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? []
             let items = kind == .style ? [] : (try? plan?.get())?.items ?? []
             if !items.isEmpty {
                 Text("Contents").font(.headline).padding(.top, 4)
@@ -159,7 +168,7 @@ struct ExportSheet: View {
     private func prepare() async {
         guard kind == .samples else { return }
         plan = nil
-        let list = list, format = format, keyboard = model.keyboard, name = name
+        let list = list, format = format, keyboard = target, name = name
         let r = await Task.detached(priority: .userInitiated) { Result { try SamplePlan.make(list, format, keyboard, name: name) } }.value
         if !Task.isCancelled { plan = r }
     }
@@ -173,13 +182,13 @@ struct ExportSheet: View {
             let written: URL
             if kind == .style {
                 let s = model.style
-                written = try Exporter.write([("\(SamplePlan.clean(s.name)).mid", s.midi(for: model.keyboard).data())], sheet: s.sheet(for: model.keyboard), into: folder)
+                written = try Exporter.write([("\(SamplePlan.clean(s.name)).mid", s.midi(for: target).data())], sheet: s.sheet(for: target), into: folder)
             } else {
                 let plan = try self.plan!.get()
-                written = try Exporter.write(plan.files, sheet: plan.steps.isEmpty ? nil : plan.sheet(name, model.keyboard), into: folder)
+                written = try Exporter.write(plan.files, sheet: plan.steps.isEmpty ? nil : plan.sheet(name, target), into: folder)
             }
             model.export = nil
-            let steps = kind == .style ? model.keyboard.styleSteps : (try? plan?.get())?.steps ?? []
+            let steps = kind == .style ? model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? []
             // The sheet must close before another can open.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 model.notice = .init(title: "Exported “\(written.lastPathComponent)”", lines: steps.enumerated().map { "\($0 + 1). \($1)" }, reveal: written)

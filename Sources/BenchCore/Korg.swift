@@ -40,6 +40,20 @@ public enum Korg {
         return w.data
     }
 
+    static let maxDecodedBytes = 3 << 30
+    /// Samples already read for one bank. Regions that share a file share its memory, and a small file cannot unpack without end.
+    private final class Cache {
+        var zones: [URL: Zone] = [:], bytes = 0
+        func read(_ u: URL) throws -> Zone {
+            if let z = zones[u] { return z }
+            let z = try readKSF(u, following: 0)
+            bytes += z.frames * 4
+            guard bytes <= maxDecodedBytes else { throw FormatError("The bank unpacks to more than 3 GB, which is too much to open.") }
+            zones[u] = z
+            return z
+        }
+    }
+
     public static func readKSF(_ url: URL) throws -> Zone { try readKSF(url, following: 0) }
 
     private static func readKSF(_ url: URL, following depth: Int) throws -> Zone {
@@ -61,7 +75,7 @@ public enum Korg {
             throw FormatError("\(file) is part of a sample split across disks, which is not supported.")
         }
         var d = ByteReader(smd)
-        let rate = try d.be32(), attr = Int(try d.u8())
+        let rate = try Zone.checkedRate(Double(try d.be32()), file), attr = Int(try d.u8())
         try d.skip(1)
         let nch = Int(try d.u8()), bits = Int(try d.u8()), count = try d.be32()
         guard attr & Attr.compressed == 0 else { throw FormatError("\(file) uses Korg compression, which is not supported.") }
@@ -115,7 +129,8 @@ public enum Korg {
         return w.data
     }
 
-    public static func readKMP(_ url: URL) throws -> (multisample: Multisample, warnings: [String]) {
+    public static func readKMP(_ url: URL) throws -> (multisample: Multisample, warnings: [String]) { try readKMP(url, Cache()) }
+    private static func readKMP(_ url: URL, _ cache: Cache) throws -> (multisample: Multisample, warnings: [String]) {
         let c = try chunks(try Data(contentsOf: url))
         guard let msp = c["MSP1"], let rlp = c["RLP1"] else {
             throw FormatError("\(url.lastPathComponent) is not a Korg multisample.")
@@ -144,7 +159,8 @@ public enum Korg {
                 warnings.append("\(name): \(file) is missing."); continue
             }
             do {
-                var z = try readKSF(u)
+                var z = try cache.read(u)
+                z.id = UUID()
                 z.root = key & 0x7F; z.fixedPitch = key & 0x80 != 0; z.tune = tune; z.korgLevel = level; z.rootFromFile = true
                 z.low = min(low, top); z.high = top
                 out.zones.append(z)
@@ -157,16 +173,18 @@ public enum Korg {
         let text = String(decoding: try Data(contentsOf: url), as: UTF8.self)
         let folder = url.deletingLastPathComponent(), own = url.deletingPathExtension()
         var out: [Multisample] = [], warnings: [String] = [], loose = Multisample(name: own.lastPathComponent)
+        let cache = Cache()
+        var listed = Set<String>()
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            guard !line.isEmpty, !line.hasPrefix("#"), listed.insert(line.uppercased()).inserted else { continue }
             let ext = (line as NSString).pathExtension.uppercased()
             guard ext == "KMP" || ext == "KSF" else { continue }
             guard let u = find(line, in: [own, folder]) else { warnings.append("\(line) is missing."); continue }
             do {
                 if ext == "KMP" {
-                    let r = try readKMP(u); out.append(r.multisample); warnings += r.warnings
-                } else { loose.zones.append(try readKSF(u)) }
+                    let r = try readKMP(u, cache); out.append(r.multisample); warnings += r.warnings
+                } else { loose.zones.append(try cache.read(u)) }
             } catch { warnings.append(error.localizedDescription) }
         }
         if !loose.zones.isEmpty { out.append(loose) }
@@ -188,6 +206,24 @@ public enum Korg {
                 for i in j.zones.indices { j.zones[i].channels.append(m.zones[i].channels[0]) }
                 out[out.count - 1] = j
             } else { out.append(m) }
+        }
+        return out
+    }
+
+    /// Lower-case paths of the KMP and KSF files that these KSC and KMP files load, so a folder is not read twice.
+    public static func referenced(by lists: [URL]) -> Set<String> {
+        var out = Set<String>()
+        for u in lists {
+            let own = u.deletingPathExtension(), folder = u.deletingLastPathComponent()
+            guard let data = try? Data(contentsOf: u) else { continue }
+            var names: [String] = []
+            if u.pathExtension.lowercased() == "ksc" {
+                names = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            } else if let rlp = try? chunks(data)["RLP1"] {
+                var r = ByteReader(rlp)
+                while r.remaining >= 18 { try? r.skip(6); names.append((try? r.text(12)) ?? "") }
+            }
+            for n in Set(names) { if let f = find(n, in: [own, folder]) { out.insert(f.standardizedFileURL.path.lowercased()) } }
         }
         return out
     }
@@ -226,9 +262,19 @@ public enum Korg {
             stereoUsed = stereoUsed || stereo
             for (ln, layer) in layers.enumerated() {
                 let zones = try layer.indices.map { try prepare(ms.zones[$0], &out.notes) }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
-                guard Set(zones.map(\.high)).count == zones.count else {
-                    throw FormatError("In “\(ms.name)”, two samples end on the same key in one velocity layer. Use Auto map, or give them different velocity ranges.")
+                // KMP plays one sample per key. Where zones overlap, the narrower one is the special case, so it wins.
+                var owner = [Int?](repeating: nil, count: 128)
+                for (i, z) in zones.enumerated() {
+                    for k in z.low...max(z.low, z.high) { if let o = owner[k], zones[o].high - zones[o].low <= z.high - z.low { continue }; owner[k] = i }
                 }
+                for (i, z) in zones.enumerated() {
+                    guard owner.contains(i) else {
+                        throw FormatError("In “\(ms.name)”, “\(z.name)” is hidden behind other samples on the same keys. Use Map > Auto Map or Drum Map, or give them different velocity ranges.")
+                    }
+                    let lost = (z.low...max(z.low, z.high)).filter { owner[$0] != i }
+                    if let a = lost.first, let b = lost.last { out.notes.append("“\(z.name)” overlaps another sample, so it does not play on some keys from \(noteName(a)) to \(noteName(b)). A Korg multisample has one sample per key.") }
+                }
+                let topKey = owner.lastIndex { $0 != nil }!
                 let layerMark = layers.count > 1 ? "\(ln + 1)" : ""
                 // One stem for both sides, so a stereo pair shares its name. Eight characters is the format's limit.
                 var stem = "", n = 1
@@ -240,21 +286,23 @@ public enum Korg {
                     let suffix = stereo ? model.stereoSuffixes[side] : ""
                     let label = (layers.count > 1 ? " v\(ln + 1)" : "") + suffix
                     let name = String(asciiFold(ms.name).prefix(16 - label.count)) + label, file = stem + suffix
-                    var regions: [(Int, Int, Int, Int, Bool, String)] = [], next = 0
-                    func add(_ z: Zone, _ audio: [Float], _ top: Int) {
-                        let f = String(format: "MS%03d%03d.KSF", number % 1000, regions.count)
-                        out.files.append(("\(folder)/\(file)/\(f)", ksf(name: z.name, samples: audio, sampleRate: z.sampleRate, loop: z.validLoop, number: regions.count)))
-                        out.audioBytes += audio.count * 2
+                    var regions: [(Int, Int, Int, Int, Bool, String)] = [], written: [Int: String] = [:]
+                    func add(_ z: Zone, _ audio: [Float], _ top: Int, _ index: Int) {
+                        // A sample that returns on higher keys is stored once and used twice.
+                        let f = written[index] ?? String(format: "MS%03d%03d.KSF", number % 1000, written.count)
+                        if written[index] == nil {
+                            out.files.append(("\(folder)/\(file)/\(f)", ksf(name: z.name, samples: audio, sampleRate: z.sampleRate, loop: z.validLoop, number: written.count)))
+                            out.audioBytes += audio.count * 2
+                            written[index] = f
+                        }
                         regions.append((z.root, top, z.tune, z.korgLevel, z.fixedPitch, f))
                     }
-                    for z in zones {
-                        if z.low > next {
-                            var quiet = Zone(name: "Silence", sampleRate: z.sampleRate, channels: [[Float](repeating: 0, count: 64)])
-                            quiet.root = z.low - 1
-                            add(quiet, quiet.channels[0], z.low - 1)
-                        } else if z.low < next, side == 0 { out.notes.append("“\(z.name)” overlapped its neighbour and now starts at \(noteName(next)).") }
-                        add(z, z.channels[min(side, z.channels.count - 1)], z.high)
-                        next = z.high + 1
+                    for k in 0...topKey where k == topKey || owner[k] != owner[k + 1] {
+                        if let i = owner[k] { add(zones[i], zones[i].channels[min(side, zones[i].channels.count - 1)], k, i) } else {
+                            var quiet = Zone(name: "Silence", sampleRate: zones[0].sampleRate, channels: [[Float](repeating: 0, count: 64)])
+                            quiet.root = k
+                            add(quiet, quiet.channels[0], k, -1)
+                        }
                     }
                     guard regions.count <= 128 else { throw FormatError("“\(ms.name)” needs \(regions.count) key zones in one layer; KMP allows 128.") }
                     out.files.append(("\(folder)/\(file).KMP", kmp(name: name, number: number, regions: regions)))
@@ -281,7 +329,7 @@ public enum Korg {
     }
 
     /// Brings a sample inside the limits every Pa manual states: 11,025 to 48,000 Hz and 1,048,576 frames.
-    static func prepare(_ zone: Zone, _ notes: inout [String]) throws -> Zone {
+    public static func prepare(_ zone: Zone, _ notes: inout [String]) throws -> Zone {
         var z = zone
         if !KeyboardModel.sampleRates.contains(z.sampleRate) {
             let to = z.sampleRate == 88_200 || z.sampleRate == 176_400 ? 44_100 : z.sampleRate > 48_000 ? 48_000 : 22_050

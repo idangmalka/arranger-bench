@@ -8,6 +8,11 @@ extension Zone {
         if let l, l.end > frames, l.end <= frames + 2 { loop = SampleLoop(start: l.start, end: frames) }
         if validLoop == nil { loop = nil }
     }
+    /// A rate of zero or a few hertz comes from a damaged file, and nothing could be done with the audio.
+    static func checkedRate(_ rate: Double, _ file: String) throws -> Int {
+        guard (1000...768_000).contains(rate) else { throw FormatError("\(file) has an unusable sample rate.") }
+        return Int(rate)
+    }
 }
 
 public enum AudioFiles {
@@ -17,18 +22,25 @@ public enum AudioFiles {
         do { file = try AVAudioFile(forReading: url) } catch {
             throw FormatError("\(url.lastPathComponent) is not audio that macOS can read.")
         }
-        let n = AVAudioFrameCount(clamp(file.length, 0, Int64(UInt32.max)))
-        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: n) else {
+        let rate = try Zone.checkedRate(file.fileFormat.sampleRate, url.lastPathComponent), lanes = min(2, Int(file.processingFormat.channelCount))
+        guard file.length > 0, let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1 << 18) else {
             throw FormatError("\(url.lastPathComponent) contains no audio.")
         }
-        try file.read(into: buf)
-        guard let p = buf.floatChannelData else { throw FormatError("\(url.lastPathComponent) could not be decoded.") }
-        let chans = (0..<min(2, Int(buf.format.channelCount))).map {
-            // A damaged float file can hold NaN or infinity, which would spoil every later calculation.
-            UnsafeBufferPointer(start: p[$0], count: Int(buf.frameLength)).map { $0.isFinite ? $0 : 0 }
+        // Compressed silence can unpack to gigabytes. Korg's longest sample is about a million frames.
+        guard file.length <= 1 << 26 else {
+            throw FormatError("\(url.lastPathComponent) is \(Int(Double(file.length) / Double(rate) / 60)) minutes long, too long for a sample. Cut it into notes first.")
         }
-        var z = Zone(name: url.deletingPathExtension().lastPathComponent,
-                     sampleRate: Int(file.fileFormat.sampleRate), channels: chans)
+        var chans = [[Float]](repeating: [], count: lanes)
+        for c in chans.indices { chans[c].reserveCapacity(Int(file.length)) }
+        // One read can return less than was asked for, so keep going to the end.
+        while file.framePosition < file.length {
+            try file.read(into: buf)
+            guard buf.frameLength > 0 else { break }
+            guard let p = buf.floatChannelData else { throw FormatError("\(url.lastPathComponent) could not be decoded.") }
+            // A damaged float file can hold NaN or infinity, which would spoil every later calculation.
+            for c in chans.indices { chans[c] += UnsafeBufferPointer(start: p[c], count: Int(buf.frameLength)).lazy.map { $0.isFinite ? $0 : 0 } }
+        }
+        var z = Zone(name: url.deletingPathExtension().lastPathComponent, sampleRate: rate, channels: chans)
         if let d = try? Data(contentsOf: url, options: .mappedIfSafe), let s = try? smpl(d) ?? inst(d) {
             z.root = s.root; z.tune = s.tune; z.rootFromFile = true
             z.setStoredLoop(s.loop)

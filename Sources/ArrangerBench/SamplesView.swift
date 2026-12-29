@@ -45,7 +45,7 @@ struct SamplesView: View {
                 Button("Detect Pitch") { model.detect() }.help("Find the root key and tuning")
                 Menu("Map") {
                     Button("Auto Map by Root Key") { model.editSamples("Auto Map") { $0.autoMap() } }
-                    Button("Drum Map, One per Key from C2") { model.editSamples("Drum Map") { $0.mapDrums() } }
+                    Button("Drum Map, One per Key from C2") { model.drumMap() }
                     Button("Velocity Layers by Loudness") { model.layerByLoudness() }
                 }.fixedSize().help("Mapping always covers the whole multisample")
                 Menu("Process") { ProcessItems(model: model) }.fixedSize()
@@ -94,14 +94,17 @@ struct SamplesView: View {
         func field(_ label: String, _ key: WritableKeyPath<Zone, Int>, _ range: ClosedRange<Int>, isKey: Bool = false) -> some View {
             GridRow {
                 Text(label)
-                ValueField(label: label, value: z[keyPath: key], range: range, isKey: isKey) { v in
+                let change: (@escaping (Int) -> Int) -> Void = { f in
                     model.editZones(ids, "Change \(label)", merge: "\(label)\(z.id)") {
+                        let v = min(max(f($0[keyPath: key]), range.lowerBound), range.upperBound)
                         $0[keyPath: key] = v
                         // Keep ranges the right way round for every sample being edited.
                         if key == \Zone.low { $0.high = max($0.high, v) } else if key == \Zone.high { $0.low = min($0.low, v) }
                         if key == \Zone.velLow { $0.velHigh = max($0.velHigh, v) } else if key == \Zone.velHigh { $0.velLow = min($0.velLow, v) }
                     }
                 }
+                ValueField(label: label, value: z[keyPath: key], range: range, isKey: isKey, mixed: Set(picked.map { $0[keyPath: key] }).count > 1,
+                           step: { d in change { $0 + d } }) { v in change { _ in v } }
             }
         }
         return ScrollView {
@@ -246,7 +249,7 @@ struct WaveformEditor: View {
                 }
             }.onEnded { _ in if let d = draft { setLoop(d) }; draft = nil; grab = nil })
             .simultaneousGesture(TapGesture().onEnded { picked = nil })
-            .gesture(MagnifyGesture().onChanged { v in view.zoom(1 / max(0.5, min(2, 1 + (v.magnification - 1) * 0.15)), total: total, minSpan: 64) })
+            .pinchZoom($view, total: total, minSpan: 64)
             .onHorizontalScroll { d in view.start += d * per; view.clampTo(total, minSpan: 64) }
         }
         .frame(minHeight: 110)

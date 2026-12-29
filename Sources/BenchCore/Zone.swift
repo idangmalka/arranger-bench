@@ -50,6 +50,13 @@ public struct Zone: Identifiable, Equatable, Sendable, Codable {
     }
     public var peak: Float { channels.map { $0.isEmpty ? 0 : vDSP.maximumMagnitude($0) }.max() ?? 0 }
 
+    /// One channel to measure pitch and loops on. When the two sides cancel each other, the left side stands in for the mix.
+    public var forAnalysis: [Float] {
+        let m = mono
+        guard isStereo, !m.isEmpty, vDSP.maximumMagnitude(m) < 0.25 * peak else { return m }
+        return vDSP.maximumMagnitude(channels[0]) >= vDSP.maximumMagnitude(channels[1]) ? channels[0] : channels[1]
+    }
+
     /// The loop if it lies inside the audio, else nil.
     public var validLoop: SampleLoop? {
         guard let l = loop, l.start >= 0, l.end <= frames, l.length > 1 else { return nil }
@@ -86,11 +93,11 @@ public extension Zone {
 
     /// Loudest 50 ms RMS, which tracks perceived power better than the whole-file average.
     var loudnessDb: Double {
-        let x = mono, w = max(1, sampleRate / 20)
+        let w = max(1, sampleRate / 20)
         var best = 0.0, i = 0
-        while i < x.count {
-            let s = x[i..<min(i + w, x.count)]
-            best = max(best, Double(vDSP.meanSquare(s)))
+        while i < frames {
+            // Average the power of the sides, not their sum, which can cancel out.
+            best = max(best, channels.map { Double(vDSP.meanSquare($0[i..<min(i + w, frames)])) }.reduce(0, +) / Double(channels.count))
             i += w
         }
         return best > 0 ? 10 * log10(best) : -.infinity
@@ -128,7 +135,7 @@ public extension Zone {
     /// Imperfect joins are crossfaded, so the result does not click.
     @discardableResult
     mutating func autoLoop() -> Double? {
-        let x = mono, w = clamp(sampleRate / 100, 64, 1024), hop = max(1, sampleRate / 100)
+        let x = forAnalysis, w = clamp(sampleRate / 100, 64, 1024), hop = max(1, sampleRate / 100)
         guard x.count > 8 * w else { return nil }
         // The sustain runs from just after the loudest moment to where the sound starts to die away.
         let env = stride(from: 0, to: x.count - hop, by: hop).map { Double(vDSP.rootMeanSquare(x[$0..<$0 + hop])) }
@@ -143,8 +150,12 @@ public extension Zone {
             let expected = min(1, mid / max(early, 1e-9)) * mid
             if let ok = env[..<(tail + 1)].lastIndex(where: { $0 > expected * 0.7 }) { stop = min(stop, max(first + 4 * w, (ok - 1) * hop)) }
         }
-        let shortest = max(2 * w, sampleRate / 20)
+        // A loop that is not a whole number of cycles plays at a different pitch from the attack.
+        let pitch = PitchDetector.detect(x, sampleRate: sampleRate)
+        let period = pitch.flatMap { $0.isUncertain ? nil : Double(sampleRate) / $0.frequency }
+        var shortest = max(2 * w, sampleRate / 20)
         guard stop - first > shortest else { return nil }
+        if let period { shortest = max(shortest, min(Int(3 * period), (stop - first) / 2)) }
 
         return x.withUnsafeBufferPointer { p -> (Int, Int, Double)? in
             let base = p.baseAddress!
@@ -161,13 +172,30 @@ public extension Zone {
             for part in [1.0, 0.9, 0.75, 0.6] {
                 let e = first + Int(Double(stop - first) * part), hi = e - shortest
                 guard hi > first else { continue }
-                let step = max(1, (hi - first) / 3000)
                 func consider(_ s: Int) {
                     let m = match(s, e)
                     // Longer loops sound less static, so they win near-ties.
                     let v = m + 0.03 * Float(e - s) / Float(stop - first)
                     if v > best.v { best = (s, e, v, m) }
                 }
+                if let period {
+                    let few = max(1, Int((Double(shortest) / period).rounded(.up))), many = Int(Double(e - first) / period)
+                    guard many >= few else { continue }
+                    /// How far a loop of `n` cycles may miss before it is about 3 cents out.
+                    func slack(_ n: Int) -> Int { max(1, min(Int(period / 8), Int(Double(n) * period * 0.0017))) }
+                    var chosen = 0
+                    for n in stride(from: few, through: many, by: max(1, (many - few) / 600)) {
+                        let at = e - Int((Double(n) * period).rounded()), was = best.v
+                        for d in [-1.0, -0.5, 0, 0.5, 1] { let s = at + Int(d * Double(slack(n))); if s >= first, s < hi { consider(s) } }
+                        if best.v > was { chosen = n }
+                    }
+                    if best.e == e, chosen > 0 {
+                        let at = e - Int((Double(chosen) * period).rounded()), k = slack(chosen)
+                        for s in max(first, at - k)...max(first, min(hi, at + k)) { consider(s) }
+                    }
+                    continue
+                }
+                let step = max(1, (hi - first) / 3000)
                 for s in stride(from: first, to: hi, by: step) { consider(s) }
                 if best.e == e { let c = best.s; for s in max(first, c - step)...min(hi, c + step) { consider(s) } }
             }
@@ -236,7 +264,8 @@ public extension Multisample {
         let pitched = new.filter { $0.detected != nil || $0.rootFromFile }
         if zones.isEmpty {
             zones = new
-            if pitched.count * 2 < new.count { mapDrums() } else { autoMap() }
+            if pitched.count * 2 < new.count { return mapDrums() }
+            autoMap()
             return []
         }
         if pitched.count == new.count, isAutoMapped { zones += new; autoMap(); return [] }
@@ -257,12 +286,15 @@ public extension Multisample {
         return left
     }
 
-    /// Drum mode: one sample per key, upwards from `start`, each at its original pitch.
-    mutating func mapDrums(from start: Int = 36) {
-        for i in zones.indices {
-            let k = min(start + i, 127)
-            zones[i].low = k; zones[i].high = k; zones[i].root = k; zones[i].tune = 0
-        }
+    /// Drum mode: one sample per key, from C2 up and then down from B1, each at its original pitch.
+    /// Takes out and returns the samples for which no key was left.
+    @discardableResult
+    mutating func mapDrums() -> [Zone] {
+        let keys = Array(36...127) + (0..<36).reversed()
+        let left = Array(zones.dropFirst(keys.count))
+        zones = Array(zones.prefix(keys.count))
+        for (i, k) in zip(zones.indices, keys) { zones[i].low = k; zones[i].high = k; zones[i].root = k; zones[i].tune = 0 }
+        return left
     }
 
     /// Zone indices grouped by velocity range, softest first.
@@ -301,6 +333,9 @@ public extension Zone {
     /// Converts to another sample rate, moving the loop with the audio.
     func resampled(to rate: Int) throws -> Zone {
         guard rate != sampleRate, frames > 0 else { return self }
+        guard sampleRate > 0, rate > 0, Double(frames) * Double(rate) / Double(sampleRate) < 4e9, frames < 1 << 31 else {
+            throw FormatError("“\(name)” has an unusable sample rate of \(sampleRate) Hz.")
+        }
         guard let from = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
               let to = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1) else {
             throw FormatError("“\(name)” has an unusable sample rate of \(sampleRate) Hz.")

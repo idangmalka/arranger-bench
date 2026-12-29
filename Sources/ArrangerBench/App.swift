@@ -22,10 +22,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let m = model else { return .terminateNow }
-            guard m.isDirty else { m.finish(); return .terminateNow }
-            // Saving takes a moment, so quit again once the work is safe.
-            m.whenSafe { m.finish(); DispatchQueue.main.async { exit(0) } }
-            return .terminateCancel
+            m.commitEdits()
+            guard m.busy != nil || m.isDirty else { m.finish(); return .terminateNow }
+            // The answer may come at once, or later if something still has to be written.
+            var answer: Bool?, late = false
+            m.afterWork {
+                m.whenSafe { ok in
+                    if ok { m.finish() }
+                    if late { a.reply(toApplicationShouldTerminate: ok) } else { answer = ok }
+                }
+            }
+            if let answer { return answer ? .terminateNow : .terminateCancel }
+            late = true
+            return .terminateLater
         }
     }
     func application(_ a: NSApplication, open urls: [URL]) {
@@ -61,10 +70,12 @@ struct ArrangerBenchApp: App {
         .commands { commands }
     }
 
+    private var isBusy: Bool { model.busy != nil || model.export != nil || model.styleChoice != nil }
+
     @CommandsBuilder private var commands: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("New Project") { model.newProject() }.keyboardShortcut("n")
-            Button("Open…") { model.openPanel() }.keyboardShortcut("o")
+            Button("New Project") { model.newProject() }.keyboardShortcut("n").disabled(isBusy)
+            Button("Open…") { model.openPanel() }.keyboardShortcut("o").disabled(isBusy)
             Menu("Open Recent") {
                 ForEach(NSDocumentController.shared.recentDocumentURLs, id: \.self) { u in
                     Button(u.deletingPathExtension().lastPathComponent) { model.open([u]) }
@@ -75,16 +86,16 @@ struct ArrangerBenchApp: App {
         }
         CommandGroup(replacing: .saveItem) {
             Button("Close") { NSApp.keyWindow?.sheetParent == nil ? NSApp.terminate(nil) : () }.keyboardShortcut("w")
-            Button("Save") { model.save() }.keyboardShortcut("s")
-            Button("Save As…") { model.save(as: true) }.keyboardShortcut("s", modifiers: [.command, .shift])
+            Button("Save") { model.save() }.keyboardShortcut("s").disabled(isBusy)
+            Button("Save As…") { model.save(as: true) }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(isBusy)
             Divider()
-            Button("Export…") { model.export = model.workspace == .samples ? .samples : .style }.keyboardShortcut("e")
-                .disabled(model.workspace == .samples ? !model.hasSamples : model.style.exportedParts.isEmpty)
-            Button("Export This Chord Variation…") { exportPart() }.disabled(model.workspace == .samples || model.cv?.isEmpty != false)
+            Button("Export…") { model.showExport() }.keyboardShortcut("e")
+                .disabled(isBusy || model.workspace == .samples ? isBusy || !model.hasSamples : model.style.exportedParts.isEmpty)
+            Button("Export This Chord Variation…") { exportPart() }.disabled(isBusy || model.workspace == .samples || model.cv?.isEmpty != false)
         }
         CommandGroup(replacing: .undoRedo) {
-            Button(model.undoTitle) { undoOrRedo(model.canUndo, #selector(UndoManager.undo), model.undo) }.keyboardShortcut("z").disabled(!model.canUndo)
-            Button(model.redoTitle) { undoOrRedo(model.canRedo, #selector(UndoManager.redo), model.redo) }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(!model.canRedo)
+            Button(model.undoTitle) { model.undo() }.keyboardShortcut("z").disabled(isBusy || !model.canUndo && model.pendingEdit == nil)
+            Button(model.redoTitle) { model.redo() }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(isBusy || !model.canRedo)
         }
         CommandGroup(after: .toolbar) {
             Button("Samples") { model.workspace = .samples }.keyboardShortcut("1")
@@ -95,24 +106,26 @@ struct ArrangerBenchApp: App {
             Group {
                 Button("Detect Pitch") { model.detect() }.keyboardShortcut("d")
                 Button("Auto Map") { model.editSamples("Auto Map") { $0.autoMap() } }.keyboardShortcut("m", modifiers: [.command, .shift])
-                Button("Drum Map") { model.editSamples("Drum Map") { $0.mapDrums() } }
+                Button("Drum Map") { model.drumMap() }
                 Button("Velocity Layers") { model.layerByLoudness() }
                 Divider()
                 ProcessItems(model: model)
-            }.disabled(model.workspace != .samples || model.current.zones.isEmpty)
+            }.disabled(isBusy || model.workspace != .samples || model.current.zones.isEmpty)
         }
         CommandGroup(replacing: .help) {
             Link("Arranger Bench Help", destination: URL(string: "https://github.com/idangmalka/arranger-bench#readme")!)
             Link("Report a Problem", destination: URL(string: "https://github.com/idangmalka/arranger-bench/issues")!)
         }
     }
-    private func undoOrRedo(_ can: Bool, _ sel: Selector, _ act: () -> Void) { if can { NSApp.keyWindow?.makeFirstResponder(nil); act() } }
 
     private func exportPart() {
+        model.commitEdits()
         let p = NSSavePanel()
         p.nameFieldStringValue = "\(SamplePlan.clean(model.style.name)) \(model.part.marker).mid"
         guard p.runModal() == .OK, let u = p.url else { return }
-        do { try model.style.midi(only: model.part, for: model.keyboard).data().write(to: u, options: .atomic) } catch { model.fail("Export failed", error) }
+        do { try model.style.midi(only: model.part, for: model.keyboard).data().write(to: u, options: .atomic)
+            model.notice = .init(title: "Exported “\(u.lastPathComponent)”", lines: model.keyboard.singleSteps(model.part).enumerated().map { "\($0 + 1). \($1)" }, reveal: u)
+        } catch { model.fail("Export failed", error) }
     }
 }
 
@@ -160,7 +173,7 @@ struct ContentView: View {
                         .help("Listening to \(model.devices.joined(separator: ", "))").accessibilityLabel("MIDI connected")
                 }
                 Button { model.openPanel() } label: { Label("Open", systemImage: "folder") }.help("Open samples, banks, styles or a project")
-                Button { model.export = model.workspace == .samples ? .samples : .style } label: { Label("Export", systemImage: "square.and.arrow.up") }
+                Button { model.showExport() } label: { Label("Export", systemImage: "square.and.arrow.up") }
                     .help("Export for your keyboard")
                     .disabled(model.workspace == .samples ? !model.hasSamples : model.style.exportedParts.isEmpty)
             }

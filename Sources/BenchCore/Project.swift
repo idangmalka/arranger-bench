@@ -86,6 +86,7 @@ extension Zone {
         low = clamp(low, 0, 127); high = clamp(high, low, 127)
         velLow = clamp(velLow, 1, 127); velHigh = clamp(velHigh, velLow, 127)
         if validLoop == nil { loop = nil }
+        if detected?.isUsable == false { detected = nil }
     }
 }
 
@@ -102,6 +103,10 @@ extension Style {
             for t in 0..<StyleTrack.allCases.count {
                 parts[id]!.tracks[t].notes = parts[id]!.tracks[t].notes.filter { $0.tick >= 0 && $0.length > 0 && (0...127).contains($0.key) && (1...127).contains($0.velocity) }
                 parts[id]!.tracks[t].controls.removeAll { $0.tick < 0 }
+                for k in [\TrackData.bankMSB, \.bankLSB, \.program, \.expression, \.volume] {
+                    parts[id]!.tracks[t][keyPath: k] = parts[id]!.tracks[t][keyPath: k].map { clamp($0, 0, 127) }
+                }
+                if let c = parts[id]!.tracks[t].source { parts[id]!.tracks[t].source = SourceChord(root: (c.root % 12 + 12) % 12, type: c.type) }
             }
         }
     }

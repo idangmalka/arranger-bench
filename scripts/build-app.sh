@@ -9,6 +9,7 @@ APP="dist/Arranger Bench.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/ArrangerBench" "$APP/Contents/MacOS/"
+cp LICENSE THIRD-PARTY.md "$APP/Contents/Resources/"
 swift scripts/icon.swift .build/AppIcon.iconset
 iconutil -c icns .build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<P
@@ -43,7 +44,13 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundleTypeName</key><string>Samples and styles</string>
 <key>CFBundleTypeRole</key><string>Viewer</string>
 <key>LSHandlerRank</key><string>Alternate</string>
-<key>CFBundleTypeExtensions</key><array><string>ksc</string><string>kmp</string><string>ksf</string><string>sf2</string><string>wav</string><string>aif</string><string>aiff</string><string>mid</string><string>sty</string></array>
+<key>CFBundleTypeExtensions</key><array><string>ksc</string><string>kmp</string><string>ksf</string><string>sf2</string><string>wav</string><string>wave</string><string>aif</string><string>aiff</string><string>aifc</string><string>caf</string><string>flac</string><string>mp3</string><string>m4a</string><string>mid</string><string>midi</string><string>kar</string><string>sty</string><string>prs</string><string>sst</string><string>bcs</string><string>pcs</string><string>fps</string></array>
+</dict>
+<dict>
+<key>CFBundleTypeName</key><string>Folder of samples or styles</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>None</string>
+<key>LSItemContentTypes</key><array><string>public.folder</string></array>
 </dict></array>
 </dict></plist>
 P
