@@ -310,7 +310,7 @@ All 505 untouched styles kept their bytes. An earlier run had found faults in th
 **Not proved:** that a keyboard takes such a file. In particular, whether it minds one phrase as long as the section, a changed style with the original's version history (field 6) and date (field 5), or a bank with one style.
 
 A style that did not come from a `.STY` can't be saved this way. Its settings resource would have to be made from nothing, and apart from the tempo the content of that block is not understood. Copying one from another style
-would copy someone else's work. Nor does the app write the Pa5X's own `.STG` or `.KST`.
+would copy someone else's work. The Pa5X's own `.STG` is another format, see [KORG-SET-FILES.md](KORG-SET-FILES.md).
 
 ## Later evidence
 

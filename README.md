@@ -48,7 +48,7 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 
 ![Style editor](docs/styles.png)
 
-- **Open** Korg `.STY` style banks, `.PAD` pads and whole `.SET` folders straight from the keyboard, MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles with their chord tables.
+- **Open** Korg `.STY` style banks, `.PAD` pads, Pa5X `.STG` styles with their pads, and whole `.SET` folders straight from the keyboard, MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles with their chord tables.
 - **Edit** all 15 sections in a piano roll, with up to six chord variations for each Variation and two for the rest.
 - **Record** from a MIDI keyboard over the loop, with metronome and quantize.
 - **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
@@ -58,6 +58,7 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 - **Set's sounds:** open a style from a whole `.SET` folder, and the user sounds of that set are played with its own recordings while the style runs. The app says how many tracks that is, and also when it cannot read the set's sounds. It follows keys, velocities and tuning, but not filters, envelopes, effects or pan, so it is a rough picture too. A sound that also uses the keyboard's built-in samples, or a bank that is missing, stays with the Mac's sounds. A drum kit is taken key by key. This is only for listening, and a saved project does not keep it. If a sound is louder in the set than a file can hold, the whole sound is played a little softer, so that nothing is cut off.
 - **Export** a MIDI file with Korg's section markers, plus a text file listing what to set on the keyboard.
 - **Save as a Korg style bank (experimental).** A style you opened from a `.STY` bank can go back into that format, with everything you did not change kept as it was. Nobody has loaded one on a keyboard yet. See [below](#a-style-as-a-korg-bank-experimental).
+- **Save as a Pa5X style (experimental).** The same for a style you opened from a `.STG` file. Nobody has loaded one on a keyboard yet. See [below](#a-pa5x-style-experimental).
 
 All other playback uses the Mac's built-in General MIDI sounds, so a style will sound different on the keyboard.
 
@@ -80,9 +81,9 @@ Then open the whole folder, not single files from it. The parts of one recording
 | In the folder | Opens? |
 |---|---|
 | `.STY` style banks (`.SET`) | Yes |
-| `.STG` styles (`.KST`) | **Experimental.** The format was worked out without Korg's help. Compare with the keyboard. A MIDI export is the safer way. |
+| `.STG` styles (`.KST`) | **Experimental.** The format was worked out without Korg's help, from three real styles. Compare with the keyboard. A MIDI export is the safer way. Open one `.STG` on its own to see the pads inside it too. |
 | `.PCM` sample banks | Yes. For compressed samples the app has to work out missing numbers when the set's `RAM.KMP` is not there, and marks the ones it is not sure of. |
-| `.PAD` pads (`.SET`) | Yes. The Pa5X's own `.PDC` pads do not open. |
+| `.PAD` pads (`.SET`) | Yes. The Pa5X's own `.PDC` pad files do not open, only pads that are part of a `.STG` style. |
 | `.PCG` Sounds | Only their names, to show which sound a style uses |
 | Keyboard Sets, SongBook, global settings | No |
 
@@ -121,9 +122,23 @@ If the style came from a `.STY` bank, choose **Korg style bank** under Format in
 | Pa300 | Loads its own styles, and those of the Pa3X, Pa900, Pa600 and older models |
 | Pa3X | Loads its own styles, and those of older models |
 
+### A Pa5X style (experimental)
+
+**Not yet tried on a keyboard.** Make a backup first, and save to an empty User location.
+
+If the style came from a `.STG` file, choose Pa5X as the keyboard and **Pa5X style (.STG)** under Format in the export window. You get a new `.STG` file. The file you opened is never changed.
+
+- **Saved:** notes, controllers, sounds, volume, expression, bars, tempo, name, the key and chord of a track, and chord variations or sections you add, copy, clear or delete.
+- **Kept as it was:** everything else, also what the app does not show, such as effects, Keyboard Sets, pads and the chord progression of an intro or ending.
+- **Changed along with your edit:** each track has a Chord Table of its own. If two chord variations shared a pattern and you change one, the app gives it its own pattern and points the right chords to it. The export window lists it. Where tracks choose their patterns in different ways, an edit can also be heard on chords for which the app shows something else. The keyboard notes name those tracks and chords.
+- **Said, not done:** user sounds and samples are not in the file. If you delete a chord variation that some chords still choose, the keyboard is silent on those chords.
+- **Refused, with the reason:** another time signature, changed strumming on Guitar Mode tracks, RX noises, more than 32 bars, an original key with a sharp or flat that this file spells nowhere, and a new track or section when the style has nothing like it to show how one is stored.
+
+You can try the file without loading it: put it in an ordinary folder on a USB stick, touch the style's name on the keyboard, then **Drives**, and open it from there. Nothing in the memory changes until you choose **Save Style**.
+
 ## What it cannot do
 
-- Save a style that did not come from a `.STY` bank in Korg's own format, or save `.STG` or `.KST` files. Those styles go back to the keyboard as MIDI files.
+- Save a style that did not come from a `.STY` bank or a `.STG` file in Korg's own format, turn one of these formats into the other, or save `.KST` folders. Those styles go back to the keyboard as MIDI files.
 - Play a Korg style's Guitar Mode tracks as the keyboard does. They hold strumming commands, and Korg does not publish how its virtual guitar turns them into notes. The app's own strum takes simple fingerings and leaves out what Korg does not describe: Mute Body, the double strums, chord shapes and RX noises. The commands are shown, kept and exported as the notes that record them. Set the Track Type to Guitar on the keyboard. Nobody has tried that import on a keyboard yet.
 - Open the Sounds and Drum Kits in Korg `.PCG` files. Their names are read, and with a whole set the app follows them to the recordings for the preview. It does not show or change them. Sounds saved by a Pa5X are not understood: only their names.
 - Play RX noises, such as string squeaks. They are kept and exported, but only the keyboard has their sounds.
@@ -134,7 +149,7 @@ If the style came from a `.STY` bank, choose **Korg style bank** under Format in
 
 ## How it reads Korg styles
 
-Korg does not publish the `.STY` format. [docs/KORG-STY-FORMAT.md](docs/KORG-STY-FORMAT.md) describes what was worked out from 506 real styles, and marks what is proved and what is a good guess. The least certain part is which section is Break and which are Fill 3 and 4. The container layout comes from [korg-set-builder](https://github.com/e0534131896-eng/korg-set-builder) (MIT).
+Korg does not publish the `.STY` format. [docs/KORG-STY-FORMAT.md](docs/KORG-STY-FORMAT.md) describes what was worked out from 506 real styles, and marks what is proved and what is a good guess. The least certain part is which section is Break and which are Fill 3 and 4. The container layout comes from [korg-set-builder](https://github.com/e0534131896-eng/korg-set-builder) (MIT). What is known about the Pa5X's `.STG` is in [docs/KORG-SET-FILES.md](docs/KORG-SET-FILES.md).
 
 ## Building it yourself
 

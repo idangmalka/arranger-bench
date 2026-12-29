@@ -175,7 +175,8 @@ struct SamplePlan: Sendable {
 }
 
 extension KorgStyleWriter.Output {
-    var files: [(path: String, data: Data)] { [("\(SamplePlan.clean(name)).SET/\(path)", bank)] }
+    /// Without a place in a .SET folder it is a Pa5X style, which is a file of its own.
+    var files: [(path: String, data: Data)] { [(path.isEmpty ? "\(SamplePlan.clean(name)).STG" : "\(SamplePlan.clean(name)).SET/\(path)", bank)] }
 }
 
 extension Style {
@@ -198,10 +199,13 @@ struct ExportSheet: View {
     @State var showsSteps = false
     @State private var showsSettings = false
     @State private var showsFacts = false
-    /// Off, the style goes out as a MIDI file. Only a style from a .STY bank has the choice.
+    /// Off, the style goes out as a MIDI file. Only a style from a .STY bank, or from a .STG file for a Pa5X, has the choice.
     @State var asBank = false
     @State private var bank: Result<KorgStyleWriter.Output, Error>?
 
+    private var isStage: Bool { model.style.stage != nil }
+    private var hasOwnFormat: Bool { kind == .style && (isStage ? target == .pa5x : model.style.korg != nil) }
+    private var ownFormat: Bool { asBank && hasOwnFormat }
     private var target: KeyboardModel { kind == .style && !model.keyboard.isPa ? .pa5x : model.keyboard }
     /// The chosen format, or the usual one where this keyboard cannot read it. The choice itself is kept.
     private var active: SampleFormat { SampleFormat.offered(for: target).contains(format) ? format : .korg }
@@ -215,8 +219,8 @@ struct ExportSheet: View {
                 Picker("Keyboard", selection: Binding(get: { target }, set: { model.choose($0) })) {
                     ForEach(KeyboardModel.allCases.filter { kind == .samples || $0.isPa }) { Text($0.rawValue).tag($0) }
                 }
-                if kind == .style, model.style.korg != nil {
-                    Picker("Format", selection: $asBank) { Text("MIDI file").tag(false); Text("Korg style bank, experimental").tag(true) }
+                if hasOwnFormat {
+                    Picker("Format", selection: $asBank) { Text("MIDI file").tag(false); Text(isStage ? "Pa5X style (.STG), experimental" : "Korg style bank, experimental").tag(true) }
                 }
                 if kind == .samples {
                     Picker("Format", selection: Binding(get: { active }, set: { format = $0 })) { ForEach(SampleFormat.offered(for: target)) { Text($0.rawValue).tag($0) } }
@@ -247,9 +251,9 @@ struct ExportSheet: View {
         .onChange(of: choice) { showsSteps = false }
     }
 
-    private var choice: String { "\(target.rawValue)\(active.rawValue)\(everything)\(asBank)" }
+    private var choice: String { "\(target.rawValue)\(active.rawValue)\(everything)\(ownFormat)" }
     private var ready: Bool {
-        if asBank { return (try? bank?.get())?.isReady == true }
+        if ownFormat { return (try? bank?.get())?.isReady == true }
         if kind == .style { return !model.style.exportedParts.isEmpty }
         if case .success = plan { return true }
         return false
@@ -261,7 +265,7 @@ struct ExportSheet: View {
     }
 
     private var hasSteps: Bool { ready && !steps.isEmpty }
-    private var steps: [String] { asBank ? target.styleBankSteps(file: model.style.korg?.file ?? "") : kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
+    private var steps: [String] { ownFormat && isStage ? KorgStageWriter.steps() : ownFormat ? target.styleBankSteps(file: model.style.korg?.file ?? "") : kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
 
     /// What an import can do to what is already in the keyboard.
     static func caveat(_ kind: AppModel.ExportKind, _ m: KeyboardModel) -> String {
@@ -276,7 +280,7 @@ struct ExportSheet: View {
 
     /// What is written, the caution for this keyboard, then every warning. Only settings, facts and lists wait behind a click.
     @ViewBuilder private var details: some View {
-        if asBank { bankDetails } else if kind == .samples, plan == nil {
+        if ownFormat { bankDetails } else if kind == .samples, plan == nil {
             ProgressView("Preparing…").controlSize(.small)
         } else if case .failure(let e) = plan, kind == .samples {
             Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -323,11 +327,11 @@ struct ExportSheet: View {
         case .success(let b):
             ForEach(b.problems, id: \.self) { Label($0, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             if b.isReady {
-                Text("A new .SET folder with only this style, and a text file. " + (b.changed.isEmpty ? "Nothing was changed, so it is the original style, byte for byte." : "Everything not changed here stays as it was in the original file."))
+                Text((isStage ? "A new .STG file and a text file. The file you opened is not touched. " : "A new .SET folder with only this style, and a text file. ") + (b.changed.isEmpty ? "Nothing was changed, so it is the original style, byte for byte." : "Everything not changed here stays as it was in the original file."))
                     .fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
             }
-            WarningLine(KorgStyleWriter.warning)
-            WarningLine(target.styleBankFacts(model.style.korg).joined(separator: " "))
+            WarningLine(isStage ? KorgStageWriter.warning : KorgStyleWriter.warning)
+            if !isStage { WarningLine(target.styleBankFacts(model.style.korg).joined(separator: " ")) }
             ForEach(b.notes, id: \.self) { WarningLine($0) }
             if b.isReady, !b.changed.isEmpty { fold("Changed (\(b.changed.count))", $showsContents) { SheetLines(b.changed) } }
         }
@@ -345,9 +349,9 @@ struct ExportSheet: View {
     }
 
     private func prepare() async {
-        if asBank {
+        if ownFormat {
             let s = model.style
-            let r = await Task.detached(priority: .userInitiated) { Result { try KorgStyleWriter.write(s) } }.value
+            let r = await Task.detached(priority: .userInitiated) { Result { try s.stage != nil ? KorgStageWriter.write(s) : KorgStyleWriter.write(s) } }.value
             if !Task.isCancelled { bank = r }
         }
         guard kind == .samples else { return }
@@ -364,8 +368,8 @@ struct ExportSheet: View {
         guard p.runModal() == .OK, let folder = p.url else { return }
         do {
             let written: URL
-            if asBank, let b = try bank?.get() {
-                written = try Exporter.write(b.files, sheet: KorgStyleWriter.sheet(b, for: model.style, target), into: folder)
+            if ownFormat, let b = try bank?.get() {
+                written = try Exporter.write(b.files, sheet: isStage ? KorgStageWriter.sheet(b, for: model.style) : KorgStyleWriter.sheet(b, for: model.style, target), into: folder)
             } else if kind == .style {
                 let s = model.style
                 written = try Exporter.write([("\(SamplePlan.clean(s.name)).mid", s.midi(for: target).data())], sheet: s.sheet(for: target), into: folder)

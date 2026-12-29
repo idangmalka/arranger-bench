@@ -690,6 +690,13 @@ final class AppModel: ObservableObject {
                     let data = try Data(contentsOf: u), name = u.deletingPathExtension().lastPathComponent
                     if data.prefix(4) == Data("MThd".utf8) || KorgTree.isTree(data) {
                         entries.append(.init(url: u, index: nil, name: name, isPad: pads.contains(u)))
+                        // One style on its own also offers the Pads it brings along. In a whole set they would bury the styles.
+                        if f.styles.count == 1, let t = try? KorgTree(data) {
+                            let inside = t.pads(), silent = inside.filter { !$0.style.parts.isEmpty && !$0.style.hasNotes }.map { "“\($0.style.name)”" }
+                            entries += inside.enumerated().filter { $0.element.style.hasNotes }.map { .init(url: u, index: $0.offset, name: $0.element.style.name, isPad: true) }
+                            for p in inside where p.style.parts.isEmpty { problems.append("Pad “\(p.style.name)”: \(p.notes.first ?? "This pad could not be read.")") }
+                            if !silent.isEmpty { problems.append("\(silent.count) pad\(silent.count == 1 ? " has" : "s have") no notes: \(silent.joined(separator: ", ")).") }
+                        }
                     } else if pads.contains(u) || u.pathExtension.lowercased() == "pad" {
                         entries += try KorgSet.padNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element, isPad: true) }
                     } else if !KorgSet.isContainer(data) {
@@ -726,7 +733,7 @@ final class AppModel: ObservableObject {
                     let m = try Style.read(data, name: e.name)
                     return (m.style, m.notes)
                 }
-                let all = try e.isPad ? KorgSet.readPads(data) : KorgSet.readStyles(data)
+                let all = try KorgTree.isTree(data) ? KorgTree(data).pads() : e.isPad ? KorgSet.readPads(data) : KorgSet.readStyles(data)
                 guard all.indices.contains(i), !all[i].style.parts.isEmpty else {
                     throw FormatError(all.indices.contains(i) ? all[i].notes.first ?? "The style is damaged." : "The file changed on disk.")
                 }

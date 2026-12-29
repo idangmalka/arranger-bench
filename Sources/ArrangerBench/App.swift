@@ -299,7 +299,11 @@ struct StyleChooser: View {
             List(selection: $picked) {
                 ForEach(choice.files, id: \.self) { u in
                     let here = shown.filter { $0.url == u }
-                    if !here.isEmpty { Section(here[0].isPad ? "\(u.lastPathComponent), pads" : u.lastPathComponent) { ForEach(here) { Text($0.name).tag($0) } } }
+                    // A Pa5X style holds pads of its own.
+                    ForEach([false, true], id: \.self) { pad in
+                        let list = here.filter { $0.isPad == pad }
+                        if !list.isEmpty { Section(pad ? "\(u.lastPathComponent), pads" : u.lastPathComponent) { ForEach(list) { Text($0.name).tag($0) } } }
+                    }
                 }
             }
             .contextMenu(forSelectionType: AppModel.StyleChoice.Entry.self) { _ in } primaryAction: { open($0.first) }
@@ -310,7 +314,7 @@ struct StyleChooser: View {
                     Button("Show in Library") { model.styleChoice = nil; model.showInLibrary(s) }
                 }
             }
-            if !choice.skipped.isEmpty { Text("\(choice.skipped.count) file\(choice.skipped.count == 1 ? "" : "s") could not be opened.").font(.callout).foregroundStyle(.secondary).help(choice.skipped.joined(separator: "\n")) }
+            if !choice.skipped.isEmpty { Text(choice.skipped.count == 1 ? choice.skipped[0] : "\(choice.skipped.count) things are not listed. Point here to see why.").lineLimit(3).font(.callout).foregroundStyle(.secondary).help(choice.skipped.joined(separator: "\n")) }
             HStack {
                 Spacer()
                 Button("Cancel") { model.styleChoice = nil }.keyboardShortcut(.cancelAction)

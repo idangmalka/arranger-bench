@@ -2,7 +2,7 @@
 
 Companion to [KORG-STY-FORMAT.md](KORG-STY-FORMAT.md). **Proved** means checked on every item of the files named below. **Reported** means taken from public descriptions of files that were not available here.
 
-Evidence: one public Pa4X set (`hawyar/korg-set`, 53 files without its audio) and the controlled Pa600, Pa700 and Pa1000 test sets of `aczwink/KORG-Tools`. No Pa5X file was available.
+Evidence: one public Pa4X set (`hawyar/korg-set`, 53 files without its audio) and the controlled Pa600, Pa700 and Pa1000 test sets of `aczwink/KORG-Tools`. For the Pa5X, three styles and one Keyboard Set that owners made.
 
 ## Up to the Pa4X: `.SET`
 
@@ -43,15 +43,67 @@ All of these use the container and compression of a style bank.
 
 ## Pa5X: `.KST`
 
-The Pa5X manual lists `.STG` for a style, `.KSC` for a Keyboard Set, `.PDC` for a pad and `.CSC` for a chord sequence, one item per file. The layout is **reported** by two independent projects that agree, `Hogzzmeade/pa5x-set-tool` and `phamgia75/AIArranger`. Only the facts were used, no code.
+The Pa5X manual lists `.STG` for a style, `.KSC` for a Keyboard Set, `.PDC` for a pad and `.CSC` for a chord sequence, one item per file. The layout was first **reported** by two independent projects that agree, `Hogzzmeade/pa5x-set-tool` and `phamgia75/AIArranger`. Only the facts were used, no code. Then it was checked with three `.STG` and one `.KSC` that owners of a Pa5X made. Those files are private, so only facts about the format are given here. **Proved** below means true for every item of these four files. That is little: 22 sections and 148 patterns.
 
-`Root`, zero, `01`, zero, length (4), then nodes: `Branch` or `Leaf`, zero, name, zero, length (4), content. The leaves are MIDI files (384 ticks per quarter) and XML. A style's patterns are in `Main.ssn / … / <name>.stc / Main.ssn / Var1.scn / Bass.pdc / Main.mid`. The first MIDI track is a set-up bar with the sound, and the music starts where it ends.
+### The tree (proved)
 
-**Chord variations (reported by one project only).** Tracks 2 to 7 of a clip's `Main.mid` are chord variations 1 to 6. One that was not recorded is an empty track if a later one follows. `ClipDescription.xml` holds a `CHORD_TABLE` with 24 chord types, each with the variation that plays it (`<Min cv="2"/>`), and an `ORIGINAL_CHORD` with key and chord for each variation. The order of the table's names here follows the older styles, and that the key counts from C = 0 is assumed. Time signatures store the unit as a power of two.
+`Root`, zero, `01`, zero, length (4), then nodes: `Branch` or `Leaf`, zero, name, zero, length (4), content. The leaves are MIDI files (384 ticks per quarter) and XML.
 
-The reader expects this shape: at most 6 filled tracks for a Variation and 2 for the other elements, no notes in the set-up track or before its end, each track once, and a readable `ClipDescription.xml` beside every track with notes, because only that tells strumming commands from notes. `SceneDescription.xml` must be readable if it is there; without a time signature 4/4 is assumed and a note says so. Any other section comes back empty and is named in the notes. A Chord Table with an unknown name or number is not used, and chords it gives to a variation without notes are listed. If the tracks of one section have different lengths, that is reported too, because whether the keyboard repeats the short ones is not known.
+| Place | Content |
+|---|---|
+| `StageDescription.xml` | tempo in microseconds per quarter (`Tempo value`), and the settings of the tracks |
+| `Main.ssn / SongStyle1.scn / <name>.stc` | the style |
+| `… / <name>.stc / ClipDescription.xml`, `MFX.mid` | the tempo again (`Tempo bpm`, whole), and the effects |
+| `… / <name>.stc / Main.ssn / Var1.scn / Bass.pdc` | one track of one section: `Main.mid` and `ClipDescription.xml` |
+| `… / SessionDescription.xml`, `SceneDescription.xml` | lists of what lies beside them, with `RESOURCE` lines |
+| `Main.ssn / SongStyle1.scn / *.pdc`, or `Main.ssn / PadSet1.scn / *.pdc` | the style's own pads |
+| `Main.ssn / … / *.ksc` | its Keyboard Sets |
 
-`.PDC` pads and `.KSC` Keyboard Sets are recognised but not opened: no real file was available.
+A name is given twice: by the node, and by the `RESOURCE` line in the list beside it.
+
+**Sections.** In the list, each has a number (`scenenum`) and a role: `Intro1` 1, 4. `Intro2` 2, 5. `CountIn` (Intro 3) 3, 11. `Var1` to `Var4` 4 to 7, 0 to 3. `Fill1` 8, 6. `Fill2` 9, 7. `Fill3` 10, 13. `Fill4` 11, 14. `Break` 12, 10. `End1` 13, 8. `End2` 14, 9. `End3` 15, 12. A style need not have all of them. In a section, Bass is track 1, then Drum, Perc and Acc1 to Acc5.
+
+**Patterns.** The first MIDI track of `Main.mid` is a set-up bar with the sound, volume, expression, other controllers, the tempo and Korg SysEx (`42 7F 78 …`). The music starts where it ends. Tracks 2 to 7 are chord variations 1 to 6. One that was not recorded is an empty track if a later one follows. Up to two chord variations were seen. That it goes on to six is **reported**. Time signatures store the unit as a power of two.
+
+**Chord Table.** Each track has its own, in its `ClipDescription.xml`: 24 chord types, each with the chord variation that plays it (`<Min cv="2"/>`). So the tracks choose on their own, and drums recorded once can play on every chord. In these files all tracks of a section have the same table, and it can name a chord variation the track does not have.
+
+**Original chord.** `ORIGINAL_CHORD` holds a `CV1`, `CV2` and so on with `root` and `chord`, and is empty if nothing was set. The root is a letter. Only `A` and `C` were seen. **How a sharp or flat is spelled is not proved.** The reader takes `#`, `b` and their signs in Unicode, and also a number from C = 0.
+
+**Chord progression.** A section can hold `Chords.csc`. Its `Main.mid` has a set-up bar too, and then text events such as `B 6 / F#`. The app says what they are, but plays the section as recorded.
+
+**Keyboard Sets.** A `.KSC` holds `Lower.mid`, `Upper1.mid` to `Upper3.mid` and `MFX.mid`, each with a set-up bar. They lie at the top, or as `Main.ssn / RTTracks.scn / Lower.plc / Main.mid`. Both forms were seen inside styles.
+
+### What the reader does
+
+It expects at most 6 filled tracks for a Variation and 2 for the other elements, no notes in the set-up track or before its end, each track once, and a readable `ClipDescription.xml` beside every track with notes, because only that tells strumming commands from notes. `SceneDescription.xml` must be readable if it is there; without a time signature 4/4 is assumed and a note says so. Any other section comes back empty and is named in the notes.
+
+- **Tables that differ.** For each chord it takes the chord variation that shows best what the tracks play. A track that plays the pattern of another one is shown there too, and the notes say which. If the tracks make more mixes than can be shown, the section is named, and the chords stay visible.
+- A Chord Table with an unknown name or number is not used, and chords it gives to a variation without notes are listed.
+- A track with several patterns but no Chord Table, or one without a table beside tracks that choose, is named. What the keyboard does with it is not known; the app assumes pattern 1 on every chord. No such track was seen in a real file.
+- Controllers in a pattern without notes are read and shown with their track. Real files have many. If the chord variation is empty, or shows the pattern of another one, they are not shown, and the writer says so when an edit replaces them.
+- If the tracks of one section have different lengths, that is reported too, because whether the keyboard repeats the short ones is not known.
+
+A `.PDC` on its own is recognised but not opened, because no real file was available. Pads inside a style are read. A `.KSC` is not opened by the app.
+
+### Writing a `.STG` (experimental)
+
+The app keeps the file a style came from and changes only what was edited. The rules, all taken from the files above:
+
+- Every byte that is not understood stays. An edited pattern keeps its other events, their order and their bytes. Lengths are counted anew.
+- A pattern that two chord variations share is split when only one of them is edited, and the Chord Table of that track follows. A chord on which the track played something else than is shown is left alone. If its music changes all the same, because it plays the pattern that was edited, the app names the track and the chord. If the tables can't be made to fit this way, the edited tracks first take all chords of their chord variation, and if that is not enough, all tracks of the section get the table shown on screen, and the app says so.
+- A new track or section is built like one the same file has, in the same time signature, with its settings. The lists get their lines.
+- A new tempo goes into both places and into every set-up bar that held the old one.
+- The result is read again before it is saved. Notes, controllers, sounds, chords and what each chord plays must be what was asked for, or nothing is written.
+
+**Checked.** `STG_FILES=<folder>` and `BENCH_STG=<new folder>` run the same tests.
+
+- The three real styles come back byte for byte when nothing is edited, 447,895 bytes in all. A separate reader in Python finds the same 3,032 notes in them.
+- 8,000 made-up styles were edited at random (notes, controllers, sounds, volume, original chords, tempo, names, lengths, cleared, deleted and added chord variations, copied sections) and written. Both the app and `scripts/check-stg.py`, which shares no code with it, read back what was asked for, and the same for each chord. A chord that the original plays in another way than it is shown stayed as it was or was named, and so did controllers in patterns without notes. In 143 of the styles all tracks had to get one table. Nothing else had changed.
+- The Python reader noticed 1,791 of 1,800 single bits that were changed on purpose. Most of those it missed can't be heard, such as the speed at which a key is released.
+
+**Not proved:** that a keyboard takes such a file. No real style was edited, because their makers do not allow it. Also open are the spelling of sharps and flats (the writer uses only a spelling that the file itself has), more than two chord variations, Guitar Mode tracks and RX noises, which the writer refuses, and whether the SysEx in a set-up bar has to match the sound.
+
+**Why other styles can't be saved this way.** A style made in the app, or opened from MIDI or `.STY`, would need the rest of the file made from nothing: about 25 elements with 47 settings in `StageDescription.xml`, 250 to 350 bytes of effect data in `MFX.mid`, the SysEx of every set-up bar, and Keyboard Sets. What these mean is not known, so the file could only be guessed, and no test here could tell whether the guess is right. Taking them from another style would copy someone else's work.
 
 `SOUND/*.PCG`, `PCM/*.PCM` and `RAM.KMP` stay in the older container. `RAM.KMP` is reported as `11080018`: version `0103`, four counts of 4 bytes, then records of 122, 126, 16 and 176 bytes.
 

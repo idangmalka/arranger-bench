@@ -23,6 +23,7 @@ You only need to do this once per version.
 
 ## Styles and the app
 
+- **Pa5X styles** from `.STG` files open more completely: drums and other tracks that share one pattern are heard in every chord variation, chords and original keys are shown, and the pads inside a style can be opened.
 - **Pads** from `.PAD` files open like styles, and sounds are shown by the names in the set's `.PCG` files.
 - **One line instead of a wall of codes** when a Korg style opens. A checklist beside the editor has the details, and the mixer shows the NTT, key range and Track Type of each track, in full for the selected one. Point at them to read what they mean.
 - **Guitar Mode tracks** no longer open empty. You see their strumming commands by name, and they are exported. The preview strums them roughly, as a guess for the ear. You can switch that off, and only the keyboard plays them as they are meant.
@@ -43,6 +44,7 @@ You only need to do this once per version.
 - **Drum kits** keep their velocity layers: every file name says its key and velocity range. For a Pa5X it also says the drum family, so one import brings in a whole folder. Several kits each get a folder of their own.
 - **SoundFont** steps now go as far as a finished Sound.
 - **Experimental:** *Korg style bank* saves a style you opened from a `.STY` bank in that format again, in a new `.SET` folder. Everything you did not change is kept. Changed strumming commands can't be saved, and a guitar does not come along when you copy a section to a place without one. The app says so. Nobody has loaded one on a keyboard yet. Make a backup, and load the one style, not the whole folder. A Pa5X has to convert the folder first, and Korg promises that only for data from a Pa4X.
+- **Experimental:** *Pa5X style (.STG)* saves a style you opened from a `.STG` file as a new `.STG` file. Everything you did not change is kept. What can't be saved is refused, with the reason. Nobody has loaded one on a keyboard yet. Make a backup, try it from **Drives** first, and save it to an empty User location.
 - **Experimental:** *Pa5X Sound (TX16Wx)* writes a file that a Pa5X with system 1.3 or later imports as a finished Sound, with key map, velocity layers and stereo. Nobody has tried it on a keyboard yet.
 - The export window grows with what it has to say. Warnings that repeat are put together, and the steps for your keyboard are one click away. New checks: loops too short to compress, more than 24 oscillators, velocities at which nothing plays or two layers play at once, music before the first section marker of a MIDI file, too many layers on a drum key, and more samples than a Pa1000 or Pa700 can hold.
 

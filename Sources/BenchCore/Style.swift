@@ -171,6 +171,8 @@ public struct Style: Equatable, Sendable, Codable {
     public var soundNames: [String: String]?
     /// The original bytes of a style opened from a .STY bank, so that it can be saved in that format again.
     public var korg: KorgStyleSource?
+    /// The same for a style opened from a .STG file.
+    public var stage: KorgStageSource?
     public func soundName(_ a: KorgSetIndex.Address) -> String? { soundNames?["\(a.msb).\(a.lsb).\(a.program)"] }
     /// Keeps the names of the sounds this style plays.
     public mutating func nameSounds(from set: KorgSetIndex) {

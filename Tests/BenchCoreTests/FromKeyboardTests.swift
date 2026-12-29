@@ -178,9 +178,11 @@ final class FromKeyboardTests: XCTestCase {
         // A Fill has two. More empty tracks are harmless, but music there is not understood.
         r = try KorgTree(Data(Tree.style(Tree.scene("Fill1", Tree.clip("Acc1", [s, m(50, 1, 1536), m(nil, 1, 1536), m(nil, 1, 1536)]))))).style()
         XCTAssertEqual(r.style.parts.keys.sorted(), [PartID(.fill, 1)]); XCTAssertFalse(r.notes.contains { $0.contains("does not know") })
-        // Tables that disagree are not shown, and a variation no table picks is named.
+        // Each track has a table of its own. The one that chooses says which chords go where, and the other one is heard on all of them.
         r = try KorgTree(Data(Tree.style(Tree.scene("Var1", Tree.clip("Acc1", [s, m(50, 1, 1536), m(51, 1, 1536)], xml: xml) + Tree.clip("Bass", [s, m(50, 1, 1536), m(51, 2, 1536)], xml: Tree.table { _ in 1 }))))).style()
-        XCTAssertTrue(r.notes.contains { $0.contains("do not agree") && $0.contains("Variation 1") }); XCTAssertTrue(r.style.parts.values.allSatisfy(\.chords.isEmpty))
+        XCTAssertEqual(r.style.parts[PartID(.variation, 1)]?.chords, KorgSet.chordTypes.filter { $0 != "m" }); XCTAssertEqual(r.style.parts[PartID(.variation, 1, 2)]?.chords, [])
+        let six = try XCTUnwrap(r.style.parts[PartID(.variation, 1, 6)])
+        XCTAssertEqual(six.chords, ["m"]); XCTAssertEqual(six.tracks.map { $0.notes.map(\.key) }.filter { !$0.isEmpty }, [[50]]); XCTAssertEqual(six.tracks[0].notes.count, 1, "the bass, which plays its first pattern on every chord")
         XCTAssertTrue(r.notes.contains { $0.contains("shorter than others") })
         r = try KorgTree(Data(Tree.style(Tree.scene("Var1", Tree.clip("Acc1", [s, m(50, 1, 1536), m(51, 1, 1536)], xml: Tree.table { _ in 1 }))))).style()
         XCTAssertTrue(r.style.checkText.contains("never to choose them.\nVariation 1, chord variation 2"), r.style.checkText)
@@ -355,8 +357,8 @@ final class FromKeyboardTests: XCTestCase {
 final class DamagedKorgFilesTests: XCTestCase {
     private var seed: UInt64 = 2026
     private func random(_ n: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int(seed >> 33) % n }
-    private func damage(_ good: [UInt8], _ read: (Data) -> Void) {
-        for _ in 0..<10_000 {
+    private func damage(_ good: [UInt8], _ times: Int = 10_000, _ read: (Data) -> Void) {
+        for _ in 0..<times {
             var d = good
             for _ in 0...random(4) {
                 switch random(8) {
@@ -374,6 +376,30 @@ final class DamagedKorgFilesTests: XCTestCase {
         // Shorter than the full example, so that the damage lands in more different places.
         let s = Tree.setup, small = Tree.style(Tree.scene("Var1", Tree.clip("Bass", [s, Tree.music(40), Tree.music(nil), Tree.music(42, bars: 2)], xml: "<CV1 root=\"0\" chord=\"Maj\"/><Maj cv=\"1\"/>")))
         damage(small) { d in if let t = try? KorgTree(d), let r = try? t.style() { self.use(r.style); _ = t.attachments(); _ = t.keyboardSounds() } }
+    }
+    /// Whole files with Chord Tables, Chords tracks, pads and Keyboard Sets. What still opens goes back as it was, or is refused, and
+    /// one that was edited reads back as edited.
+    func testPa5XStyleThereAndBack() {
+        var opened = 0, saved = 0, refused = 0
+        for seed in 1...4 {
+            damage([UInt8](Stage.random(seed)), 250) { d in
+                guard let t = try? KorgTree(d) else { return }
+                _ = t.keyboardSounds(); for p in t.pads() { self.use(p.style) }
+                guard var s = try? t.style().style else { return }
+                opened += 1; self.use(s)
+                if let o = try? KorgStageWriter.write(s), o.isReady { XCTAssertTrue(o.bank == d, "without an edit nothing changes") }
+                for p in s.exportedParts.prefix(2) { if let t = s.parts[p]!.tracks.firstIndex(where: { !$0.notes.isEmpty && !$0.isGuitar }) { s.parts[p]!.tracks[t].notes[0].key ^= 1; s.parts[p]!.tracks[t].volume = 9 } }
+                s.bpm = 99
+                // The writer reads its own file again, so a wrong one ends in an error.
+                do { let o = try KorgStageWriter.write(s); if o.isReady { saved += 1; XCTAssertNoThrow(try KorgTree(o.bank).style()) } else { refused += 1 } } catch { refused += 1; XCTAssertFalse(error.localizedDescription.isEmpty) }
+            }
+        }
+        print("STG damaged and opened \(opened), saved \(saved), refused \(refused)")
+        XCTAssertGreaterThan(saved, 200)
+    }
+    func testPa5XKeyboardSet() {
+        let flat = Stage.file(["Lower", "Upper1", "Upper2", "Upper3"].map { .leaf($0 + ".mid", Stage.midi([Stage.setup([121, 1, 2], tempo: nil)], format: 0)) })
+        damage([UInt8](flat)) { d in _ = (try? KorgTree(d))?.keyboardSounds() }
     }
     func testStyleBank() {
         for packed in [true, false] { damage([UInt8](Bank.file([.init(name: "S", kind: 2, slot: 0, body: Bank.modern()), .init(name: "", kind: 7, slot: 0, body: Bank.settings(1, bpm: 98))], packed: packed))) { d in for r in (try? KorgSet.readStyles(d)) ?? [] { self.use(r.style) } } }
