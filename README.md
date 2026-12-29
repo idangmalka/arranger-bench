@@ -16,7 +16,7 @@ The app is not notarized by Apple, so macOS blocks it once. Open it, dismiss the
 
 ![Sample editor](docs/samples.png)
 
-- **Open** WAV, AIFF, FLAC, MP3 and other audio, whole folders, Korg KMP, KSF and KSC, and SF2.
+- **Open** WAV, AIFF, FLAC, MP3 and other audio, whole folders, Korg KMP, KSF and KSC, the `.PCM` sample banks inside a `.SET`, and SF2.
 - **Find the pitch** of recordings as you open them, with a mark on the ones worth checking by ear.
 - **Map** by root key, as a drum kit, or as velocity layers by loudness.
 - **Edit** level, attack, fades, trims and loops. You can zoom to the loop points and see the join.
@@ -51,7 +51,7 @@ To bring a style from the keyboard as MIDI instead of `.STY`, open it in Style R
 
 - Save Korg `.STY` or `.SET` files. Styles go back to the keyboard as MIDI files.
 - Show a Korg style's Guitar Mode tracks, which hold strumming commands instead of notes. They open empty, and the app says so.
-- Open Korg `.PCG` files.
+- Open Korg `.PCG` files, or the 8-bit compressed samples in a `.PCM` bank. The bank's other samples open, one per key, because the key map is in another file.
 - Read compressed KSF files, or samples split across disks.
 - Use SF2 envelopes, filters and modulators.
 - Slice audio loops.

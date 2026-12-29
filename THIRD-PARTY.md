@@ -1,6 +1,6 @@
 # Third-party notices
 
-Arranger Bench reads Korg `.STY` files using what was learned from [korg-set-builder](https://github.com/e0534131896-eng/korg-set-builder): the container layout, the compression, and the place of the sounds and tempo.
+Arranger Bench reads Korg `.STY` and `.PCM` files using what was learned from [korg-set-builder](https://github.com/e0534131896-eng/korg-set-builder): the container layout, the compression, and the place of the sounds, the tempo and the sample fields.
 
 MIT License
 

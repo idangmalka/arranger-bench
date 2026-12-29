@@ -94,6 +94,7 @@ public enum KorgSet {
         var slot: Int
         var packed: Bool
         var body: [UInt8]
+        var tag = 0
 
         func unpacked(_ budget: inout Budget) throws -> [UInt8] {
             let size = packed ? try KorgSet.unpackedSize(body) : body.count
@@ -146,7 +147,7 @@ public enum KorgSet {
             throw FormatError("The Korg file's table of contents is damaged.")
         }
         return zip(entries, body).map { e, c in
-            Resource(name: e.name, kind: Int(e.id[0]), slot: Int(e.id[1]) << 8 | Int(e.id[2]), packed: c.tag & 0x20 != 0, body: c.body)
+            Resource(name: e.name, kind: Int(e.id[0]), slot: Int(e.id[1]) << 8 | Int(e.id[2]), packed: c.tag & 0x20 != 0, body: c.body, tag: c.tag)
         }
     }
 

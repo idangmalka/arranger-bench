@@ -41,7 +41,7 @@ private enum Bank {
         return out + [1, 0, 0, raw.reduce(0, ^)]
     }
 
-    struct Item { var name: String, kind: Int, slot: Int, body: [UInt8] }
+    struct Item { var name: String, kind: Int, slot: Int, body: [UInt8]; var tag: Int? }
 
     static func file(_ items: [Item], packed: Bool = true, longNames: Bool = true) -> Data {
         var toc: [UInt8] = [], bodies: [UInt8] = []
@@ -51,7 +51,7 @@ private enum Bank {
                 let r = be16(3) + be16(2) + be16(28) + padded(i.name, 28) + be16(0) + be16(3) + id + be16(1) + be16(2) + [0, 0] + [1, 2, 3, 4]
                 toc += be16(r.count) + r
             } else { toc += padded(i.name, 18) + id + [0, 0, 0] }
-            bodies += chunk((i.kind == 2 ? 0x0600_0010 : 0x0901_0010) | (packed ? 0x20 : 0), packed ? pack(i.body) : i.body)
+            bodies += chunk(i.tag ?? (i.kind == 2 ? 0x0600_0010 : 0x0901_0010) | (packed ? 0x20 : 0), packed ? pack(i.body) : i.body)
         }
         let inner = chunk(0x0200_0018, [11, 0, 0, 0, 0, 0, 0] + Array("KORF".utf8) + [0])
             + chunk(longNames ? 0x0501_0018 : 0x0500_0018, toc) + bodies + chunk(0xFE00_0018, Array("KBEG".utf8) + Array("KEND".utf8) + be32(0))
@@ -346,5 +346,41 @@ final class KorgSetTests: XCTestCase {
                 check(d)
             }
         }
+    }
+}
+
+final class KorgPCMTests: XCTestCase {
+    private struct S { var name = "Hit"; var bits = 16; var pcm: [Int16] = [1, -2, 300, -32768, 32767, 5]; var loop = (0, 5); var cut = 0 }
+    private func bank(_ s: [S], old: Bool = false) -> Data {
+        Bank.file(s.enumerated().map { i, x in
+            var h = [UInt8](repeating: 0, count: 8) + [1, UInt8(x.bits)] + Bank.be32(44100) + Bank.be32(x.pcm.count) + [UInt8](repeating: 0, count: 32)
+            h += Bank.be32(x.loop.0) + Bank.be32(x.loop.1) + Bank.be32(0) + Bank.be32(x.loop.1)
+            let le = x.pcm.flatMap { v -> [UInt8] in let u = UInt16(bitPattern: v); return x.bits == 0x80 ? [UInt8(u & 255)] : old ? [UInt8(u >> 8), UInt8(u & 255)] : [UInt8(u & 255), UInt8(u >> 8)] }
+            let audio = Array(le.dropLast(x.cut))
+            return Bank.Item(name: x.name, kind: 6, slot: i, body: old ? h + audio : Bank.chunk(8, h) + Bank.chunk(0x0100_0008, audio), tag: old ? 0x1200_0018 : 0x1202_0010)
+        }, packed: false)
+    }
+    func testReadsBothGenerations() throws {
+        for old in [true, false] {
+            let b = try KorgPCM.read(bank([S(), S(name: "Tone", loop: (2, 4)), S(name: "Tight", loop: (2, 6)), S(name: "Small", bits: 0x80), S(name: "Cut", cut: 2)], old: old))
+            XCTAssertEqual(b.zones.map(\.name), ["Hit", "Tone", "Tight"]); XCTAssertEqual(b.compressed, ["Small"]); XCTAssertEqual(b.damaged, ["Cut"])
+            XCTAssertEqual(b.zones[0].channels, [[1, -2, 300, -32768, 32767, 5].map { Float($0) / 32768 }]); XCTAssertEqual(b.zones[0].sampleRate, 44100)
+            XCTAssertNil(b.zones[0].loop); XCTAssertEqual(b.zones[1].loop, SampleLoop(start: 2, end: 5)); XCTAssertEqual(b.zones[2].loop, SampleLoop(start: 2, end: 6))
+        }
+    }
+    func testJoinsOnlyRealPairs() throws {
+        let z = try KorgPCM.read(bank([S(name: "Pad R"), S(name: "Bell"), S(name: "Pad L", pcm: [9, 9, 9, 9, 9, 9]), S(name: "Kick L"), S(name: "Kick R", pcm: [1, 2]), S(name: "Tom(05L)")])).zones
+        let j = KorgPCM.joinStereo(z)
+        XCTAssertEqual(j.map(\.name), ["Bell", "Pad", "Kick L", "Kick R", "Tom(05L)"]); XCTAssertTrue(j[1].isStereo); XCTAssertEqual(j[1].channels[0][0], 9 / 32768)
+    }
+    func testDamageNeverTraps() {
+        var seed: UInt64 = 5
+        func random(_ n: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int(seed >> 33) % n }
+        for old in [true, false] {
+            let good = bank([S(), S(name: "Tone", loop: (2, 4))], old: old)
+            for n in 0..<good.count { XCTAssertThrowsError(try KorgPCM.read(good.prefix(n))) }
+            for _ in 0..<4000 { var d = good; for _ in 0...random(3) { d[random(d.count)] = [0, 1, 0x7F, 0x80, 0xFF, UInt8(random(256))][random(6)] }; _ = try? KorgPCM.read(d).zones.map(\.validLoop) }
+        }
+        XCTAssertThrowsError(try KorgPCM.read(Data("RIFF, but raw".utf8)))
     }
 }

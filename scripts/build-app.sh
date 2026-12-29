@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds dist/Arranger Bench.app for Apple Silicon and Intel.
 set -eu
-VERSION=${VERSION:-0.2.0}
+VERSION=${VERSION:-0.2.1}
 cd "$(dirname "$0")/.."
 swift build -c release --arch arm64 --arch x86_64
 BIN=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
@@ -44,7 +44,7 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundleTypeName</key><string>Samples and styles</string>
 <key>CFBundleTypeRole</key><string>Viewer</string>
 <key>LSHandlerRank</key><string>Alternate</string>
-<key>CFBundleTypeExtensions</key><array><string>ksc</string><string>kmp</string><string>ksf</string><string>sf2</string><string>wav</string><string>wave</string><string>aif</string><string>aiff</string><string>aifc</string><string>caf</string><string>flac</string><string>mp3</string><string>m4a</string><string>mid</string><string>midi</string><string>kar</string><string>sty</string><string>prs</string><string>sst</string><string>bcs</string><string>pcs</string><string>fps</string></array>
+<key>CFBundleTypeExtensions</key><array><string>ksc</string><string>kmp</string><string>ksf</string><string>sf2</string><string>pcm</string><string>wav</string><string>wave</string><string>aif</string><string>aiff</string><string>aifc</string><string>caf</string><string>flac</string><string>mp3</string><string>m4a</string><string>mid</string><string>midi</string><string>kar</string><string>sty</string><string>prs</string><string>sst</string><string>bcs</string><string>pcs</string><string>fps</string></array>
 </dict>
 <dict>
 <key>CFBundleTypeName</key><string>Folder of samples or styles</string>

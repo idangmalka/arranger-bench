@@ -319,7 +319,7 @@ final class AppModel: ObservableObject {
     // MARK: Opening
 
     static let audioTypes = ["wav", "wave", "aif", "aiff", "aifc", "caf", "flac", "mp3", "m4a"]
-    static let bankTypes = ["ksc", "kmp", "ksf", "sf2"]
+    static let bankTypes = ["ksc", "kmp", "ksf", "sf2", "pcm"]
     static let styleTypes = ["mid", "midi", "kar", "sty", "prs", "sst", "bcs", "pcs", "fps"]
 
     func openPanel() {
@@ -335,7 +335,7 @@ final class AppModel: ObservableObject {
     func open(_ urls: [URL]) {
         guard isIdle else { waitingFiles += urls; return }
         commitEdits()
-        var files: [URL] = [], tooMany = 0, folder: String?
+        var files: [URL] = [], tooMany = 0, setBanks = 0, folder: String?
         for u in urls {
             if u.pathExtension.lowercased() == Project.fileExtension {
                 return openProject(u, others: urls.filter { $0.pathExtension.lowercased() != Project.fileExtension })
@@ -348,6 +348,12 @@ final class AppModel: ObservableObject {
             let inside = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants])
             var found = (inside?.compactMap { $0 as? URL } ?? []).filter { (Self.audioTypes + Self.bankTypes + Self.styleTypes).contains($0.pathExtension.lowercased()) }
             // The samples of a Korg bank are read through its KMP or KSC, not one by one.
+            // The sample banks of a whole set can take gigabytes, so they do not open just because a style was wanted.
+            if found.contains(where: { Self.styleTypes.contains($0.pathExtension.lowercased()) }) {
+                let banks = found.filter { $0.pathExtension.lowercased() == "pcm" }
+                found.removeAll { $0.pathExtension.lowercased() == "pcm" }
+                if !banks.isEmpty { setBanks += banks.count }
+            }
             let used = Korg.referenced(by: found.filter { ["ksc", "kmp"].contains($0.pathExtension.lowercased()) })
             found.removeAll { used.contains($0.standardizedFileURL.path.lowercased()) }
             if found.count > 2000 { tooMany += found.count - 2000 }
@@ -356,9 +362,10 @@ final class AppModel: ObservableObject {
         func pick(_ t: [String]) -> [URL] {
             files.filter { t.contains($0.pathExtension.lowercased()) }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         }
-        let audio = pick(Self.audioTypes + ["ksf"]), sets = pick(["ksc", "kmp", "sf2"]), styles = pick(Self.styleTypes)
+        let audio = pick(Self.audioTypes + ["ksf"]), sets = pick(["ksc", "kmp", "sf2", "pcm"]), styles = pick(Self.styleTypes)
         var skipped = files.filter { !(audio + sets + styles).contains($0) }.map { "“\($0.lastPathComponent)” is not a supported format." }
         if tooMany > 0 { skipped.append("\(tooMany) more files were left out. At most 2,000 can be opened at once.") }
+        if setBanks > 0 { skipped.append("This set also holds \(setBanks) sample bank\(setBanks == 1 ? "" : "s"). To open one, choose a .PCM file from its PCM folder.") }
         if audio.isEmpty, sets.isEmpty, styles.isEmpty {
             notice = Notice(title: "Nothing to open", lines: skipped.isEmpty ? ["The folder holds no supported files."] : skipped)
             return
@@ -478,12 +485,27 @@ final class AppModel: ObservableObject {
     }
 
     nonisolated private static func load(_ audio: [URL], _ bankFiles: [URL]) -> (zones: [Zone], sets: [Multisample], warnings: [String]) {
-        var warnings: [String] = [], sets: [Multisample] = []
+        var warnings: [String] = [], sets: [Multisample] = [], pcmRoom = 1 << 30
+        func list(_ n: [String]) -> String { n.prefix(12).joined(separator: ", ") + (n.count > 12 ? " and \(n.count - 12) more" : "") }
         for u in bankFiles {
             do {
                 switch u.pathExtension.lowercased() {
                 case "ksc": let x = try Korg.readKSC(u); sets += x.multisamples; warnings += x.warnings
                 case "kmp": let x = try Korg.readKMP(u); sets.append(x.multisample); warnings += x.warnings
+                case "pcm":
+                    let size = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    guard size <= pcmRoom else { throw FormatError("left out, because more than 1 GB of sample banks is too much to open at once.") }
+                    pcmRoom -= size
+                    let x = try KorgPCM.read(try Data(contentsOf: u)), name = u.deletingPathExtension().lastPathComponent
+                    // The key map is in another file, so every recording gets a key of its own.
+                    var rest = KorgPCM.joinStereo(x.zones), n = 1
+                    while !rest.isEmpty {
+                        var m = Multisample(name: n == 1 ? name : "\(name) \(n)", zones: rest)
+                        rest = m.mapDrums(); sets.append(m); n += 1
+                    }
+                    if !x.zones.isEmpty { warnings.append("\(u.lastPathComponent): opened \(x.zones.count) recordings. The file does not say which keys they belong to, so each one has its own key. Left and right sides found together were joined.") }
+                    if !x.compressed.isEmpty { warnings.append("\(u.lastPathComponent): \(x.compressed.count) recordings use Korg's 8-bit compression, which this app cannot read yet: \(list(x.compressed)).") }
+                    if !x.damaged.isEmpty { warnings.append("\(u.lastPathComponent): could not read \(list(x.damaged)).") }
                 default: sets += try SoundFont.read(try Data(contentsOf: u))
                 }
             } catch { warnings.append("\(u.lastPathComponent): \(error.localizedDescription)") }
