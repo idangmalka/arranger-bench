@@ -54,7 +54,7 @@ import XCTest
         }
         // Without its notes the track is still a guitar track in the bank, but there is nothing to strum.
         m.strums = true; m.editPart("t") { $0.tracks[self.acc].notes = [] }
-        XCTAssertFalse(m.hasStrumming); XCTAssertEqual(m.heardStyle.parts[v]!.tracks.map(\.notes), m.style.parts[v]!.tracks.map(\.notes)); XCTAssertEqual(MixerView.settings(m.cv!.tracks[acc]), ["Guitar track, empty"])
+        XCTAssertFalse(m.hasStrumming); XCTAssertEqual(m.heardStyle.parts[v]!.tracks.map(\.notes), m.style.parts[v]!.tracks.map(\.notes)); XCTAssertEqual(MixerView.type(m.cv!.tracks[acc]), "Guitar, empty")
     }
 
     /// Music that was left out is named once when the file opens and again before the export.
@@ -79,7 +79,7 @@ import XCTest
         l.side.places = [.check]; l.explainsChecks = true; XCTAssertGreaterThan(l.shownCount, 0)
         m.announce("Opened 1 of 26 files", (0..<26).map { "Reason \(Character(UnicodeScalar(65 + $0)!))." }); m.showsDetails = true
         let seen = try wordsOn(ContentView().environmentObject(m), NSSize(width: 1000, height: 628))
-        for t in ["Reason B.", "with a sound that is not certain", "Search recordings", "New Multisample"] { XCTAssertTrue(seen.contains(t), "\(t) is not in: \(seen)") }
+        for t in ["Reason B.", "with a best guess, and some will be wrong", "Search recordings", "New Multisample"] { XCTAssertTrue(seen.contains(t), "\(t) is not in: \(seen)") }
     }
 
     /// An unknown tempo, the chords of a variation and the checklist want the same row.
@@ -89,6 +89,6 @@ import XCTest
         UserDefaults.standard.setVolatileDomain(["showChecklist": true, "showMixer": true], forName: UserDefaults.argumentDomain)
         let seen = try wordsOn(StylesView().environmentObject(m), NSSize(width: 1000, height: 628))
         // The M and the P may be read as Cyrillic.
-        for t in [" ? |", "1 bar", "4/4"] { XCTAssertTrue(seen.contains(t), "\(t) is not in: \(seen)") }
+        for t in ["BPM ?", "1 bar", "4/4"] { XCTAssertTrue(seen.contains(t), "\(t) is not in: \(seen)") }
     }
 }

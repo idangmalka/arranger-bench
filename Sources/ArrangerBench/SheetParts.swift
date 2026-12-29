@@ -83,22 +83,9 @@ struct WarningGroup: Equatable {
     }
 }
 
-/// One warning, with the rest of its group behind a click.
-struct WarningLine: View {
-    let group: WarningGroup
-    @State private var open = false
-    init(_ text: String) { group = .init(text: text, all: [text]) }
-    init(_ group: WarningGroup) { self.group = group }
-    var body: some View {
-        Label {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(group.text).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                if group.all.count > 1 {
-                    DisclosureGroup("Show all \(group.all.count) in full", isExpanded: $open) { SheetLines(group.all) }.font(.callout)
-                }
-            }
-        } icon: { Image(systemName: "exclamationmark.triangle").symbolRenderingMode(.multicolor) }
-    }
+extension String {
+    /// An English sentence that begins with a Hebrew or Arabic name still reads from left to right.
+    var leftToRight: String { unicodeScalars.contains { (0x590...0x8FF).contains($0.value) || (0xFB1D...0xFEFC).contains($0.value) } ? "\u{200E}" + self : self }
 }
 
 struct SheetLines: View {
@@ -106,7 +93,7 @@ struct SheetLines: View {
     init(_ text: [String]) { self.text = text }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(text.enumerated()), id: \.offset) { Text($0.element).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+            ForEach(Array(text.enumerated()), id: \.offset) { Text($0.element.leftToRight).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
     }
 }

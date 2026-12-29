@@ -4,6 +4,8 @@ Arranger Bench reads Korg `.STY`, `.PAD`, `.PRF`, `.PCG`, `.KMP` and `.PCM` file
 
 Facts about the Pa5X's own files, `RAM.KMP` and RX noises came from the public projects `aczwink/KORG-Tools`, `Hogzzmeade/pa5x-set-tool` and `phamgia75/AIArranger`. No code of theirs is used.
 
+The numbers and names of the built-in sounds come from the sound lists in Korg's own user manuals. `Sources/BenchCore/KorgSoundList.swift` names the manuals and pages. Nothing else of the manuals is included.
+
 The licence of korg-set-builder:
 
 MIT License

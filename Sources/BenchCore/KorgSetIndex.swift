@@ -11,7 +11,8 @@ public struct KorgSetIndex: Sendable {
         public var msb: Int, lsb: Int, program: Int
         public init(msb: Int, lsb: Int, program: Int) { self.msb = msb; self.lsb = lsb; self.program = program }
         /// Loaded from a set, not built into the keyboard.
-        public var isUser: Bool { (msb == 120 || msb == 121) && lsb >= 64 }
+        /// Bank 121.127 holds the keyboard's own drawbar organ.
+        public var isUser: Bool { (msb == 120 || msb == 121) && 64...127 ~= lsb && (msb, lsb) != (121, 127) }
     }
     public struct Oscillator: Equatable, Sendable {
         /// The eight-byte identity of the user multisample in RAM.KMP. Nil for a built-in one.

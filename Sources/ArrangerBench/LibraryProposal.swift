@@ -36,7 +36,7 @@ struct LibraryProposal: Identifiable {
             if marked(r) || c.standing?.certainty == .check { doubts.append("Check the sound by ear") } else if c.standing?.pick == .unheard { doubts.append("Best guess, not listened to") }
             if place != .newDrumKit, group?.kind != .keyMap, !isUnpitched, let d = c.root?.doubt { doubts.append(d) }
             if r.pairing == .probablePair { doubts.append("Left and right may not belong together") }
-            if r.pairing == .otherSideMissing { doubts.append("Other side not found") }
+            if r.pairing == .otherSideMissing { doubts.append("Other side missing") }
             lines.append(Line(recording: r, bank: bankNames.indices.contains(r.left.bank) ? bankNames[r.left.bank] : "", own: doubts))
         }
         arrange()
@@ -88,8 +88,9 @@ struct LibraryProposal: Identifiable {
                     if !drums { z.detected = c.root?.detected }
                     return z
                 })
-                if drums { m.mapDrums() } else { m.autoMap() }
+                let left = drums ? m.mapDrums() : m.mapPitched()
                 made.append(m)
+                if !left.isEmpty { var more = Multisample(name: name, zones: left); more.mapDrums(); made.append(more) }
             }
             // Handed over as one, so that it is one step to undo.
             if made.count > 1 { made = [Multisample(name: name, zones: made.flatMap(\.zones))] }

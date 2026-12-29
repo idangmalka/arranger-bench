@@ -233,7 +233,7 @@ public final class StylePlayer: @unchecked Sendable {
         // Controllers from earlier in the loop still apply here, so send the last value of each.
         for t in StyleTrack.allCases where now > 0 {
             var last: [Int: (UInt8, UInt8, UInt8)] = [:]
-            for e in cv.tracks[t.rawValue].controls where e.tick < now {
+            for e in ChordVariation.inOrder(cv.tracks[t.rawValue].controls) where e.tick < now {
                 guard case let .channel(st, a, b) = e.kind, [0xB0, 0xD0, 0xE0].contains(st & 0xF0), !(st & 0xF0 == 0xB0 && (a == 0 || a == 32)) else { continue }
                 last[Int(st & 0xF0) << 8 | (st & 0xF0 == 0xB0 ? Int(a) : 0)] = (st & 0xF0, a, b)
             }
@@ -380,6 +380,8 @@ public enum GM {
     Tinkle Bell,Agogo,Steel Drums,Woodblock,Taiko,Melodic Tom,Synth Drum,Reverse Cymbal,\
     Fret Noise,Breath Noise,Seashore,Bird Tweet,Telephone,Helicopter,Applause,Gunshot
     """.split(separator: ",").map(String.init)
+
+    public static let kits = [(0, "Standard"), (8, "Room"), (16, "Power"), (24, "Electronic"), (25, "Analog"), (32, "Jazz"), (40, "Brush"), (48, "Orchestra")]
 
     public static let drums: [Int: String] = [
         35: "Kick 2", 36: "Kick 1", 37: "Side Stick", 38: "Snare 1", 39: "Clap", 40: "Snare 2", 41: "Low Tom 2",

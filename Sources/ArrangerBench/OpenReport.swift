@@ -28,16 +28,17 @@ extension AppModel {
             func files(_ n: Int, _ what: String) -> String { "\(n.formatted()) \(what)\(n == 1 ? "" : "s")" }
             if hasSpareProjects, project != nil { return "Only one project was opened" }
             let names = [project.map { "“\($0)”" }, style.map { "“\($0)”" }].compactMap { $0 }
-            if isEmpty { return badStyle.map { "“\($0)” can't be opened" } ?? (left > 0 ? "No files were opened" : failed < total || total == 0 ? "No samples were opened" : total == 1 ? "The file could not be opened" : "None of the \(total.formatted()) files could be opened") }
+            if isEmpty { return failed > 1 ? "\(files(failed, "file")) can't be opened" : badStyle.map { "“\($0)” can't be opened" } ?? (left > 0 ? "No files were opened" : failed == 1 && total <= 1 ? "The file can't be opened" : "No samples were opened") }
             if !names.isEmpty { return "Opened " + (names + (samples > 0 ? [files(samples, "sample file")] : []) + (banks > 0 ? [files(banks, "sample bank")] : [])).formatted(.list(type: .and).locale(Locale(identifier: "en_US"))) }
             if failed + left > 0, samples > 0 { return "Opened \((samples + banks).formatted()) of \(total.formatted()) files" }
             return samples == 0 ? "Opened \(files(banks, "sample bank")) in the Library" : "Opened \(files(samples, "sample file"))" + (banks > 0 ? " and \(files(banks, "sample bank"))" : "")
         }
-        /// Where the title names what was opened, the count of the others stands beside it.
+        /// Where the title does not count the files that failed, that stands beside it.
         var summary: String? {
             func were(_ n: Int) -> String { "\(n.formatted()) \(n == 1 ? "was" : "were") left out" }
-            let of = " of \(total.formatted()) files", isCounted = samples > 0 && project == nil && style == nil
-            let count = isEmpty || isCounted || failed + left == 0 ? nil : failed == 0 ? "\(left.formatted())\(of) \(left == 1 ? "was" : "were") left out." : "\(failed.formatted())\(of) could not be opened\(left > 0 ? ", and \(were(left))" : "")."
+            // “Opened 2 of 6 files” has the total already.
+            let of = samples > 0 && project == nil && style == nil ? "" : " of \(total.formatted()) files", isSaid = isEmpty && (failed > 1 || left == 0 && (failed == 0 || total <= 1 || badStyle != nil))
+            let count = isSaid && left == 0 || failed + left == 0 ? nil : isSaid ? "\(were(left))." : failed == 0 ? "\(left.formatted())\(of) \(left == 1 ? "was" : "were") left out." : "\(failed.formatted())\(of) can't be opened\(left > 0 ? ", and \(were(left))" : "")."
             let all = [count, styleLine].compactMap { $0 }
             return all.isEmpty ? nil : all.joined(separator: " ")
         }

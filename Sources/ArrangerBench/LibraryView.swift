@@ -141,10 +141,10 @@ struct LibraryCheckIntro: View {
     @ObservedObject var side: LibrarySide
     /// The numbers are from made-up sounds, see `testWhatABestGuessIsWorth`.
     static func worth(byDoubt: Bool) -> String { "Sound 1 is the best guess.\(byDoubt ? " The most doubtful come first." : "") With made-up sounds it was right about 2 times in 3: 4 in 10 of the most doubtful fifth, 9 in 10 of the least doubtful two fifths." }
-    static let lead = "**You can use them all without checking, but some will be wrong.**"
+    static func lead(_ n: Int, more: Bool) -> String { "\(many(n, "recording"))\(more ? " so far" : "") \(n == 1 ? "plays" : "play") with a best guess, \(n == 1 ? "which can be wrong" : n < 10 ? "and any of them can be wrong" : "and some will be wrong")." }
     static func settling(_ s: LibraryModel.KeyMapState) -> String {
         switch s {
-        case .missing: "**To settle them without listening,** open the whole set with its RAM.KMP. That file holds the exact numbers. Not yet tried with one from a real keyboard."
+        case .missing: "To settle them without listening, open the whole set with its RAM.KMP, which holds the exact numbers. Not yet tried with one from a real keyboard."
         case .waiting: "The key map of this set is still being read."
         case .read: "The key map of this set does not settle these."
         case .broken: "This set's RAM.KMP, which holds the exact numbers, could not be read. These sounds are worked out from the audio alone."
@@ -156,18 +156,19 @@ struct LibraryCheckIntro: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Image(systemName: "questionmark.circle").accessibilityHidden(true)
-                    Text("\(many(side.checks, "recording"))\(goesOn ? " so far" : "") with a sound that is not certain").fontWeight(.semibold).monospacedDigit().lineLimit(1)
+                    Text(Self.lead(side.checks, more: goesOn)).monospacedDigit().lineLimit(1)
                     Spacer(minLength: 8)
-                    Button(library.explainsChecks ? "Hide" : "What Is This?") { library.explainsChecks.toggle() }.buttonStyle(.link).fixedSize()
-                        .accessibilityLabel(library.explainsChecks ? "Hide the explanation" : "Explain this list")
+                    Button { library.explainsChecks.toggle() } label: {
+                        HStack(spacing: 4) { Text("How sure is this?"); Image(systemName: library.explainsChecks ? "chevron.down" : "chevron.right").imageScale(.small) }
+                    }.buttonStyle(.link).fixedSize().accessibilityLabel("How sure is this?").accessibilityValue(library.explainsChecks ? "Open" : "Closed")
                 }
                 if library.explainsChecks {
                     // No free height here either, see `bar`.
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("\(Text(.init(Self.lead))) Each one plays and exports with its best guess, and the list that comes with an export marks it.").room()
-                        Text("**What the guess is worth:** \(Self.worth(byDoubt: library.isByDoubt)) Listen to those you need, and stop when you like. Each answer settles that recording and its exact copies, no others.").room()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(Self.worth(byDoubt: library.isByDoubt)).room()
+                        Text("You can use them all without checking. The list beside an export marks them. An answer settles that recording and its exact copies, no others.").room()
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(.init(Self.settling(map))).room()
+                            Text(Self.settling(map)).room()
                             if map == .missing { Button("Open Whole Set…") { library.chooseFolder() }.fixedSize() }
                         }
                     }.padding(.leading, 21)
@@ -321,7 +322,7 @@ struct LibraryPreview: View {
                 Spacer(minLength: 0)
             }.controlSize(.small)
         } else if f.recording.pairing == .otherSideMissing {
-            HStack(spacing: 6) { Image(systemName: "exclamationmark.triangle").accessibilityHidden(true); Text("Other side not found. The name says left or right, but no matching partner is left in this folder.").lineLimit(1); Spacer(minLength: 0) }.font(.callout)
+            HStack(spacing: 6) { Image(systemName: "exclamationmark.triangle").accessibilityHidden(true); Text("Other side missing. The name says left or right, but no matching recording is in this folder.").lineLimit(1); Spacer(minLength: 0) }.font(.callout)
         } else if f.mayBeDamaged {
             HStack(spacing: 6) { Image(systemName: "exclamationmark.triangle").accessibilityHidden(true); Text("May be damaged. Listen for crackle.").lineLimit(1).help("Some frames look as if a single bit had been flipped. Short clicks can look the same."); Spacer(minLength: 0) }.font(.callout)
         } else if f.isRateMended {

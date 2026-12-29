@@ -54,7 +54,7 @@ struct AddRequest {
     /// The line that asks for the whole set. It goes away for good once dismissed for this folder.
     @Published private(set) var asksForSet = false
     /// What the list to check is about, above it. Folded away it stays so.
-    @Published var explainsChecks: Bool { didSet { defaults.set(!explainsChecks, forKey: "libraryKnowsChecks") } }
+    @Published var explainsChecks: Bool { didSet { defaults.set(explainsChecks, forKey: "libraryExplainsChecks") } }
     @Published private(set) var title = ""
     private let defaults: UserDefaults
     @Published var loopOn: Bool { didSet { defaults.set(loopOn, forKey: "libraryLoop"); auditioner.setLooping(loopOn) } }
@@ -124,7 +124,7 @@ struct AddRequest {
 
     /// Tests and screenshot runs give a silent player and settings of their own.
     init(auditioner: Auditioner, defaults: UserDefaults = .standard) {
-        self.auditioner = auditioner; self.defaults = defaults; loopOn = defaults.bool(forKey: "libraryLoop"); explainsChecks = !defaults.bool(forKey: "libraryKnowsChecks")
+        self.auditioner = auditioner; self.defaults = defaults; loopOn = defaults.bool(forKey: "libraryLoop"); explainsChecks = defaults.bool(forKey: "libraryExplainsChecks")
         // The new place can hold just as many rows, and then nothing else tells the window.
         side.onChange = { [weak self] in self?.isSortedHere = false; self?.objectWillChange.send(); self?.refilter() }
         let center = NSWorkspace.shared.notificationCenter
@@ -514,7 +514,9 @@ struct AddRequest {
         side.places = side.places.filter { if case .group(let id) = $0 { return rows.groupAt[id] != nil }; return true }
         var out = rows.rows(in: side.places, marked: needsCheck)
         let inOrder = out != nil && sort == nil && side.places.count == 1 && { if case .group = side.places.first! { return true }; return false }()
-        if !search.trimmingCharacters(in: .whitespaces).isEmpty { out = rows.catalog.search(search, in: out) }
+        let found = rows.search(search)
+        if let found { out = (out ?? Array(0..<Int32(rows.count))).filter { found.rows[Int($0)] } }
+        side.narrow(to: found?.groups)
         var r = out ?? Array(0..<Int32(rows.count))
         if filter.isOn {
             let all = rows.catalog.recordings
@@ -909,7 +911,7 @@ struct AddRequest {
 
 /// What the sidebar shows. Apart from `LibraryModel`, so that moving through the list never lays out hundreds of rows here.
 @MainActor final class LibrarySide: ObservableObject {
-    struct Row: Identifiable { var place: LibraryPlace, name: String, detail = "", isBare = false, count: Int, problem: String?, isExact = false; var id: LibraryPlace { place } }
+    struct Row: Identifiable { var place: LibraryPlace, name: String, detail = "", isBare = false, count: Int, problem: String?, fault = "", isExact = false; var id: LibraryPlace { place } }
     @Published var places: Set<LibraryPlace> = [.all] { didSet { if places != oldValue { onChange() } } }
     @Published fileprivate(set) var checks = 0
     /// The groups that are folded out.
@@ -920,21 +922,29 @@ struct AddRequest {
     @Published fileprivate(set) var work: LibraryModel.Work?
     /// The slow second look was stopped before its end.
     @Published fileprivate(set) var paused = false
+    /// The groups that the search leaves, by id. Nil without a search.
+    @Published private(set) var matching: Set<String>?
     var onChange: () -> Void = {}
 
-    fileprivate func reset() { places = [.all]; total = 0; checks = 0; copies = 0; copyBytes = 0; instruments = []; loops = []; folders = []; banks = []; missing = []; work = nil; paused = false; open = [] }
+    fileprivate func narrow(to ids: Set<String>?) { if matching != ids { matching = ids } }
+    /// What the search leaves of a list. A chosen line stays, or nothing would say where the list is.
+    func shown(_ rows: [Row]) -> [Row] {
+        guard let matching else { return rows }
+        return rows.filter { if case .group(let id) = $0.place { return matching.contains(id) || places.contains($0.place) }; return true }
+    }
+    fileprivate func reset() { matching = nil; places = [.all]; total = 0; checks = 0; copies = 0; copyBytes = 0; instruments = []; loops = []; folders = []; banks = []; missing = []; work = nil; paused = false; open = [] }
     fileprivate func show(_ r: LibraryRows, _ l: BankLibrary) {
         func list(_ p: LibraryPlace) -> [Row] {
             r.catalog.groups.enumerated().filter { LibraryRows.place(of: $1.kind) == p }.map { i, g in
-                let lost = r.catalog.missingSamples(in: g), gaps = g.missing.count
-                return Row(place: .group(g.id), name: g.name, detail: r.details[i].text, isBare: r.details[i].isBare, count: Set(g.members).count, problem: lost > 0 ? "\(many(lost, "sample")) of this instrument \(lost == 1 ? "is" : "are") in none of the open banks." : gaps > 0 ? "\(many(gaps, "slice")) \(gaps == 1 ? "is" : "are") missing." : nil, isExact: g.kind == .keyMap)
+                let lost = r.catalog.missingSamples(in: g), gaps = g.missing.count, have = Set(g.members).count
+                return Row(place: .group(g.id), name: g.name, detail: r.details[i].text, isBare: r.details[i].isBare, count: have, problem: lost > 0 ? "\(many(lost, "sample")) of this instrument \(lost == 1 ? "is" : "are") in none of the open banks." : gaps > 0 ? "\(many(gaps, "slice")) \(gaps == 1 ? "is" : "are") missing." : nil, fault: lost > 0 ? "\(many(lost, "sample")) missing" : gaps > 0 ? "\(have.formatted()) of \((have + gaps).formatted()) slices" : "", isExact: g.kind == .keyMap)
             }.map { ($0, ($0.isExact ? 0 : 1, $0.isBare ? 1 : 0, LibraryRows.sortKey($0.name), LibraryRows.sortKey($0.detail))) }.sorted { $0.1 < $1.1 }.map(\.0)
         }
         let bad = Dictionary(l.failures.map { ($0.url, LibraryExport.reason($0.error)) }) { a, _ in a }
         total = r.count; copies = r.spare.count; copyBytes = r.spare.bytes
         instruments = list(.instruments); loops = list(.loops); folders = list(.folders); missing = r.catalog.missingBanks
         banks = l.banks.enumerated().map { i, b in
-            Row(place: .bank(i), name: r.bankNames[i], count: r.bankCounts[i], problem: bad[b.url] ?? (b.missing.isEmpty ? nil : "\(many(b.missing.count, "recording")) could not be read: the file is cut off or damaged there."))
+            Row(place: .bank(i), name: r.bankNames[i], count: r.bankCounts[i], problem: bad[b.url] ?? (b.missing.isEmpty ? nil : "\(many(b.missing.count, "recording")) could not be read: the file is cut off or damaged there."), fault: bad[b.url] != nil ? "Can't be read" : b.missing.isEmpty ? "" : "\(b.missing.count.formatted()) can't be read")
         }
     }
 }

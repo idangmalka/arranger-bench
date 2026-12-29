@@ -8,7 +8,14 @@ public struct FormatError: LocalizedError, Equatable {
 
 public extension Error {
     /// What went wrong, with the file it is about, unless the message names it already.
-    func naming(_ u: URL) -> String { let s = localizedDescription, n = u.lastPathComponent; return s.contains(n) ? s : "\(n): \(s)" }
+    /// Every file is named the same way, in quotes.
+    func naming(_ u: URL) -> String {
+        let s = localizedDescription, n = u.lastPathComponent
+        if s.contains("“\(n)”") { return s }
+        // The whole name only, never a part of another word.
+        let name = n.contains(".") ? s.range(of: "(?<![\\w/.-])\(NSRegularExpression.escapedPattern(for: n))(?!\\w)", options: .regularExpression) : nil
+        return name.map { s.replacingCharacters(in: $0, with: "“\(n)”") } ?? "“\(n)”: \(s)"
+    }
 }
 
 /// Bounds-checked reader. Every read throws instead of trapping, so a damaged file cannot crash the app.

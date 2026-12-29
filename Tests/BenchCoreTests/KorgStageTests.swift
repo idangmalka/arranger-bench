@@ -12,14 +12,18 @@ private extension Style {
 final class KorgStageFuzzTests: XCTestCase {
     private struct Edit: Codable {
         struct Part: Codable { var bars: Int, beats: Int, unit: Int, tracks: [Track] }
-        struct Track: Codable { var notes: [[Int]], controls: [[Int]], source: [String]?, sound: [Int?] }
-        var name: String, bpm: Double, old: [String: Part], new: [String: Part], tables: [String: [Int]], kinds: [String], changed: [String], notes: [String]
+        struct Track: Codable { var notes: [[Int]], controls: [[Int]], source: [String]?, sound: [Int?], fit: [Int?] }
+        /// A job of the style editor: the places it was meant for, before and after it, and for a copy what it came from.
+        struct Job: Codable { var kind: String, places: [String], range: [Int], before: [String: Part], after: [String: Part], source: [String: Part], pairs: [[String]], tracks: [Int], fromOther: Bool, notes: [String] }
+        var name: String, bpm: Double, old: [String: Part], new: [String: Part], silent: [String: Part], tables: [String: [Int]], set: [String: [Int]], jobs: [Job], kinds: [String], changed: [String], notes: [String]
     }
-    private static func plain(_ s: Style) -> [String: Edit.Part] {
-        Dictionary(uniqueKeysWithValues: s.parts.filter { !$0.value.isEmpty }.map { p, cv in
+    private static func scene(_ p: PartID) -> String { KorgStageWriter.scenes.first { $0.id == PartID(p.element, p.number) }!.name }
+    /// With `exact`, each note has its own end. Without, notes of one key that overlap are paired with ends the way a file can hold them.
+    private static func plain(_ s: Style, exact: Bool = false, silent: Bool = false) -> [String: Edit.Part] {
+        Dictionary(uniqueKeysWithValues: s.parts.filter { silent ? $0.value.isEmpty && $0.value.tracks.contains { !$0.controls.isEmpty } : !$0.value.isEmpty }.map { p, cv in
             ("\(KorgStageWriter.scenes.first { $0.id == PartID(p.element, p.number) }!.name) \(p.cv)", Edit.Part(bars: cv.bars, beats: cv.beats, unit: cv.beatUnit, tracks: cv.tracks.map { d in
-                Edit.Track(notes: KorgStageClip.plain(KorgStageClip.bare(d)), controls: KorgStageClip.inOrder(d.controls).map { e in if case let .channel(s, a, b) = e.kind { [e.tick, Int(s & 0xF0), Int(a), Int(b)] } else { [] } },
-                           source: d.source.map { [String($0.root), KorgTree.chordNames[KorgSet.chordTypes.firstIndex(of: $0.type)!]] }, sound: [d.bankMSB, d.bankLSB, d.program, d.volume, d.expression])
+                Edit.Track(notes: exact ? d.notes.map { [$0.tick, $0.tick + $0.length, $0.key, $0.velocity] } : KorgStageClip.plain(KorgStageClip.bare(d)), controls: KorgStageClip.inOrder(d.controls).map { e in if case let .channel(s, a, b) = e.kind { [e.tick, Int(s & 0xF0), Int(a), Int(b)] } else { [] } },
+                           source: d.source.map { [String($0.root), KorgTree.chordNames[KorgSet.chordTypes.firstIndex(of: $0.type)!]] }, sound: [d.bankMSB, d.bankLSB, d.program, d.volume, d.expression], fit: [d.ntt, d.lowKey, d.highKey])
             }))
         })
     }
@@ -94,6 +98,55 @@ final class KorgStageFuzzTests: XCTestCase {
         }
     }
 
+    /// One of the larger jobs: bars, a copy, a Chord Table or strumming. Gives nil where it can't be done.
+    private func job(_ s: inout Style, _ other: Style, _ r: inout StageRandom) -> Edit.Job? {
+        let parts = s.parts.keys.sorted().filter { !s.parts[$0]!.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        let p = r.pick(parts), all = (1...p.element.chordVariations).map { PartID(p.element, p.number, $0) }, before = Self.plain(s, exact: true)
+        func name(_ p: PartID) -> String { "\(Self.scene(p)) \(p.cv)" }
+        func made(_ kind: String, _ places: [PartID], range: [Int] = [], source: [String: Edit.Part] = [:], pairs: [[String]] = [], tracks: [Int] = [], fromOther: Bool = false, notes: [String] = []) -> Edit.Job {
+            Edit.Job(kind: kind, places: places.map(name), range: range, before: before, after: Self.plain(s, exact: true), source: source, pairs: pairs, tracks: tracks, fromOther: fromOther, notes: notes)
+        }
+        switch r(11) {
+        case 0...3:
+            let job = r.pick(BarJob.allCases), first = r(s.parts[p]!.bars + (job == .insert ? 1 : 0)), range = first..<first + 1 + r(2), places = r.chance(70) ? all.filter { s.parts[$0] != nil } : [p]
+            let skipped = s.apply(job, range, to: places)
+            guard skipped.count < places.count else { return nil }
+            return made(job.rawValue, places.filter { !skipped.contains($0) }, range: [range.lowerBound, range.upperBound])
+        case 4, 5:
+            let used = all.filter { s.parts[$0]?.isEmpty == false }.map(\.cv)
+            guard s.chordTable(p) != nil else { return nil }
+            s.setChordTable((0..<24).map { _ in r.pick(used) }, for: p)
+            return made("Chord Table", [])
+        case 6:
+            for q in parts {
+                for t in s.parts[q]!.tracks.indices where s.parts[q]!.tracks[t].isGuitar && !s.parts[q]!.tracks[t].notes.isEmpty {
+                    let n = r.pick(s.parts[q]!.tracks[t].notes), at = r(s.parts[q]!.length(s.ppq))
+                    s.parts[q]!.tracks[t].notes.append(n.copy(tick: at, length: min(n.length, s.parts[q]!.length(s.ppq) - at)))
+                    return made("Strumming", [])
+                }
+            }
+            return nil
+        case 7:
+            let playing = s.parts[p]!.tracks.indices.filter { t in !s.parts[p]!.tracks[t].notes.isEmpty && s.settingsLimit(p, StyleTrack(rawValue: t)!) == nil }
+            guard !playing.isEmpty else { return nil }
+            let t = StyleTrack(rawValue: r.pick(playing))!
+            s.setTranspose(p, t, ntt: r.pick(TrackData.nttChoices(t, isStage: true)), low: r(84), high: 84 + r(44))
+            return made("NTT and Key Range", [])
+        default:
+            let isOther = r.chance(60), from = isOther ? other : s, music = from.parts.keys.sorted().filter { !from.parts[$0]!.isEmpty }
+            guard !music.isEmpty else { return nil }
+            let what = r.pick(StyleCopy.What.allCases), a = r.pick(music), section = r.pick(KorgStageWriter.scenes.map(\.id)), to = what == .track ? p : r.chance(50) ? p : PartID(section.element, section.number, 1 + r(section.element.chordVariations))
+            let playing = from.parts[a]!.tracks.indices.filter { !from.parts[a]!.tracks[$0].notes.isEmpty }, t = StyleTrack(rawValue: r.pick(playing))!, u = r.chance(60) ? t : StyleTrack(rawValue: r(8))!
+            guard let c = try? s.copying(StyleCopy(what, from: a, to: to, track: t, onto: u), from: isOther ? other : nil) else { return nil }
+            let source = Self.plain(from, exact: true)
+            s = c.style
+            let there = (1...to.element.chordVariations).map { PartID(to.element, to.number, $0) }, theirs = (1...a.element.chordVariations).map { PartID(a.element, a.number, $0) }.filter { from.parts[$0]?.isEmpty == false }
+            // Which goes where is worked out again by the script. Here only what was asked.
+            return made("Copy " + what.rawValue, what == .section ? there : [to], source: source.filter { k, _ in (what == .section ? theirs : [a]).map(name).contains(k) }, pairs: [[name(a), name(to)]], tracks: what == .track ? [t.rawValue, u.rawValue] : [], fromOther: isOther, notes: c.notes)
+        }
+    }
+
     /// BENCH_STG=/new/folder writes each file before and after with what was asked for, and BENCH_STG_COUNT says how many.
     func testRandomEdits() throws {
         _ = try edit(count: nil, first: nil)
@@ -104,8 +157,8 @@ final class KorgStageFuzzTests: XCTestCase {
     }
     /// Gives how many needed one Chord Table for all tracks.
     private func edit(count: Int?, first: Int?) throws -> Int {
-        let env = ProcessInfo.processInfo.environment, dest = env["BENCH_STG"].map { URL(fileURLWithPath: $0) }, count = count ?? env["BENCH_STG_COUNT"].flatMap(Int.init) ?? 300, first = first ?? env["BENCH_STG_FIRST"].flatMap(Int.init) ?? 1
-        var done = 0, strays = 0, levelled = 0, refused: [String: Int] = [:], kinds: [String: Int] = [:], seed = first
+        let env = ProcessInfo.processInfo.environment, dest = env["BENCH_STG"].map { URL(fileURLWithPath: $0) }, count = count ?? env["BENCH_STG_COUNT"].flatMap(Int.init) ?? 300, isFull = first == nil, first = first ?? env["BENCH_STG_FIRST"].flatMap(Int.init) ?? 1
+        var done = 0, early = 0, strays = 0, levelled = 0, refused: [String: Int] = [:], kinds: [String: Int] = [:], seed = first
         while done < count {
             defer { seed += 1 }
             guard seed < first + count * 4 else { XCTFail("Too many were refused: \(refused)"); return levelled }
@@ -115,6 +168,13 @@ final class KorgStageFuzzTests: XCTestCase {
             XCTAssertEqual(plain.bank, data, "\(seed): without an edit every byte stays"); XCTAssertEqual(plain.changed + plain.problems, [], "\(seed)")
             var r = StageRandom(seed &* 31 &+ 7), new = old, did: [String] = []
             for _ in 0...r(5) { if let k = change(&new, &r) { did.append(k) } }
+            var jobs: [Edit.Job] = [], other: Data?
+            if isFull, seed % 2 == 0 {
+                var j = StageRandom(seed &* 17 &+ 3)
+                other = Stage.random(seed + 5_000_000)
+                let their = try KorgTree(other!).style().style
+                for _ in 0...j(3) { if let made = job(&new, their, &j) { jobs.append(made); did.append(made.kind) } else { early += 1 } }
+            }
             guard !did.isEmpty else { continue }
             let out: KorgStyleWriter.Output
             do { out = try KorgStageWriter.write(new) } catch { XCTFail("\(seed) \(did): \(error.localizedDescription)"); continue }
@@ -138,7 +198,13 @@ final class KorgStageFuzzTests: XCTestCase {
                 }
             }
             // What each chord plays, track by track, where the original plays what is shown for it.
-            for (id, was) in read.sections {
+            let set = (new.chordTables ?? [:]).filter { id, t in
+                // Without a table in the file, chord variation 1 plays every chord already.
+                t != read.sections[id]?.table && !(read.sections[id]?.table.isEmpty == true && Set(t) == [1]) && new.parts.contains { PartID($0.key.element, $0.key.number) == id && !$0.value.isEmpty } }
+            for (id, table) in set {
+                XCTAssertEqual(reread.sections[id]?.table, table, "\(seed) \(id.title) \(did)")
+            }
+            for (id, was) in read.sections where set[id] == nil {
                 for (c, k) in was.table.enumerated() {
                     let place = "\(KorgStageWriter.scenes.first { $0.id == id }!.name) \(k)"
                     func asked(_ p: Edit.Part?) -> [Int: [[String]]] { Dictionary(uniqueKeysWithValues: (p?.tracks ?? []).enumerated().filter { !$0.element.notes.isEmpty }.map { ($0.offset, $0.element.notes.map { $0.map(String.init) } + [$0.element.source ?? []]) }) }
@@ -164,11 +230,12 @@ final class KorgStageFuzzTests: XCTestCase {
             for k in Set(did) { kinds[k, default: 0] += 1 }
             if let dest {
                 try data.write(to: dest.appendingPathComponent("\(seed).old")); try out.bank.write(to: dest.appendingPathComponent("\(seed).new"))
+                if jobs.contains(where: \.fromOther) { try other!.write(to: dest.appendingPathComponent("\(seed).from")) }
                 let tables = Dictionary(uniqueKeysWithValues: read.sections.map { id, x in (KorgStageWriter.scenes.first { $0.id == id }!.name, x.table) })
-                try JSONEncoder().encode(Edit(name: out.name, bpm: new.bpm, old: before, new: want, tables: tables, kinds: did, changed: out.changed, notes: out.notes)).write(to: dest.appendingPathComponent("\(seed).json"))
+                try JSONEncoder().encode(Edit(name: out.name, bpm: new.bpm, old: before, new: want, silent: Self.plain(new, silent: true), tables: tables, set: Dictionary(uniqueKeysWithValues: set.map { (Self.scene($0.key), $0.value) }), jobs: jobs, kinds: did, changed: out.changed, notes: out.notes)).write(to: dest.appendingPathComponent("\(seed).json"))
             }
         }
-        print("STG edits written \(done) of \(seed - first) styles; one table \(levelled); chords named \(strays); kinds \(kinds.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")); refused \(refused)")
+        print("STG edits written \(done) of \(seed - first) styles; one table \(levelled); chords named \(strays); jobs refused at once \(early); kinds \(kinds.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")); refused \(refused)")
         XCTAssertGreaterThanOrEqual(kinds.count, count < 100 ? 0 : 15)
         return levelled
     }

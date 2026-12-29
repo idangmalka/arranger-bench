@@ -56,6 +56,9 @@ public struct Zone: Identifiable, Equatable, Sendable, Codable {
         return vDSP.maximumMagnitude(channels[0]) >= vDSP.maximumMagnitude(channels[1]) ? channels[0] : channels[1]
     }
 
+    /// The file named a root key, or one was heard.
+    public var hasPitch: Bool { detected != nil || rootFromFile }
+
     /// The loop if it lies inside the audio, else nil.
     public var validLoop: SampleLoop? {
         guard let l = loop, l.start >= 0, l.end <= frames, l.length > 1 else { return nil }
@@ -256,7 +259,45 @@ public extension Zone {
 public extension Multisample {
     /// Splits the keyboard halfway between neighbouring root keys.
     /// Layers with separate velocity ranges are each split on their own; otherwise all zones share one split.
+    /// Samples without a pitch that lie on a key of their own beyond the others stay there.
     mutating func autoMap() {
+        let aside = parked
+        guard !aside.isEmpty else { return mapByRoot() }
+        let out = zones.filter { aside.contains($0.id) }
+        zones.removeAll { aside.contains($0.id) }
+        let top = zones.map(\.root).max() ?? 127
+        mapByRoot()
+        let low = out.map(\.low).filter { $0 < top }.max(), high = out.map(\.low).filter { $0 > top }.min()
+        for i in zones.indices { zones[i].low = max(zones[i].low, (low ?? -1) + 1); zones[i].high = max(zones[i].low, min(zones[i].high, (high ?? 128) - 1)) }
+        zones = (zones + out).sorted { ($0.velLow, $0.low) < ($1.velLow, $1.low) }
+    }
+
+    /// Samples without a pitch that were put on a key of their own, below or above all the others of a pitched instrument.
+    var parked: Set<UUID> {
+        guard !Self.isMostlyUnpitched(zones) else { return [] }
+        func isAlone(_ z: Zone) -> Bool { !z.hasPitch && z.low == z.high && z.root == z.low }
+        let others = zones.filter { !isAlone($0) }, roots = others.map(\.root)
+        // Where every sample has one key, it is a drum kit, and nothing in it was put aside.
+        guard let first = roots.min(), let last = roots.max(), others.contains(where: { $0.low < $0.high }) else { return [] }
+        return Set(zones.filter { isAlone($0) && !(first...last ~= $0.root) }.map(\.id))
+    }
+    /// Such a batch is laid out as a drum kit.
+    static func isMostlyUnpitched(_ zones: [Zone]) -> Bool { zones.count { $0.hasPitch } * 2 < zones.count }
+
+    /// Gives samples without a pitch one key each, as far from the pitched ones as possible, and maps the rest by root.
+    /// Returns those for which no key was left. The outer notes keep at least half an octave beyond their root.
+    mutating func mapPitched() -> [Zone] {
+        let roots = zones.filter(\.hasPitch).map(\.root), noises = zones.filter { !$0.hasPitch }
+        guard let first = roots.min(), let last = roots.max(), !noises.isEmpty else { autoMap(); return [] }
+        let above = max(0, 127 - last - 6), below = max(0, first - 6), n = noises.count
+        let keys = n <= above ? Array((128 - n)...127) : n <= below ? Array(0..<n) : Array((128 - above)..<128) + Array(0..<below)
+        zones.removeAll { !$0.hasPitch }
+        for (z, k) in zip(noises, keys) { var z = z; z.low = k; z.high = k; z.root = k; z.tune = 0; zones.append(z) }
+        autoMap()
+        return Array(noises.dropFirst(keys.count))
+    }
+
+    private mutating func mapByRoot() {
         let ls = layers()
         let separate = zip(ls, ls.dropFirst()).allSatisfy { $0.range.upperBound < $1.range.lowerBound }
         if separate { for l in ls { split(l.indices) } } else { splitByRoot() }
@@ -292,19 +333,17 @@ public extension Multisample {
     /// Adds samples without disturbing a map made by hand. Returns those that found no room.
     mutating func add(_ new: [Zone]) -> [Zone] {
         guard !new.isEmpty else { return [] }
-        let pitched = new.filter { $0.detected != nil || $0.rootFromFile }
+        let pitched = new.filter(\.hasPitch)
         if zones.isEmpty {
             zones = new
-            if pitched.count * 2 < new.count { return mapDrums() }
-            autoMap()
-            return []
+            return Self.isMostlyUnpitched(new) ? mapDrums() : mapPitched()
         }
         if pitched.count == new.count, isAutoMapped { zones += new; autoMap(); return [] }
         var free = Set(0...127)
         for z in zones { free.subtract(z.low...max(z.low, z.high)) }
         var left: [Zone] = []
         for var z in new {
-            let hasPitch = z.detected != nil || z.rootFromFile
+            let hasPitch = z.hasPitch
             if hasPitch, free.contains(z.root) {
                 while z.low < z.root, !Set(z.low...z.root).isSubset(of: free) { z.low += 1 }
                 while z.high > z.root, !Set(z.root...z.high).isSubset(of: free) { z.high -= 1 }
@@ -390,6 +429,41 @@ public extension Multisample {
         }
         splitByRoot()
         zones.sort { ($0.low, $0.velLow) < ($1.low, $1.velLow) }
+    }
+
+    /// The names of the samples, told apart where several have the same one or none: by root key, then by velocity, then by number.
+    func distinctNames() -> [UUID: String] {
+        func plain(_ z: Zone) -> String { z.name.contains { $0.isLetter || $0.isNumber } ? z.name.trimmingCharacters(in: .whitespaces) : "Unnamed" }
+        var out = Dictionary(zones.map { ($0.id, plain($0)) }) { a, _ in a }
+        for (name, same) in Dictionary(grouping: zones, by: { plain($0).lowercased() }) where same.count > 1 || name == "unnamed" {
+            for z in same {
+                let peers = same.filter { $0.root == z.root }
+                var mark = noteName(z.root)
+                if peers.count > 1 {
+                    let layer = peers.filter { $0.velLow == z.velLow && $0.velHigh == z.velHigh }
+                    if layer.count < peers.count { mark += ", velocity \(z.velLow)–\(z.velHigh)" }
+                    if layer.count > 1 { mark += ", \(layer.firstIndex { $0.id == z.id }! + 1)" }
+                }
+                out[z.id] = "\(plain(z)) (\(mark))"
+            }
+        }
+        return out
+    }
+    /// Names of at most `limit` plain characters for a file. One that would be there twice ends in its root key, or a number.
+    func shortNames(_ limit: Int) -> [UUID: String] {
+        func cut(_ s: String, _ n: Int) -> String { String(asciiFold(s).prefix(n)) }
+        let many = Dictionary(grouping: zones) { cut($0.name, limit).lowercased() }.mapValues(\.count)
+        var used = Set(zones.map { cut($0.name, limit).lowercased() }.filter { many[$0] == 1 }), out: [UUID: String] = [:]
+        for z in zones {
+            guard many[cut(z.name, limit).lowercased()]! > 1 else { out[z.id] = z.name; continue }
+            var mark = " " + noteName(z.root), n = 2, name = ""
+            repeat {
+                name = cut(z.name, limit - mark.count).trimmingCharacters(in: .whitespaces) + mark
+                mark = " \(noteName(z.root)) \(n)"; n += 1
+            } while !used.insert(name.lowercased()).inserted
+            out[z.id] = name
+        }
+        return out
     }
 
     /// Bytes of 16-bit audio this will use in the keyboard.

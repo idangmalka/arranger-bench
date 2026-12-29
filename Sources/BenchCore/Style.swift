@@ -106,7 +106,7 @@ public extension TrackData {
     var keyRange: String? { lowKey.flatMap { l in highKey.map { l > 21 || $0 < 108 ? "\(noteName(l)) to \(noteName($0))" : nil } } ?? nil }
     var trackType: String? { isGuitar ? "Guitar" : isDrumPattern ? "Drum" : nil }
     /// Banks 120 and 121 with 64 or more after them hold the sounds a user loaded: USER01.PCG, USER02.PCG, USERDK.PCG.
-    var usesUserSound: Bool { [120, 121].contains(bankMSB ?? 0) && (64...127).contains(bankLSB ?? 0) }
+    var usesUserSound: Bool { KorgSetIndex.Address(msb: bankMSB ?? 0, lsb: bankLSB ?? 0, program: 0).isUser }
 }
 
 /// First in, first out, without shifting the whole list on every pop.
@@ -145,9 +145,13 @@ public struct ChordVariation: Equatable, Sendable, Codable {
         }
     }
 
+    /// By time. Events of one tick keep their order.
+    static func inOrder(_ controls: [MIDIEvent]) -> [MIDIEvent] { controls.enumerated().sorted { ($0.element.tick, $0.offset) < ($1.element.tick, $1.offset) }.map(\.element) }
+
     static func clip(_ controls: [MIDIEvent], _ end: Int) -> [MIDIEvent] {
         var pedal = false, bent = false, release: [MIDIEvent] = [], sawPedal = false, sawBend = false
-        for e in controls {
+        // An event that was added or moved in the list can stand anywhere in it.
+        for e in inOrder(controls) {
             guard case let .channel(st, a, b) = e.kind else { continue }
             if st & 0xF0 == 0xB0, a == 64 {
                 if e.tick < end { pedal = b >= 64 } else if pedal, !sawPedal { sawPedal = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 64, d2: 0))) }
@@ -185,6 +189,8 @@ public struct Style: Equatable, Sendable, Codable {
     }
     public static let noTempoNote = "The file's tempo could not be read, so 120 BPM is used here. Type the real tempo to hear it at the right speed."
     public var parts: [PartID: ChordVariation] = [:]
+    /// Chord Tables that were set here, by section, see `setChordTable`. All others stay as the file has them.
+    public var chordTables: [PartID: [Int]]?
     public init(name: String) { self.name = name }
 
     /// A new style: every element present, empty, with General MIDI sounds chosen.
@@ -654,6 +660,7 @@ public extension Style {
         let used = exportedParts
         guard !used.isEmpty else { return ["Every section is empty, so there is nothing to export."] }
         var out: [String] = []
+        if !name.allSatisfy(\.isASCII) { out.append("“\(name)” has letters outside plain English. Nobody has tried how the keyboard shows them in a file name. To be sure, rename the style in plain letters.") }
         let long = used.filter { parts[$0]!.bars > 32 }
         if !long.isEmpty { out.append("Longer than the 32 bars allowed: \(PartID.list(long)).") }
         var dropped = Set<String>()
@@ -701,7 +708,7 @@ public extension Style {
         // A section with one chord variation needs no table, unless the style says which chords it is for.
         let several = Set(ids.filter { $0.cv > 1 }.map { PartID($0.element, $0.number) })
         let choosing = ids.filter { several.contains(PartID($0.element, $0.number)) || !parts[$0]!.chords.isEmpty }
-        return model.styleSteps(setChords: used.contains { $0.tracks.contains { $0.source != nil && !$0.notes.isEmpty } }, chordTable: !choosing.isEmpty, chordsKnown: choosing.allSatisfy { !parts[$0]!.chords.isEmpty },
+        return model.styleSteps(setChords: used.contains { $0.tracks.contains { $0.source != nil && !$0.notes.isEmpty } }, chordTable: !choosing.isEmpty, chordsKnown: choosing.allSatisfy { !parts[$0]!.chords.isEmpty }, volumes: used.contains { $0.tracks.contains { $0.volume != nil && !$0.notes.isEmpty } },
                                 trackTypes: !tracks(of: ids) { $0.trackType != nil }.isEmpty)
     }
 
@@ -719,6 +726,8 @@ public extension Style {
                 guard !d.notes.isEmpty else { continue }
                 var line = "  " + t.title.padding(toLength: 7, withPad: " ", startingAt: 0)
                 line += d.program.map { "sound \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\($0)" } ?? "no sound chosen"
+                let sound = soundLabel(t, d, on: model)
+                if sound.origin != .none { line += " (\(sound.title)\(sound.origin == .general ? ", General MIDI" : ""))" }
                 if let v = d.volume { line += ", volume \(v)" }
                 if let k = d.source { line += ", Key/Chord \(k.name)" }
                 if let k = d.trackType { line += ", Track Type \(k)" }

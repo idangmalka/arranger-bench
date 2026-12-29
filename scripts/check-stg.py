@@ -3,11 +3,12 @@
     BENCH_STG=/new/folder BENCH_STG_COUNT=3000 ./scripts/test.sh --filter KorgStageFuzzTests
     python3 -I scripts/check-stg.py /new/folder
 
-For each edit the folder holds the file before (.old), the file after (.new) and what was asked for (.json). This reads both files
+For each edit the folder holds the file before (.old), the file after (.new), what was asked for (.json), and the other style if something
+was copied from one (.from). This reads both files
 from the first byte to the last and checks lengths, nesting and lists, the music of every pattern, what every chord plays, and that
-nothing else changed.
+nothing else changed. Bars put in, cut or played twice, copies and Chord Tables are worked out here again from the music before.
 """
-import collections, html, json, os, re, struct, sys
+import bisect, collections, html, json, os, re, struct, sys
 import xml.etree.ElementTree as ET
 
 CHORDS = "Maj Maj6 Maj7 Maj7b5 Sus4 Sus2 Maj7sus4 Min Min6 Min7 Min7b5 Minmaj7 Dom7 Dom7b5 Dom7sus4 Dim Dimmaj7 Aug Aug7 Augmaj7 MajNo3 MajNo3No5 Majb5 Dim7".split()
@@ -231,9 +232,36 @@ def masked(b, kind):
     if kind in ("clip", "new"):
         s = re.sub(r"<ORIGINAL_CHORD\s*/>|<ORIGINAL_CHORD>.*?</ORIGINAL_CHORD>", "<O/>", s, flags=re.S)
         s = re.sub(r'(<\w+ cv=")\d+"', r'\1"', s)
+        # What these say is compared by `settings`.
+        s = re.sub(r'(<(?:NTT|NTR|KeyLow|KeyHigh) value=")\d+"', r'\1"', s)
     elif kind == "tempo":
         s = re.sub(r'(<Tempo (?:bpm|value)=")[\d.]+"', r'\1"', s)
     return s
+
+
+FITS = {"Bass": (0, 1, 3)}
+
+
+def settings(node, like, want, s, t, notes, count):
+    """NTT and key range of a track. They follow the screen where all chord variations that play agree on a known value, and else stay."""
+    def read(c):
+        x = c.xml.decode("latin-1")
+        return [re.findall(r'<%s value="(\d+)"' % k, x) for k in ("NTT", "NTR", "KeyLow", "KeyHigh")]
+    a, b = read(like), read(node)
+    asked = [p["tracks"][t]["fit"] for k, p in want["new"].items() if k.split()[0] == s and p["tracks"][t]["notes"]]
+    if not asked or t in (1, 2) or b'type="Guitar"' in node.xml or b'type="Drum"' in node.xml or not all(len(x) == 1 for x in a):
+        need(a == b, s, TRACKS[t], "NTT or key range changed")
+        return
+    now = [int(b[1][0]) * 32 + int(b[0][0]), int(b[2][0]), int(b[3][0])]
+    was = [int(a[1][0]) * 32 + int(a[0][0]), int(a[2][0]), int(a[3][0])]
+    for got, old, wish, pick in ((now[:1], was[:1], [x[:1] for x in asked], lambda v: v[0] in FITS.get(TRACKS[t], (0, 1, 2, 3, 32))), (now[1:], was[1:], [x[1:] for x in asked], lambda v: v[0] <= 83 and v[1] >= 33)):
+        if None not in wish[0] and all(x == wish[0] for x in wish) and pick(wish[0]):
+            need(got == wish[0], s, TRACKS[t], "NTT or key range", got, "wanted", wish[0])
+            count["NTT or key ranges changed"] += got != old
+        else:
+            need(got == old, s, TRACKS[t], "NTT or key range changed", got, old)
+            need(all(None in x or x == got for x in wish) or any("keeps its own NTT and key range" in n and title(s, 1, t).split(",")[0] in n for n in notes), s, TRACKS[t], "NTT or key range kept without a word")
+    count["NTT and key ranges checked"] += 1
 
 
 def setup(track):
@@ -249,6 +277,11 @@ def title(s, cv, t):
     word, number = re.fullmatch(r"([A-Za-z]+?)(\d?)", s).groups()
     word, number = {"Var": "Variation", "End": "Ending", "CountIn": "Intro"}.get(word, word), "3" if s == "CountIn" else number
     return "%s, chord variation %d, %s" % ((word + " " + number).strip(), cv, TRACKS[t].replace("Acc", "Acc "))
+
+
+def titled(place, t):
+    s, cv = place.split()
+    return title(s, int(cv), t)
 
 
 def named(want, start, place, chord=None):
@@ -268,7 +301,8 @@ def silent_patterns(old, new, want, count):
                 if notes or not there:
                     continue
                 place, b = "%s %d" % (s, cv), new.sections[s][t]
-                p, q = want["old"].get(place), want["new"].get(place)
+                # A chord variation can lose its last note and keep its controllers, as when bars are cut.
+                p, q = want["old"].get(place), want["new"].get(place) or want["silent"].get(place)
                 got = b.music[cv - 1]
                 hidden = not p or bool(p["tracks"][t]["notes"])
                 if not hidden:
@@ -289,11 +323,188 @@ def ordered(controls):
     return sorted(controls, key=lambda c: c[0])
 
 
+# ---- jobs of the style editor
+
+REST = {1: 0, 2: 0, 64: 0, "bend": (0, 64), "pressure": 0}
+
+
+def states(controls):
+    """After each tick with an event: what each controller, the bend and the pressure stand at."""
+    now, out = {}, {}
+    for tick, s, a, b in ordered(controls):
+        now[a if s == 0xB0 else "bend" if s == 0xE0 else "pressure"] = b if s == 0xB0 else (a, b) if s == 0xE0 else a
+        out[tick] = dict(now)
+    return sorted(out), out
+
+
+def at(st, tick):
+    i = bisect.bisect_right(st[0], tick)
+    return st[1][st[0][i - 1]] if i else {}
+
+
+def bar_notes(job, a, b, notes, end):
+    """The notes [start, end, key, velocity] after a job on the ticks a to b."""
+    w, out = b - a, []
+    for t, e, k, v in notes:
+        if job.startswith("Insert"):
+            out.append([t + w, e + w, k, v] if t >= a else [t, e, k, v])
+        elif job.startswith("Cut"):
+            if t >= b:
+                out.append([t - w, e - w, k, v])
+            elif t < a:
+                out.append([t, e if e <= a else a if e < b else e - w, k, v])
+        elif t >= b:
+            out.append([t + w, e + w, k, v])
+        elif t < a:
+            out.append([t, e + w if e >= (b - 1 if b == end else b) else e, k, v])
+        else:
+            again = [n[0] + w for n in notes if a <= n[0] < b and n[2] == k and n[0] + w < e]
+            out += [[t, min(again) if e > b and again else e, k, v], [t + w, e + w, k, v]]
+    return out
+
+
+def bar_controls(job, a, b, was, now, end, last, expression):
+    """Whether every controller stands where it stood when the same music played before. After new bars that only matters if a note follows."""
+    w, s1, s2 = b - a, states(was), states(now)
+    back = (lambda t: t if t < a else t - w) if job[0] == "I" else (lambda t: t if t < a else t + w) if job[0] == "C" else (lambda t: t if t < b else t - w)
+    for t in {x for t in s1[0] + s2[0] for x in (t, t - w, t + w)} | {0, a, b, a + w}:
+        if not 0 <= t < end:
+            continue
+        # Expression that no controller has set yet stands where the track's own setting puts it, or without one at MIDI's 127.
+        g = {**REST, 11: 127 if expression is None else expression, **at(s2, t)}
+        if job[0] == "I" and a <= t < b:
+            need(g[64] < 64 and g["bend"] == (0, 64), "a pedal or bend is held in an empty bar")
+            continue
+        x = at(s1, back(t))
+        for c in set(x) | set(g):
+            if c in (64, "bend") and (job[0] == "C" and t >= end - 1 or job[0] == "I" and t >= b > last):
+                continue
+            need(g.get(c) == x[c] if c in x else c not in REST or g[c] == REST[c], "controller", c, "at", t, g.get(c), "was", x.get(c))
+
+
+def same_notes(a, b):
+    return plain([[n[0], n[1] - n[0], n[2], n[3]] for n in a]) == plain([[n[0], n[1] - n[0], n[2], n[3]] for n in b])
+
+
+def cut_at(notes, controls, end):
+    return [[t, min(e, end), k, v] for t, e, k, v in notes if t < end], [c for c in controls if c[0] < end]
+
+
+def came(place, track, want, got, end, job, count, whole=True):
+    """One track of a copy. Either it is all there, or the app says why not."""
+    notes, controls = cut_at(want["notes"], want["controls"], end)
+    if not got["notes"]:
+        need(not notes or any(titled(place, track) in n for n in job["notes"]), place, TRACKS[track], "did not come along, without a word")
+        count["tracks of copies left behind, and said so"] += bool(notes)
+        return False
+    need(same_notes(got["notes"], notes), place, TRACKS[track], "notes of a copy")
+    there = [c for c in got["controls"]]
+    if there != controls:
+        # What is left out has to be said, and at a cut end a pedal or bend may be let go.
+        for c in controls:
+            if c in there:
+                there.remove(c)
+            else:
+                need(any("Controllers that Korg styles do not use" in n for n in job["notes"]) and c[1] == 0xB0 and c[2] not in (1, 11, 64), place, TRACKS[track], "lost a controller", c)
+        need(all(c[0] >= end - 1 and c[1:] in ([0xB0, 64, 0], [0xE0, 0, 64]) for c in there), place, TRACKS[track], "controllers from nowhere", there)
+    count["tracks of copies checked"] += 1
+    return True
+
+
+def jobs(want, source, count):
+    for job in want["jobs"]:
+        kind, before, after = job["kind"], job["before"], job["after"]
+        where = set(job["places"])
+        if kind in ("Chord Table", "Strumming", "NTT and Key Range"):
+            if kind == "Chord Table":
+                need(before == after, "a Chord Table changed music")
+            continue
+        for p in set(before) | set(after):
+            need(p in where or before.get(p) == after.get(p), kind, p, "was not asked for")
+        if kind.endswith("Bars"):
+            for p in where:
+                x, y = before.get(p), after.get(p)
+                if not x:
+                    need(not y, p, "came from nowhere")
+                    continue
+                bar = 1536 * x["beats"] // x["unit"]
+                a, b = (n * bar for n in job["range"])
+                bars = x["bars"] + (-1 if kind[0] == "C" else 1) * (job["range"][1] - job["range"][0])
+                if y:
+                    need((y["bars"], y["beats"], y["unit"]) == (bars, x["beats"], x["unit"]), p, "bars after", kind)
+                for t in range(8):
+                    d, e = x["tracks"][t], y["tracks"][t] if y else {"notes": [], "controls": []}
+                    need(same_notes(bar_notes(kind, a, b, d["notes"], x["bars"] * bar), e["notes"]), p, TRACKS[t], kind)
+                    if y:
+                        bar_controls(kind, a, b, d["controls"], e["controls"], bars * bar, max([n[0] for n in e["notes"]], default=-1), d["sound"][4])
+                count["bar jobs checked"] += 1
+            continue
+        theirs = job["source"]
+        if job["fromOther"]:
+            # The source is what the other file holds, by this script's own reading.
+            for p, part in theirs.items():
+                s = p.split()[0]
+                for t, d in enumerate(part["tracks"]):
+                    if d["notes"]:
+                        mine = (plain([[n[0], n[1] - n[0], n[2], n[3]] for n in d["notes"]]), d["controls"])
+                        need(any(m == mine for m in source.sections[s][t].music), p, TRACKS[t], "is not in the other file")
+        if kind == "Copy Track":
+            (a, b), (t, u) = job["pairs"][0], job["tracks"]
+            x, y, old = theirs[a], after[b], before[b]
+            need([y[k] for k in ("bars", "beats", "unit")] == [old[k] for k in ("bars", "beats", "unit")], b, "changed its length")
+            need(all(y["tracks"][k] == old["tracks"][k] for k in range(8) if k != u), b, "another track changed")
+            w, end = (1536 * k["bars"] * k["beats"] // k["unit"] for k in (x, y))
+            d = x["tracks"][t]
+            n, c = cut_at(d["notes"], d["controls"], w)
+            turns = range(0, end, w)
+            need(came(b, u, {"notes": [[i + s, j + s, k, v] for s in turns for i, j, k, v in n], "controls": [[i + s, *r] for s in turns for i, *r in c]}, y["tracks"][u], end, job, count), b, "nothing came")
+            need(d.get("source") == y["tracks"][u].get("source") or u in (1, 2) or t in (1, 2), b, "key and chord")
+        else:
+            section = kind == "Copy Section"
+            if section:
+                # Each keeps its number where there is one, and the others fill what is free.
+                s, z = (p.split()[0] for p in job["pairs"][0])
+                free, numbers = [int(p.split()[1]) for p in job["places"]], sorted(int(p.split()[1]) for p in theirs)
+                goes = {n: n for n in numbers if n in free}
+                free = [n for n in free if n not in goes]
+                for n in numbers:
+                    if n not in goes and free:
+                        goes[n] = free.pop(0)
+                pairs = [("%s %d" % (s, n), "%s %d" % (z, m)) for n, m in goes.items()]
+                need(len(goes) == len(numbers) or any("behind" in n for n in job["notes"]), z, "chord variations stayed behind without a word")
+                for p in where - {q for _, q in pairs}:
+                    need(p not in after, p, "should be gone")
+            else:
+                pairs = job["pairs"]
+            for a, b in pairs:
+                x, y = theirs[a], after.get(b)
+                if not y:
+                    need(any(b.split()[0] and n for n in job["notes"]), b, "is empty without a word")
+                    continue
+                ends = [1536 * k["bars"] * k["beats"] // k["unit"] for k in (x, y)]
+                need(ends[0] == ends[1], b, "length of a copy")
+                for t in range(8):
+                    if x["tracks"][t]["notes"]:
+                        come = dict(job, notes=[n.replace(titled(a, t), titled(b, t)) for n in job["notes"]])
+                        if came(b, t, x["tracks"][t], y["tracks"][t], ends[1], come, count) and t not in (1, 2):
+                            need(x["tracks"][t].get("source") == y["tracks"][t].get("source"), b, TRACKS[t], "key and chord")
+                    else:
+                        need(not y["tracks"][t]["notes"], b, TRACKS[t], "notes from nowhere")
+        count["copies checked"] += 1
+    if want["jobs"]:
+        # Here each note has its own end, and in `new` they are paired as a file can hold them.
+        last = want["jobs"][-1]["after"]
+        need(set(last) == set(want["new"]) and all(asked_of(last[p]) == asked_of(want["new"][p]) for p in last), "the last job is not what was saved")
+
+
 def check(old, new, want, count):
     need(new.name == want["name"], "name", new.name)
     need(abs(60e6 / new.us - want["bpm"]) < 0.05, "tempo", new.us)
     isTempo, isName = old.us != new.us, old.name != new.name
     before, after = want["old"], want["new"]
+
+    chosen = want.get("set", {})
+    tables = {**want["tables"], **chosen}
 
     # What every pattern plays.
     for place, part in after.items():
@@ -302,9 +513,9 @@ def check(old, new, want, count):
         need(s in new.sections, place, "is there")
         need(new.meter[s] == (part["beats"], part["unit"]), place, "time signature")
         clips, longest, either = new.sections[s], 0, []
-        chords = [c for c, k in enumerate(want["tables"].get(s, [])) if k == cv]
+        chords = [c for c, k in enumerate(tables.get(s, [])) if k == cv]
         # Where the original plays other mixes on all of them, one of the patterns has to be right.
-        clean = [c for c in chords if asShown(old, s, c, before.get(place))]
+        clean = chords if s in chosen else [c for c in chords if asShown(old, s, c, before.get(place))]
         chords = clean or chords
         for t, d in enumerate(part["tracks"]):
             if not d["notes"]:
@@ -339,6 +550,8 @@ def check(old, new, want, count):
 
     # What every chord plays. Where the original was shown as it plays, the new file has to play what was asked for.
     for s, table in want["tables"].items():
+        if s in chosen:
+            continue
         for c, k in enumerate(table):
             place = "%s %d" % (s, k)
             if not asShown(old, s, c, before.get(place)):
@@ -353,7 +566,17 @@ def check(old, new, want, count):
             need(new.mix(s, c) == asked_of(after.get(place)), place, CHORDS[c], "plays something else")
             need(fits(new, s, c, after.get(place)) or not fits(old, s, c, before.get(place)), place, CHORDS[c], "holds a pattern that is too long")
             count["chords"] += 1
+    # A Chord Table that was set in the app counts for all tracks of its section.
+    for s, table in chosen.items():
+        need(len(table) == 24, s, "a whole Chord Table")
+        for c, k in enumerate(table):
+            place = "%s %d" % (s, k)
+            need(new.mix(s, c) == asked_of(after[place]), place, CHORDS[c], "plays something else by the Chord Table that was set")
+            need(fits(new, s, c, after[place]) or s in old.sections and any(not fits(old, s, x, before.get("%s %d" % (s, y))) for x, y in enumerate(want["tables"][s])), place, CHORDS[c], "holds a pattern that is too long")
+        count["Chord Tables that were set"] += 1
     for s in set(new.sections) - set(old.sections):
+        if s in chosen:
+            continue
         tables = {tuple(c.table) for c in new.sections[s].values() if c.hasTable}
         need(len(tables) < 2, s, "is new and its tracks disagree")
         for c in range(24):
@@ -404,6 +627,13 @@ def check(old, new, want, count):
             like = [k[TRACKS.index(x[0][:-4])] for k in old.sections.values() if TRACKS.index(x[0][:-4]) in k]
             need(any(c.ppq == o.ppq and masked(c.xml, "new") == masked(o.xml, "new") and setup(c.tracks[0]) == setup(o.tracks[0]) for o in like), s, x[0], "is like no other")
             need(not any(others(t, 0, 1 << 40) for t in c.tracks[1:]), s, x[0], "holds more than music")
+            def suits(o):
+                try:
+                    settings(c, o, want, s[:-4] if s.endswith(".scn") else path[4][:-4], TRACKS.index(x[0][:-4]), want["notes"], collections.Counter())
+                    return True
+                except Bad:
+                    return False
+            need(any(suits(o) for o in like), s, x[0], "has an NTT or key range from nowhere")
             count["tracks added"] += 1
         count["nodes added"] += 1
 
@@ -432,9 +662,10 @@ def check(old, new, want, count):
         need(setup(a.tracks[0]) == setup(b.tracks[0]), s, TRACKS[t], "set-up bar")
         need(isTempo or [e for e in a.tracks[0][1] if e[1] == 0xFF51] == [e for e in b.tracks[0][1] if e[1] == 0xFF51], s, TRACKS[t], "tempo")
         need(masked(a.xml, "clip") == masked(b.xml, "clip"), s, TRACKS[t], "description")
+        settings(b, a, want, s, t, want["notes"], count)
         need(len(b.tracks) >= len(a.tracks), s, TRACKS[t], "patterns gone")
         for c, (x, y) in enumerate(zip(a.table, b.table)):
-            need(y in (x, want["tables"][s][c] if s in want["tables"] and want["tables"][s] else x), s, TRACKS[t], CHORDS[c], "goes to an odd chord variation")
+            need(y in (x, chosen[s][c] if s in chosen else want["tables"][s][c] if s in want["tables"] and want["tables"][s] else x), s, TRACKS[t], CHORDS[c], "goes to an odd chord variation")
         def part(where, cv):
             p = where.get("%s %d" % (s, cv))
             return (p["bars"], p["tracks"][t]) if p else None
@@ -470,6 +701,8 @@ def main(folder):
         want = json.load(open(os.path.join(folder, f + ".json")))
         try:
             check(Style(a), Style(b), want, count)
+            isOther = any(j["fromOther"] for j in want["jobs"])
+            jobs(want, Style(open(os.path.join(folder, f + ".from"), "rb").read()) if isOther else None, count)
             need(bool(want["changed"]) == (a != b), "says what changed")
         except (Bad, KeyError, ValueError, IndexError, ET.ParseError) as e:
             bad += 1

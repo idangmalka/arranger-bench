@@ -5,7 +5,7 @@ import styread as S
 MARK=['v1','v2','v3','v4','i1','i2','f1','f2','e1','e2','br','i3','e3','f3','f4']
 def mark(p,cv): return '%scv%d'%(MARK[p],cv+1)
 MAXCV=lambda p:6 if p<4 else 2
-KINDS=['velocity','length','move','key','add','delete','clear','guitarclear','copynew','copyover','bars','sound','expression','tempo','name','meter','newtrack','controller','source','deletecv','allvel','mix','guitaredit','barsnotes']
+KINDS=['velocity','length','move','key','add','delete','clear','guitarclear','copynew','copyover','bars','sound','expression','tempo','name','meter','newtrack','controller','source','deletecv','allvel','mix','guitaredit','barsnotes','barjob','barjobs','guitarmove','table','deletetabled','transpose','fromvariation','fromsection','fromtrack']
 
 def view(s):
     v={}
@@ -20,7 +20,7 @@ def tracks(v,rng,gtr=False):
     r=[(p,t) for p,(e,a,g) in v.items() for t in range(8) if a.sound[t][0] and (t in g)==gtr]
     return rng.choice(r) if r else None
 
-def make(kind,s,v,rng):
+def make(kind,s,v,rng,bank=()):
     ops=[]
     def note(p,t,old,new): ops.append(dict(op='note',p=mark(*p),t=t,old=old,new=new))
     def one(kind):
@@ -110,6 +110,54 @@ def make(kind,s,v,rng):
         c=[(p,t) for p,(e,a,g) in v.items() for t in range(2,8) if a.sound[t][0] and t not in g]
         if not c: return None
         p,t=rng.choice(c);ops.append(dict(op='source',p=mark(*p),t=t,root=rng.randrange(12),type=rng.randrange(24)))
+    elif kind in('barjob','barjobs'):
+        # one chord variation, or all of a section, as the app's sheet offers it
+        c=[q for q in v if v[q][1].bars==int(v[q][1].bars)]
+        if not c: return None
+        p=rng.choice(c);ps=[p] if kind=='barjob' else [q for q in c if q[0]==p[0]]
+        lo,hi=min(int(v[q][1].bars) for q in ps),max(int(v[q][1].bars) for q in ps)
+        job=rng.choice(['Insert Empty Bars','Cut Bars','Duplicate Bars'])
+        if job=='Cut Bars':
+            if lo<2: return None
+            n=rng.randint(1,lo-1);a=rng.randint(0,lo-n)
+        elif job=='Insert Empty Bars': a=rng.randint(0,lo);n=rng.randint(1,4)
+        else: a=rng.randrange(lo);n=rng.randint(1,min(lo-a,4))
+        if job!='Cut Bars' and hi+n>32: return None
+        ops.append({'op':'barjob','job':job,'ps':[mark(*q) for q in ps],'from':a,'n':n})
+    elif kind=='guitarmove':
+        # strumming made only of commands that are there: moved, repeated, shortened or taken out
+        x=tracks(v,rng,True)
+        if x is None: return None
+        p,t=x;a=v[p][1];ns=a.sound[t][0]
+        for n in rng.sample(ns,min(len(ns),rng.randint(1,5))):
+            m=N(n);w=rng.choice(['move','copy','length','delete'])
+            if w=='length': m[1]=rng.randint(1,max(1,a.len-n[0]))
+            else: m[0]=rng.randrange(a.len);m[1]=min(m[1],max(1,a.len-m[0]))
+            note(p,t,None if w=='copy' else N(n),None if w=='delete' else m)
+    elif kind in('table','deletetabled'):
+        c=[q for q in v if v[q][0].table and any(n for n,_ in v[q][1].sound.values())]
+        if not c: return None
+        p=rng.choice(c)[0];cv=[q[1]+1 for q in c if q[0]==p]
+        if kind=='deletetabled':
+            if s.version!=5 or len(cv)<2: return None
+            x=cv.pop(rng.randrange(len(cv)));ops.append(dict(op='delete',p=mark(p,x-1)))
+        ops.append(dict(op='table',section=mark(p,0),v=[rng.choice(cv) for _ in range(24)]))
+    elif kind=='transpose':
+        c=[(p,t) for p,(e,a,g) in v.items() for t in range(2,8) if a.sound[t][0] and t not in g and all(k in(1,2) for k,x in a.pairs if x==t)]
+        if not c: return None
+        p,t=rng.choice(c);ops.append(dict(op='transpose',section=mark(p[0],0),t=t,ntt=rng.choice([0,1,2,3] if t==2 else [0,1,2,3,32,35]),low=rng.randint(0,83),high=rng.randint(83,127)))
+    elif kind in('fromvariation','fromsection','fromtrack'):
+        # from another style of the same bank
+        o=[(i,view(x)) for i,x in enumerate(bank) if x is not s and x.elements]
+        o=[(i,w,[q for q in w if any(n for n,_ in w[q][1].sound.values())]) for i,w in o];o=[x for x in o if x[2]]
+        if not o: return None
+        i,w,full=rng.choice(o);src=rng.choice(full);el={e.pos:e for e in s.elements};op={'op':'xcopy','index':i}
+        if kind=='fromtrack':
+            t=rng.choice([t for t in range(8) if w[src][1].sound[t][0]]);dst=rng.choice(list(v))
+            op.update(what='Track',t=t,u=t if rng.random()<.7 else rng.choice([0,1] if t<2 else [2,3,4,5,6,7]))
+        elif kind=='fromsection': op['what']='Section';dst=(rng.choice(list(el)),0);src=(src[0],0)
+        else: op['what']='Chord Variation';p=rng.choice(list(el));dst=(p,rng.choice(el[p].cvs))
+        op['from']=mark(*src);op['to']=mark(*dst);ops.append(op)
     elif kind=='deletecv':
         c=[q for q in v if s.version==5 and q[1] not in v[q][0].table and sum(r[0]==q[0] for r in v)>1]
         if not c: return None
@@ -118,12 +166,13 @@ def make(kind,s,v,rng):
 if __name__=='__main__':
     rng=random.Random(int(sys.argv[3]));out=open(sys.argv[2],'w');rounds=int(sys.argv[4]) if len(sys.argv)>4 else 1;n=0
     for f in sorted(glob.glob(sys.argv[1]+'/*.STY')):
-        for i,s in enumerate(S.read(f).styles):
+        bank=S.read(f).styles
+        for i,s in enumerate(bank):
             if not s.elements: continue
             v=view(s)
             for r in range(rounds):
                 for k in (['none'] if r==0 else [])+KINDS:
-                    ops=[] if k=='none' else make(k,s,v,rng)
+                    ops=[] if k=='none' else make(k,s,v,rng,bank)
                     if ops is None or (not ops and k!='none'): continue
                     n+=1;out.write(json.dumps(dict(id='%s-%03d-%s-%d'%(os.path.basename(f)[:-4],i,k,r),file=os.path.basename(f),index=i,kind=k,ops=ops))+'\n')
     print(n)

@@ -3,3 +3,4 @@
 {"id": "FAVORITE01-027-key-0", "file": "FAVORITE01.STY", "index": 27, "kind": "key", "ops": [{"op": "note", "p": "i1cv1", "t": 6, "old": [28320, 8, 79, 97, 0], "new": [28320, 8, 90, 97, 0]}]}
 {"id": "FAVORITE01-031-length-0", "file": "FAVORITE01.STY", "index": 31, "kind": "length", "ops": [{"op": "note", "p": "v4cv1", "t": 6, "old": [1440, 58, 72, 90, 0], "new": [1440, 16, 72, 90, 0]}]}
 {"id": "FAVORITE10-006-bars-0", "file": "FAVORITE10.STY", "index": 6, "kind": "bars", "ops": [{"op": "bars", "p": "i1cv1", "n": 1}]}
+{"id": "USER01-039-fromsection-0", "file": "USER01.STY", "index": 39, "kind": "fromsection", "ops": [{"op": "xcopy", "index": 10, "what": "Section", "from": "v1cv1", "to": "f1cv1"}]}

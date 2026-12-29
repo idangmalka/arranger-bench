@@ -276,10 +276,10 @@ final class KorgSetTests: XCTestCase {
         // Track 2 is Bass. Only tracks that play are reported, so the odd values on track 3 stay quiet.
         r = try read(Bank.element(3, 0x22, old: true, lists: sounds([24 + 2: 3, 24 + 3: 32]), ranges: [16: 28, 17: 48, 22: 40], [cv, cv]))
         XCTAssertTrue(r.notes.contains("Variation 1, chord variations 1, 2: Bass: Parallel/No Transpose")); XCTAssertFalse(r.notes.contains("Fixed/Chord"))
-        XCTAssertTrue(r.notes.contains("Variation 1, chord variations 1, 2: Bass: E1 to C3")); XCTAssertFalse(r.notes.contains("identified"))
+        XCTAssertTrue(r.notes.contains("Variation 1, chord variations 1, 2: Bass: E1 to C3")); XCTAssertFalse(r.notes.contains("more settings"))
         XCTAssertTrue(r.style.sheet(for: .pa4x).contains("Key/Chord F Maj7, NTT Parallel/No Transpose, key range E1 to C3"), r.style.sheet(for: .pa4x))
         r = try read(Bank.element(3, 0x22, old: true, lists: sounds([8 + 2: 254]), [cv, cv]))
-        XCTAssertTrue(r.notes.contains("nobody has identified. Compare these tracks with the original.\nVariation 1, chord variations 1, 2: Bass"))
+        XCTAssertTrue(r.notes.contains("for some tracks. Compare these tracks with the original.\nVariation 1, chord variations 1, 2: Bass"))
         // The oldest styles have none of these lists.
         XCTAssertNoThrow(try read(Bank.element(3, 0x22, old: true, lists: [], [cv, cv])))
     }

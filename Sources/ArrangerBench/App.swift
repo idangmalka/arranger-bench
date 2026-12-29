@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             MainActor.assumeIsolated {
                 guard let m = self?.model, e.keyCode == 49, e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                      m.workspace == .styles, !m.welcoming, !m.busy, m.export == nil, m.styleChoice == nil, let w = e.window, w.identifier?.rawValue == "main", w.sheetParent == nil,
+                      m.workspace == .styles, !m.welcoming, !m.busy, m.export == nil, m.styleChoice == nil, m.styleJob == nil, let w = e.window, w.identifier?.rawValue == "main", w.sheetParent == nil,
                       !(w.firstResponder is NSText), !(w.firstResponder is NSButton) else { return e }
                 if !e.isARepeat { m.togglePlay() }
                 return nil
@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if m.isAsking { a.requestUserAttention(.criticalRequest); return .terminateCancel }
             guard m.mayEndExport() else { return .terminateCancel }
             // Nothing that only reads is worth waiting for, and nobody can answer a sheet while the app waits to quit.
-            m.progress?.cancel?(); m.styleChoice = nil; m.export = nil
+            m.progress?.cancel?(); m.styleChoice = nil; m.styleJob = nil; m.export = nil
             m.commitEdits()
             guard m.busy || m.isDirty else { m.finish(); return .terminateNow }
             // The answer may come at once, or later if something still has to be written.
@@ -82,7 +82,7 @@ struct ArrangerBenchApp: App {
         Settings { SettingsView().environmentObject(model) }
     }
 
-    private var isBusy: Bool { model.busy || model.export != nil || model.styleChoice != nil }
+    private var isBusy: Bool { model.busy || model.export != nil || model.styleChoice != nil || model.styleJob != nil }
     private var inStyle: Bool { !isBusy && !model.welcoming && model.workspace == .styles && model.cv != nil }
 
     @CommandsBuilder private var commands: some Commands {
@@ -151,6 +151,8 @@ struct ArrangerBenchApp: App {
                 Divider()
                 Button("Transpose Track Up") { model.transposeTrack(1) }.keyboardShortcut(.upArrow, modifiers: .option).disabled(model.isGuitarTrack)
                 Button("Transpose Track Down") { model.transposeTrack(-1) }.keyboardShortcut(.downArrow, modifiers: .option).disabled(model.isGuitarTrack)
+                Divider()
+                StyleJobItems(model: model)
             }.disabled(!inStyle)
             Divider()
             Group {
@@ -205,7 +207,7 @@ struct ContentView: View {
                     switch model.workspace {
                     case .library: LibraryView(library: model.library)
                     case .samples: SamplesView()
-                    case .styles: StylesView(soundName: { model.style.soundName($0) })
+                    case .styles: StylesView()
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -241,6 +243,7 @@ struct ContentView: View {
         .disabled(model.busy)
         .overlay { if let p = model.progress { ProgressCard(progress: p) } }
         .sheet(item: $model.export) { k in Group { if k == .testKit { KeyboardTestKitSheet() } else { ExportSheet(kind: k) } }.environmentObject(model).environment(\.sheetRoom, height) }
+        .sheet(item: $model.styleJob) { j in StyleJobSheet(job: j).environmentObject(model).environment(\.sheetRoom, height) }
         .sheet(item: $model.styleChoice) { StyleChooser(choice: $0).environmentObject(model) }
     }
 }

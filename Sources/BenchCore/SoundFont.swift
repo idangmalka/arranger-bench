@@ -76,6 +76,7 @@ public enum SoundFont {
         smpl.data.reserveCapacity(list.reduce(0) { $0 + $1.sampleBytes + $1.zones.count * 200 })
         for ms in list {
           firstBag.append(ibag.data.count / 4)
+          let names = ms.shortNames(17)
           for z in ms.zones {
             for (side, audio) in z.channels.enumerated() {
                 let begin = smpl.data.count / 2
@@ -84,7 +85,7 @@ public enum SoundFont {
                 for _ in 0..<46 { smpl.le16(0) }   // required guard points
                 let l = z.validLoop ?? SampleLoop(start: 0, end: audio.count)
                 let suffix = z.isStereo ? (side == 0 ? "_L" : "_R") : ""
-                shdr.text(String(asciiFold(z.name).prefix(19 - suffix.count)) + suffix, 20, pad: 0)
+                shdr.text(String(asciiFold(names[z.id] ?? z.name).prefix(19 - suffix.count)) + suffix, 20, pad: 0)
                 shdr.le32(begin); shdr.le32(end); shdr.le32(begin + l.start); shdr.le32(begin + l.end)
                 shdr.le32(z.sampleRate); shdr.u8(z.root); shdr.u8(0)
                 shdr.le16(z.isStereo ? (side == 0 ? sampleCount + 1 : sampleCount - 1) : 0)

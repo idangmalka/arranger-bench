@@ -17,6 +17,23 @@ enum SampleFormat: String, CaseIterable, Identifiable {
     static func offered(for m: KeyboardModel) -> [SampleFormat] { allCases.filter { $0 != .sound || m.readsTXPrograms } }
 }
 
+/// A multisample whose name the keyboard shows differently, in plain letters, cut short, or with a mark for its side or layer.
+struct ListedName: Equatable, Sendable {
+    var name: String, shown: [String]
+    var line: String { "“\(name)” should appear as \(shown.map { "“\($0)”" }.formatted(.list(type: .and).locale(Locale(identifier: "en_US"))))." }
+    /// A name that is still there in full says less than one with other letters.
+    var isWhole: Bool { shown.allSatisfy { $0.hasPrefix(name) } }
+    static func notes(_ all: [ListedName]) -> [SheetNote] {
+        guard let first = all.first(where: { !$0.isWhole }) ?? all.first else { return [] }
+        let weight: SheetNote.Weight = first.isWhole ? .note : .loss
+        // A long list of layers would hide the name itself.
+        if all.count == 1, first.shown.count <= 2 { return [.init(weight, "On the keyboard, " + first.line)] }
+        let head = "On the keyboard, “\(first.name)” should appear as “\(first.shown[0])”\(first.shown.count > 1 ? " and so on" : "")\(all.count > 1 ? ", and \(all.count - 1) more names differ" : "")."
+        var n = SheetNote(weight, head); n.full = all.map(\.line)
+        return [n]
+    }
+}
+
 /// Everything a sample export will write, worked out before a folder is chosen.
 struct SamplePlan: Sendable {
     var files: [(path: String, data: Data)] = []
@@ -26,6 +43,8 @@ struct SamplePlan: Sendable {
     var info: [String] = []
     var steps: [String] = []
     var items: [String] = []
+    /// What the keyboard will list, where that is not the name used here.
+    var listed: [ListedName] = []
 
     static func make(_ list: [Multisample], _ format: SampleFormat, _ model: KeyboardModel, name: String) throws -> SamplePlan {
         var p = SamplePlan(), list = list.filter { !$0.zones.isEmpty }
@@ -49,7 +68,7 @@ struct SamplePlan: Sendable {
         switch format {
         case .korg:
             let e = try Korg.export(list, named: name, for: model)
-            p.files = e.files; p.notes += e.notes; p.info = e.info; p.steps = model.sampleSteps(stereo: stereo, layered: layered)
+            p.files = e.files; p.notes += e.notes; p.info = e.info; p.listed = (e.names + e.samples).map { .init(name: $0.name, shown: $0.listed) }; p.steps = model.sampleSteps(stereo: stereo, layered: layered)
             p.items = e.items.map { "\($0.file)  (\($0.about))" }
         case .sound:
             // Each Sound is imported on its own, so each has its own folder.
@@ -62,6 +81,7 @@ struct SamplePlan: Sendable {
                 func place(_ path: String) -> String { (list.count > 1 ? top + "/" : "") + folder + path.dropFirst(own.count) }
                 p.files += e.files.map { (place($0.path), $0.data) }
                 p.items += e.items.map { "\(place($0.file))  (\($0.about))" }
+                p.listed += e.names.map { .init(name: $0.name, shown: $0.listed) }
                 p.notes += e.notes; p.info += e.info.map { list.count > 1 ? "“\(m.name)”: \($0)" : $0 }
             }
             p.steps = model.txSoundSteps()
@@ -86,6 +106,7 @@ struct SamplePlan: Sendable {
                 while !names.isDisjoint(with: titles().map { $0.lowercased() }) { tag = " \(again)"; again += 1 }
                 let own = titles(), full = own[0].hasPrefix(m.name) && tag.isEmpty ? "" : "“\(m.name)”"
                 names.formUnion(own.map { $0.lowercased() })
+                p.listed.append(.init(name: m.name, shown: own))
                 if split {
                     for (title, l) in zip(own, layers) {
                         out.append(Multisample(name: title, zones: l.indices.map { m.zones[$0] }))
@@ -112,6 +133,7 @@ struct SamplePlan: Sendable {
                 if apart { used = [] }
                 for z in format == .kit ? m.zones.sorted(by: { ($0.low, $0.velLow, $0.velHigh) < ($1.low, $1.velLow, $1.velHigh) }) : m.zones {
                     var base = clean(z.name)
+                    if format == .kit, !z.name.allSatisfy(\.isASCII) { p.notes.append("“\(z.name)” has letters outside plain English. Nobody has tried how the keyboard shows them in a file name. To be sure, rename the sample in plain letters.") }
                     if format == .kit {
                         // Key and velocity come before the name, because the keyboard may cut long names at the end.
                         let family = DrumFamily.named(in: z.name)
@@ -149,6 +171,9 @@ struct SamplePlan: Sendable {
         }
         var seen = Set<String>()
         p.notes = p.notes.filter { seen.insert($0).inserted }
+        p.listed.removeAll { $0.shown == [$0.name] }
+        // A multisample and its sample often share a name.
+        p.listed = p.listed.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
         return p
     }
     /// One line that says what will be written.
@@ -168,6 +193,7 @@ struct SamplePlan: Sendable {
         var s = ["\(name): keyboard notes for \(model.rawValue)", "Written by Arranger Bench"]
         if !notes.isEmpty { s += ["", "CHECK FIRST"] + notes.map { "- " + $0 } }
         s += ["", "IMPORT"] + steps.enumerated().map { "\($0 + 1). \($1)" }
+        if !listed.isEmpty { s += ["", "NAMES ON THE KEYBOARD"] + listed.map { "- " + $0.line } }
         s += ["", "CONTENTS"] + items.map { "- " + $0 }
         if !info.isEmpty { s += ["", "GOOD TO KNOW"] + info.map { "- " + $0 } }
         return s.joined(separator: "\n") + "\n"
@@ -267,10 +293,15 @@ struct ExportSheet: View {
     private var hasSteps: Bool { ready && !steps.isEmpty }
     private var steps: [String] { ownFormat && isStage ? KorgStageWriter.steps() : ownFormat ? target.styleBankSteps(file: model.style.korg?.file ?? "") : kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
 
-    /// What an import can do to what is already in the keyboard.
-    static func caveat(_ kind: AppModel.ExportKind, _ m: KeyboardModel) -> String {
-        guard m.isPa else { return "Not yet tried on a real keyboard. If it asks where the samples go, choose Append, because Clear deletes the samples now in memory. " + KeyboardModel.powerOffWarning }
-        return "Not yet tried on a real \(m.rawValue). Make a backup first. " + (kind == .style ? "The import replaces these sections in the style you import into." : "Save to an empty location on the keyboard, because anything already there is deleted.")
+    /// What an import can do to what is already in the keyboard. Always in sight.
+    static func cautions(_ kind: AppModel.ExportKind, _ m: KeyboardModel) -> [SheetNote] {
+        guard m.isPa else { return [.init(.danger, "Not yet tried on a real keyboard."), .init(.danger, "If it asks where the samples go, choose Append. Clear deletes the samples now in memory."), .init(.loss, KeyboardModel.powerOffWarning)] }
+        return [.init(.danger, "Not yet tried on a real \(m.rawValue). Make a backup first."),
+                .init(.danger, kind == .style ? "The import replaces these sections in the style you import into." : "Save to an empty location. Anything already there is deleted.")]
+    }
+    static func bankCautions(isStage: Bool) -> [SheetNote] {
+        [.init(.danger, "Experimental: not yet tried on a keyboard. Make a backup first."),
+         isStage ? .init(.danger, "Save to an empty User location. A style already there is replaced.") : .init(.danger, "Load only this style, into an empty location. A whole set replaces the styles in memory.")]
     }
     /// Notes from opening the file that tell of nothing lost, or that repeat a warning of the export. Any other note stays in sight, also one with new words.
     static func canWait(_ note: String, beside checks: [String]) -> Bool {
@@ -278,7 +309,7 @@ struct ExportSheet: View {
             || note.contains(" is longer than 32 bars") && checks.contains { $0.hasPrefix("Longer than the 32 bars allowed") }
     }
 
-    /// What is written, the caution for this keyboard, then every warning. Only settings, facts and lists wait behind a click.
+    /// What is written, then a line for every danger and every loss. Only the full texts, settings, facts and lists wait behind a click.
     @ViewBuilder private var details: some View {
         if ownFormat { bankDetails } else if kind == .samples, plan == nil {
             ProgressView("Preparing…").controlSize(.small)
@@ -290,35 +321,36 @@ struct ExportSheet: View {
             // Sounds that are missing and what the export leaves out are more than a setting.
             let differs = list.filter { $0.kind == .sounds || $0.kind.group == .lost && $0.kind != .neverChosen }
             let facts = (done?.info ?? []) + list.filter { $0.kind == .neverChosen }.map { "\($0.title). \($0.advice)" } + opened.filter { Self.canWait($0, beside: checks) }
-            let lost = opened.filter { !Self.canWait($0, beside: checks) }, isFine = checks.isEmpty && differs.isEmpty && lost.isEmpty
+            let lost = opened.filter { !Self.canWait($0, beside: checks) }, isFine = checks.isEmpty && differs.isEmpty && lost.isEmpty && done?.listed.allSatisfy(\.isWhole) != false
             if let done { summary(done.summary(self.list.filter { !$0.zones.isEmpty }.count) + ".", isFine) } else if !sections.isEmpty {
                 summary("1 MIDI file and a text file, with \(sections.count) section\(sections.count == 1 ? "" : "s").", isFine)
             }
-            if hasSteps { WarningLine(Self.caveat(kind, target)) }
-            ForEach(WarningGroup.together(checks), id: \.text) { WarningLine($0) }
-            ForEach(differs) { WarningLine("\($0.title). \($0.advice)") }
-            if !lost.isEmpty {
-                Text("From the original file").font(.headline).padding(.top, 4)
-                ForEach(lost, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
-            }
+            let notes = (hasSteps ? Self.cautions(kind, target) : []) + SheetNote.list(checks) + SheetNote.list(differs.map { "\($0.title). \($0.advice)" }) + SheetNote.list(lost, unknown: .loss) + (done.map { ListedName.notes($0.listed) } ?? [])
+            lines(notes)
             if !sections.isEmpty {
-                fold("Set by hand, because the import leaves them out: \((["tempo", "track volumes"] + byHand.map(Self.short)).joined(separator: ", "))", $showsSettings) {
+                let volumes = model.style.exportedParts.contains { model.style.parts[$0]!.tracks.contains { $0.volume != nil && !$0.notes.isEmpty } }
+                fold("Set by hand on the keyboard: \((["tempo"] + (volumes ? ["track volumes"] : []) + byHand.map(Self.short)).joined(separator: ", "))", $showsSettings) {
+                    Text("The import leaves these out. The text file lists them for every section and track.").foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true)
                     ForEach(byHand) { c in (Text(c.title).fontWeight(.medium) + Text("  \(c.advice)").foregroundStyle(Color.quiet)).fixedSize(horizontal: false, vertical: true) }
-                    Text("The text file lists every section and track.").foregroundStyle(Color.quiet)
                 }
-                fold("Sections", $showsContents) {
+                fold("Sections (\(sections.count))", $showsContents) {
                     Text("\(sections.joined(separator: ", ")). Any other section already in the style on the keyboard stays as it is.").fixedSize(horizontal: false, vertical: true)
                 }
             }
             if !facts.isEmpty { fold("Good to know (\(facts.count))", $showsFacts) { SheetLines(facts) } }
             let items = done?.items ?? []
             if !items.isEmpty {
-                fold("Contents", $showsContents) {
+                fold("Contents (\(items.count.formatted()))", $showsContents) {
                     SheetLines(items.prefix(40).map { $0 })
                     if items.count > 40 { Text("and \(items.count - 40) more, listed in the text file").foregroundStyle(Color.quiet) }
                 }
             }
         }
+    }
+    /// Dangers first, whatever they are about.
+    private func lines(_ notes: [SheetNote]) -> some View {
+        let all = notes.enumerated().sorted { ($0.element.weight.rawValue, $0.offset) < ($1.element.weight.rawValue, $1.offset) }.map(\.element)
+        return VStack(alignment: .leading, spacing: 8) { ForEach(Array(all.enumerated()), id: \.element.id) { NoteLine($0.element) } }
     }
     @ViewBuilder private var bankDetails: some View {
         switch bank {
@@ -326,13 +358,9 @@ struct ExportSheet: View {
         case .failure(let e): Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
         case .success(let b):
             ForEach(b.problems, id: \.self) { Label($0, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-            if b.isReady {
-                Text((isStage ? "A new .STG file and a text file. The file you opened is not touched. " : "A new .SET folder with only this style, and a text file. ") + (b.changed.isEmpty ? "Nothing was changed, so it is the original style, byte for byte." : "Everything not changed here stays as it was in the original file."))
-                    .fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
-            }
-            WarningLine(isStage ? KorgStageWriter.warning : KorgStyleWriter.warning)
-            if !isStage { WarningLine(target.styleBankFacts(model.style.korg).joined(separator: " ")) }
-            ForEach(b.notes, id: \.self) { WarningLine($0) }
+            if b.isReady { summary(isStage ? "A new .STG file and a text file. The file you opened is not touched." : "A new .SET folder with only this style, and a text file.", false) }
+            lines(Self.bankCautions(isStage: isStage) + (isStage ? [] : SheetNote.list([target.styleBankFacts(model.style.korg).joined(separator: " ")])) + SheetNote.list(b.notes)
+                + (b.isReady ? [.init(.note, b.changed.isEmpty ? "Nothing was changed, so it is the original style, byte for byte." : "Everything not changed here stays as it was in the original file.")] : []))
             if b.isReady, !b.changed.isEmpty { fold("Changed (\(b.changed.count))", $showsContents) { SheetLines(b.changed) } }
         }
     }

@@ -16,7 +16,13 @@ final class SecondReaderTests: XCTestCase {
             var s = styles[index], result: [String: Any] = ["id": id]
             s.korg = try KorgStyleSource(bank: data, file: file, index: index)
             var missing: [String] = []
-            for op in e["ops"] as! [[String: Any]] { try apply(op, &s, styles[index], &missing) }
+            var said: [String] = []
+            do { for op in e["ops"] as! [[String: Any]] { try apply(op, &s, styles, &missing, &said) } } catch let error as FormatError {
+                // The editor says no before there is anything to save.
+                result["problems"] = [error.localizedDescription]; result["early"] = true; result["missing"] = missing
+                log.append(String(decoding: try JSONSerialization.data(withJSONObject: result, options: .sortedKeys), as: UTF8.self)); continue
+            }
+            result["said"] = said
             do {
                 let o = try KorgStyleWriter.write(s)
                 result["problems"] = o.problems; result["notes"] = o.notes; result["changed"] = o.changed; result["name"] = o.name; result["path"] = o.path
@@ -28,7 +34,7 @@ final class SecondReaderTests: XCTestCase {
         try Data((log.joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: dest).appendingPathComponent("log-\(shard[0]).jsonl"))
     }
 
-    private func apply(_ op: [String: Any], _ s: inout Style, _ was: Style, _ missing: inout [String]) throws {
+    private func apply(_ op: [String: Any], _ s: inout Style, _ bank: [Style], _ missing: inout [String], _ said: inout [String]) throws {
         func part(_ k: String) throws -> PartID { try XCTUnwrap(PartID(marker: op[k] as! String)) }
         func parts() throws -> [PartID] { try (op["ps"] as! [String]).map { try XCTUnwrap(PartID(marker: $0)) } }
         // The plan counts tracks as the file does.
@@ -54,7 +60,16 @@ final class SecondReaderTests: XCTestCase {
             guard let i = s.parts[p]!.tracks[t].controls.firstIndex(where: { same($0, old) }) else { missing.append("no controller \(old) in \(p.marker) \(t)"); return }
             if let new { s.parts[p]!.tracks[t].controls[i] = new } else { s.parts[p]!.tracks[t].controls.remove(at: i) }
         case "clear": let p = try part("p"); s.parts[p]!.tracks[t].notes = []; if op["controls"] as! Bool { s.parts[p]!.tracks[t].controls = [] }
-        case "copy": let a = try part("from"), b = try part("to"); s.parts[b] = s.parts[a]
+        case "copy", "xcopy":
+            // As the editor does it, from this style or from another one of the bank.
+            let what = try XCTUnwrap(StyleCopy.What(rawValue: op["what"] as? String ?? "Chord Variation")), order: [StyleTrack] = KorgSet.tracks
+            let r = try s.copying(StyleCopy(what, from: try part("from"), to: try part("to"), track: order[op["t"] as? Int ?? 0], onto: order[op["u"] as? Int ?? op["t"] as? Int ?? 0]), from: (op["index"] as? Int).map { bank[$0] })
+            s = r.style; said += r.notes
+        case "barjob":
+            let from = op["from"] as! Int
+            for p in s.apply(try XCTUnwrap(BarJob(rawValue: op["job"] as! String)), from..<(from + (op["n"] as! Int)), to: try parts()) { missing.append("bars \(p.marker)") }
+        case "table": s.setChordTable(op["v"] as! [Int], for: try part("section"))
+        case "transpose": s.setTranspose(try part("section"), StyleTrack(rawValue: t)!, ntt: op["ntt"] as? Int, low: op["low"] as? Int, high: op["high"] as? Int)
         case "bars": s.parts[try part("p")]!.bars = op["n"] as! Int
         case "meter": for p in try parts() { s.parts[p]!.beats = op["beats"] as! Int; s.parts[p]!.beatUnit = op["unit"] as! Int }
         case "sound": let v = op["v"] as! [Int]; for p in try parts() { (s.parts[p]!.tracks[t].bankMSB, s.parts[p]!.tracks[t].bankLSB, s.parts[p]!.tracks[t].program) = (v[0], v[1], v[2]) }

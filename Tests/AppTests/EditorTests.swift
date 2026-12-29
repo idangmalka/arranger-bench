@@ -284,12 +284,16 @@ private final class KeyWindow: NSWindow {
         }
     }
     func testMixerNamesKorgSounds() {
-        var d = TrackData(); d.bankMSB = 121; d.bankLSB = 64; d.program = 5
-        XCTAssertEqual(MixerView.title(.acc1, d) { $0 == .init(msb: 121, lsb: 64, program: 5) ? "Warm Oud" : nil }, "Warm Oud")
-        XCTAssertEqual(MixerView.title(.acc1, d) { _ in nil }, "User sound")
-        d.bankLSB = 3; d.bankMSB = 100; XCTAssertEqual(MixerView.title(.acc1, d) { _ in nil }, "Korg 100.3.5")
-        d.bankMSB = 120; d.bankLSB = 0; d.program = 40; XCTAssertEqual(MixerView.title(.drum, d) { _ in nil }, "Brush kit")
-        d.program = nil; XCTAssertEqual(MixerView.title(.drum, d) { _ in nil }, "Not set")
+        var d = TrackData(), s = Style(name: "x"); d.bankMSB = 121; d.bankLSB = 64; d.program = 5
+        func title(_ t: StyleTrack, _ m: KeyboardModel = .pa5x) -> String { s.soundLabel(t, d, on: m).title }
+        XCTAssertEqual(title(.acc1), "User sound")
+        s.soundNames = ["121.64.5": "Warm Oud", "121.24.33": "My Bass"]; XCTAssertEqual(title(.acc1), "Warm Oud")
+        d.bankLSB = 24; d.program = 33; XCTAssertEqual(title(.bass), "My Bass", "the set's own name wins")
+        s.soundNames = nil; XCTAssertEqual(title(.bass), "Dark E.Bass 2")
+        XCTAssertTrue(s.soundLabel(.bass, d, on: .pa5x).about.hasPrefix("Bank 121.24, program 33."), "the number stays within reach")
+        d.bankLSB = 3; d.bankMSB = 98; XCTAssertEqual(title(.acc1), "Korg 98.3.33")
+        d.bankMSB = 120; d.bankLSB = 0; d.program = 40; XCTAssertEqual(title(.drum), "Brush kit")
+        d.program = nil; XCTAssertEqual(title(.drum), "Not chosen")
     }
 
 
@@ -364,12 +368,27 @@ private final class KeyWindow: NSWindow {
         let mark = host(SectionMarks(checks: here), NSSize(width: 80, height: 20)); defer { mark.close() }
         XCTAssertTrue(said(mark).contains { $0.hasPrefix("Strumming on Acc 1") })
     }
-    func testTheMixerShowsWhatTheKeyboardNeeds() {
-        let m = korg(), t = m.cv!.tracks
-        XCTAssertEqual(MixerView.settings(t[0]), ["Parallel/No Transpose", "E1 to C3"]); XCTAssertEqual(MixerView.settings(t[StyleTrack.acc1.rawValue]), ["Guitar track"])
-        XCTAssertEqual(MixerView.settings(t[StyleTrack.acc2.rawValue]), ["Drum track"]); XCTAssertEqual(MixerView.settings(TrackData()), [])
+    /// The one volume field serves whichever track is selected. What is typed belongs to the track it was typed for.
+    func testAVolumeBeingTypedStaysWithItsTrack() {
+        let m = korg(); m.editPart("t") { for i in $0.tracks.indices { $0.tracks[i].volume = nil } }
+        for id in m.style.parts.keys { m.editStyle("t") { for i in $0.parts[id]!.tracks.indices { $0.parts[id]!.tracks[i].volume = nil } } }
+        m.track = .bass
         let w = host(MixerView().environmentObject(m), NSSize(width: 900, height: 260)); defer { w.close() }
-        XCTAssertTrue(said(w).contains("Bass on the keyboard: Parallel/No Transpose, E1 to C3"))
+        func fields(_ v: NSView) -> [NSTextField] { (v as? NSTextField).map { $0.isEditable ? [$0] : [] } ?? v.subviews.flatMap(fields) }
+        let f = fields(w.contentView!); XCTAssertEqual(f.count, 1)
+        w.makeFirstResponder(f[0]); RunLoop.main.run(until: Date() + 0.3)
+        (w.fieldEditor(false, for: f[0]) as? NSTextView)?.insertText("80", replacementRange: NSRange(location: 0, length: 0)); RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertNotNil(m.pendingEdit, "typing arrived")
+        m.track = .acc1; RunLoop.main.run(until: Date() + 0.5)
+        XCTAssertEqual(m.cv?.tracks[StyleTrack.bass.rawValue].volume, 80); XCTAssertNil(m.cv?.tracks[StyleTrack.acc1.rawValue].volume)
+        m.undo(); XCTAssertNil(m.cv?.tracks[StyleTrack.bass.rawValue].volume)
+    }
+    func testTheMixerShowsWhatTheKeyboardNeeds() {
+        let m = korg(), t = m.cv!.tracks; m.track = .bass
+        XCTAssertEqual(MixerView.explained(t[0]).map(\.text), ["NTT Parallel/No Transpose", "keys E1 to C3"]); XCTAssertEqual(MixerView.type(t[StyleTrack.acc1.rawValue]), "Guitar")
+        XCTAssertEqual(MixerView.type(t[StyleTrack.acc2.rawValue]), "Drum"); XCTAssertNil(MixerView.type(TrackData()))
+        let w = host(MixerView().environmentObject(m), NSSize(width: 900, height: 260)); defer { w.close() }
+        XCTAssertTrue(said(w).contains("Selected track, Bass: NTT Parallel/No Transpose, keys E1 to C3"))
         XCTAssertFalse(tree(w).contains { $0.role == "AXTextField" && $0.label.contains("Program") }, "raw numbers stay behind the sound")
         let p = host(SoundNumbers(track: .bass).environmentObject(m), NSSize(width: 260, height: 200)); defer { p.close() }
         XCTAssertEqual(tree(p).filter { $0.role == "AXTextField" }.map(\.label), ["Bass Bank", "Bass Bank LSB", "Bass Program"])

@@ -45,18 +45,18 @@ import XCTest
         m.notice = nil; await open(m, [try file("empty.mid", Data()), try file("empty.wav", Data()), try file("empty.PCM", Data())])
         for n in ["empty.mid", "empty.wav", "empty.PCM"] { XCTAssertTrue(said(m).contains("“\(n)” is empty"), said(m)) }
         m.notice = nil; await open(m, [try file("bad.mid", Data("nothing musical".utf8)), try file("bad.sty", Data("nothing musical".utf8))])
-        XCTAssertTrue(said(m).contains("bad.mid: This is not a MIDI file") && said(m).contains("bad.sty: This is not a style"), said(m)); XCTAssertFalse(said(m).contains("Korg Pa file"))
+        XCTAssertTrue(said(m).contains("“bad.mid”: This is not a MIDI file") && said(m).contains("“bad.sty”: This is not a style"), said(m)); XCTAssertFalse(said(m).contains("Korg Pa file"))
         // Cut off in the middle of its header, which the reader notices without knowing the file.
         let ksf = Korg.ksf(name: "k", samples: [0, 0.1, 0], sampleRate: 44100, loop: nil, number: 0)
         m.notice = nil; await open(m, [try file("CUT.KSF", ksf.prefix(20)), try file("ALSO.KSF", Data("SMP1".utf8) + Data([0, 0, 0, 4, 1, 2, 3, 4]))])
-        XCTAssertTrue(said(m).contains("CUT.KSF: ") && said(m).contains("ALSO.KSF: "), said(m))
+        XCTAssertTrue(said(m).contains("“CUT.KSF”: ") && said(m).contains("“ALSO.KSF”: "), said(m))
         XCTAssertEqual(said(m).components(separatedBy: "CUT.KSF").count, 2, "named once")
     }
     func testABankNamesTheBrokenSample() throws {
         let kmp = Korg.kmp(name: "Bank", number: 0, regions: [(60, 127, 0, 0, false, "BAD.KSF")])
         _ = try file("BAD.KSF", Data("SMP1".utf8) + Data([0, 0, 0, 4, 1, 2, 3, 4]))
         let w = try Korg.readKMP(try file("B.KMP", kmp)).warnings
-        XCTAssertEqual(w.count, 1); XCTAssertTrue(w[0].hasPrefix("Bank: BAD.KSF: "), "\(w)")
+        XCTAssertEqual(w.count, 1); XCTAssertTrue(w[0].hasPrefix("Bank: “BAD.KSF”: "), "\(w)")
     }
     func testMoreThanTwoChannelsAreNotCutSilently() async throws {
         let m = AppModel(), six = try silence("surround.wav", seconds: 1, channels: 6), two = try silence("pair.wav", seconds: 1, channels: 2)

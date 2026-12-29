@@ -116,9 +116,13 @@ struct PianoRoll: View {
                 Button("Delete") { deleteSelected() }
             } else {
                 let hint = guitar && notes.isEmpty ? "An empty guitar track. The keyboard plays notes here as strumming." : guitar ? model.strums ? "Strumming commands, heard here only as a rough guess." : "Strumming commands. Silent here, played by the keyboard's guitar." : "Click to add. Shift-drag to select, Option-drag to copy."
-                Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(hint)
+                let short = guitar && notes.isEmpty ? "Empty guitar track." : guitar ? model.strums ? "Only roughly as on the keyboard." : "Silent here." : "Click to add."
+                // Whole sentences only.
+                ViewThatFits(in: .horizontal) { Text(hint).fixedSize(); Text(short).fixedSize(); Color.clear.frame(width: 0, height: 0) }
+                    .font(.caption).foregroundStyle(.secondary).help(hint)
             }
             Spacer(minLength: 0)
+            EventListToggle()
             Toggle(isOn: $showVelocity) { Image(systemName: "chart.bar.fill") }.toggleStyle(.button).help("Show the velocity of each note below the roll").accessibilityLabel("Show velocity")
             Button { view.zoom(1.5, total: Double(length), minSpan: Double(ppq)) } label: { Image(systemName: "minus.magnifyingglass") }.accessibilityLabel("Zoom out")
             Button { view.zoom(1 / 1.5, total: Double(length), minSpan: Double(ppq)) } label: { Image(systemName: "plus.magnifyingglass") }.accessibilityLabel("Zoom in")
@@ -128,6 +132,7 @@ struct PianoRoll: View {
     private var trackMenu: some View {
         Menu("Track") {
             if model.track.isDrums { Button("Remap Drums…") { remapping = true }.disabled(model.style.keysUsed(by: model.track).isEmpty); Divider() }
+            if !model.track.isDrums { Button("NTT and Key Range…") { model.styleJob = .track }; Divider() }
             Toggle("Apply to Every Section", isOn: $everywhere)
             if !model.track.isDrums, model.track != .bass {
                 // A track has one type in the whole style. A MIDI file from a Korg does not say which.

@@ -100,6 +100,6 @@ import XCTest
         XCTAssertFalse(m.isGuitarTrack); m.undo(); XCTAssertTrue(m.isGuitarTrack)
         m.editTrack("t", everywhere: false) { $0[0].velocity = 5 }; XCTAssertTrue(m.isGuitarTrack)
         var d = TrackData(); d.isGuitar = true
-        XCTAssertEqual(MixerView.settings(d), ["Guitar track, empty"])
+        XCTAssertEqual(MixerView.type(d), "Guitar, empty")
     }
 }

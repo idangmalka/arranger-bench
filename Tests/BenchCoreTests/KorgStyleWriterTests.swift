@@ -221,7 +221,7 @@ final class KorgStyleWriterTests: XCTestCase {
         // Changed commands are refused.
         for change: (inout TrackData) -> Void in [{ $0.notes[0].key = 26 }, { $0.notes[0].velocity = 9 }, { $0.controls = [MIDIEvent(0, .channel(status: 0xB0, d1: 11, d2: 5))] }] {
             s = try open(d); change(&s.parts[v1]!.tracks[acc2])
-            XCTAssertEqual(try KorgStyleWriter.write(s).problems, ["Variation 1, chord variation 1, Acc 2 is a Guitar Mode track on the keyboard, and this app can't save changes to its strumming. Undo them, or clear the track."])
+            XCTAssertEqual(try KorgStyleWriter.write(s).problems, ["Variation 1, chord variation 1, Acc 2 is a Guitar Mode track on the keyboard. This app can only save strumming that is made of commands the track had before. Undo the others, or clear the track."])
         }
         // Only the mark was changed: the strumming is what it was, and the bank says what kind of track it is.
         s = try open(d); s.parts[v1]!.tracks[acc2].isGuitar = false
@@ -309,7 +309,7 @@ final class KorgStyleWriterTests: XCTestCase {
         XCTAssertEqual(s.parts[cv2]!.neverChosen, true)
         s.parts[cv2]!.tracks[acc1].notes[0].key = 64; XCTAssertEqual(try said(s), [], "an edit in place says nothing new")
         s.parts[cv2] = s.parts[v1]
-        XCTAssertEqual(try said(s), ["The bank's Chord Table may never choose Variation 1, chord variation 2, so it may stay silent. On the keyboard, choose the chords that play it in the Chord Table."])
+        XCTAssertEqual(try said(s), ["The bank's Chord Table may never choose Variation 1, chord variation 2, so it may stay silent. Choose the chords that play it in the Chord Table."])
         // A table that knows both.
         s = try open(small(ph, table: [UInt8](repeating: 0, count: 22) .enumerated().map { [7, 9].contains($0.offset) ? 1 : 0 }, [[], []])); s.parts[v1] = s.parts[cv2]
         XCTAssertEqual(try said(s).count, 1); XCTAssertTrue(try said(s)[0].hasPrefix("The bank keeps its own Chord Table, which differs from what is shown here: Variation 1, chord variation 1 plays on Maj, Maj6,"))
@@ -376,9 +376,11 @@ final class KorgStyleWriterTests: XCTestCase {
     func testSaysWhereTheBankKeepsItsOwnTrackSettings() throws {
         let bass = StyleTrack.bass.rawValue
         func said(_ change: (inout TrackData) -> Void) throws -> [String] { var s = try open(bank()); change(&s.parts[v1]!.tracks[bass]); return try written(s).out.notes.filter { $0.contains("keeps its own") } }
-        for change: (inout TrackData) -> Void in [{ $0.ntt = 3 }, { $0.lowKey = 40 }, { $0.highKey = 80 }, { $0.isDrumPattern = true }, { $0.isGuitar = true }] {
-            XCTAssertEqual(try said(change), ["The bank keeps its own Track Type, NTT and key range on Variation 1, chord variation 1, Bass. They differ from what the mixer shows here. Set them on the keyboard."])
+        for change: (inout TrackData) -> Void in [{ $0.ntt = 35 }, { $0.isDrumPattern = true }, { $0.isGuitar = true }] {
+            XCTAssertEqual(try said(change), ["The bank keeps its own Track Type, NTT and key range on Variation 1, chord variation 1, Bass. They differ from what the mixer shows here. Set them on the keyboard, or give the whole section one NTT and key range here."])
         }
+        // Values that the public banks use on a bass are saved, so there is nothing to say.
+        for change: (inout TrackData) -> Void in [{ $0.ntt = 3 }, { $0.lowKey = 40 }, { $0.highKey = 80 }] { XCTAssertEqual(try said(change), []) }
         XCTAssertEqual(try said { $0.notes[0].key = 40 }, [])
     }
 
@@ -522,9 +524,14 @@ final class KorgStyleWriterTests: XCTestCase {
         let (o, six) = try written(s)
         r = six
         XCTAssertEqual([r.parts[brk]!.bars, r.parts[brk]!.beats, r.parts[brk]!.beatUnit], [1, 6, 8]); XCTAssertEqual(o.notes, ["1 note past the last bar is left out. Add bars to keep it."])
-        // Variation 1 holds a guitar pattern, whose commands are not understood well enough to fit them to another length.
+        // Variation 1 holds a guitar pattern. It keeps its commands and the kind of block it was, and that is said.
         s = try open(bank()); s.parts[v1]!.bars = 4
-        XCTAssertTrue(try KorgStyleWriter.write(s).problems[0].contains("Guitar Mode"))
+        let (g, long) = try written(s)
+        XCTAssertEqual(keys(long, v1, .acc2), [[1536, 100, 24, 90]]); XCTAssertTrue(long.parts[v1]!.tracks[StyleTrack.acc2.rawValue].isGuitar); XCTAssertTrue(g.notes.contains { $0.hasPrefix("The strumming was moved, cut or repeated") })
+        XCTAssertEqual(try KorgStyleTree(raw(g.bank, 2)).phrases.filter { $0.tag == 0x0501_0008 }.map { Array($0.body.suffix(2)) }, [[0, 0]])
+        s.parts[v1]!.bars = 21
+        XCTAssertTrue(try KorgStyleWriter.write(s).problems[0].contains("Guitar Mode"), "no guitar pattern of that length was ever seen")
+        s.parts[v1]!.bars = 4
         // Without its notes only a length is left.
         s.parts[v1]!.tracks[StyleTrack.acc2.rawValue].notes = []
         XCTAssertEqual(try written(s).style.parts[v1]!.bars, 4)
@@ -654,7 +661,7 @@ final class KorgStyleWriterTests: XCTestCase {
         let (o, r) = try written(s)
         XCTAssertEqual(r.parts.keys.sorted(), [v1, brk]); XCTAssertEqual(o.changed, ["Variation 1, chord variation 3 (deleted)"])
         s = try open(bank()); s.parts[v1] = nil
-        XCTAssertTrue(try KorgStyleWriter.write(s).problems[0].contains("some chords still play it"))
+        XCTAssertTrue(try KorgStyleWriter.write(s).problems[0].contains("the Chord Table still gives it chords. Undo that, or give those chords to another one"))
         s = try open(bank()); s.parts[brk] = nil
         XCTAssertFalse(try KorgStyleWriter.write(s).isReady)
         XCTAssertEqual(try KorgStyleWriter.write(s).problems, ["Break, chord variation 1 was deleted here, but it leaves Break without any music, and this app does not know how a keyboard takes that. Undo that, and delete it on the keyboard instead."])
