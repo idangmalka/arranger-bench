@@ -110,6 +110,41 @@ final class SampleReviewTests: XCTestCase {
         let bases = Set(z.map { $0.channels[0].withUnsafeBufferPointer { $0.baseAddress! } })
         XCTAssertEqual(z.count, 100); XCTAssertEqual(bases.count, 1); XCTAssertEqual(Set(z.map(\.id)).count, 100)
     }
+    /// AVAudioFile opens these, then raises an Objective-C exception that ended the app.
+    func testUndecodableWavHeadersAreRefused() throws {
+        for (format, bits) in [(3, 16), (1, 40), (1, 64)] {
+            var d = Data("RIFF".utf8)
+            func le(_ v: Int, _ n: Int) { for i in 0..<n { d.append(UInt8(v >> (8 * i) & 255)) } }
+            le(36 + 4000, 4); d += Data("WAVEfmt ".utf8); le(16, 4); le(format, 2); le(1, 2); le(44100, 4); le(44100 * bits / 8, 4); le(bits / 8, 2); le(bits, 2)
+            d += Data("data".utf8); le(4000, 4); d += Data(count: 4000)
+            let u = dir.appendingPathComponent("bad.wav"); try d.write(to: u)
+            XCTAssertThrowsError(try AudioFiles.read(u), "\(format)/\(bits)") { XCTAssertTrue($0 is FormatError) }
+        }
+    }
+    func testFixedPitchKeepsItsTuning() throws {
+        for tune in [60, 90, -70, 0] {
+            var z = zone("Kick", 36, 36); z.fixedPitch = true; z.tune = tune
+            let b = try SoundFont.read(try SoundFont.write([Multisample(name: "K", zones: [z])], name: "K"))[0].zones[0]
+            XCTAssertEqual([b.root, b.tune, b.sampleRate], [36, tune, 44100]); XCTAssertTrue(b.fixedPitch)
+        }
+    }
+    func testLongNamesStayApartOnTheKeyboard() throws {
+        var st = zone("a", 0, 127); st.channels.append(st.channels[0])
+        let e = try Korg.export(["Grand Piano Soft Pedal", "Grand Piano Soft Release"].flatMap { [Multisample(name: $0, zones: [zone("a", 0, 127)]), Multisample(name: $0, zones: [st])] }, named: "B", for: .pa700)
+        let names = e.files.filter { $0.path.hasSuffix("KMP") }.map { String(decoding: $0.data[8..<24], as: UTF8.self) }
+        XCTAssertEqual(names.count, 6); XCTAssertEqual(Set(names).count, 6, "\(names)")
+        XCTAssertTrue(names.contains("Grand Piano So-L") && names.contains("Grand Piano  2-R"), "\(names)")
+    }
+    func testShortLoopsStayInTuneWhenConverted() throws {
+        for (rate, n) in [(96000, 101), (96000, 169), (88200, 367), (96000, 200)] {
+            var z = Zone(name: "wave", sampleRate: rate, channels: [(0..<5000).map { Float(sin(2 * .pi * Double($0) / Double(n))) * 0.5 }])
+            z.loop = SampleLoop(start: 1000, end: 1000 + n)
+            let r = try z.resampled(to: rate / 2), l = try XCTUnwrap(r.validLoop), cycles = Double(l.length) / (Double(n) / 2)
+            XCTAssertLessThan(abs(1200 * log2(cycles / cycles.rounded())), 1.1, "\(rate) \(n)")
+            // The sample after the loop continues it without a jump.
+            XCTAssertEqual(r.channels[0][l.end - 1], r.channels[0][l.start - 1], accuracy: 0.02)
+        }
+    }
     func testDamagedProjectValuesAreRepaired() throws {
         var z = zone("a", 0, 127); z.detected = PitchEstimate(frequency: 440, confidence: 0.9)
         var s = Style.template(); s.parts[PartID(.variation, 1)]!.tracks[0].source = SourceChord(root: 5, type: "m")
@@ -147,8 +182,24 @@ final class StyleReviewTests: XCTestCase {
         let v = r.style.parts[PartID(.variation, 1)]!
         XCTAssertEqual([v.tracks[0].bankMSB, v.tracks[0].program, v.tracks[0].volume], [121, 34, 72]); XCTAssertEqual(v.bars, 1)
         XCTAssertTrue(r.style.sheet(for: .pa1000).contains("volume 72"))
-        XCTAssertFalse(r.style.sheet(for: .pa1000).contains("Tempo: 120")); XCTAssertTrue(r.notes.contains { $0.contains("tempo") })
+        XCTAssertFalse(r.style.sheet(for: .pa1000).contains("Tempo: 120")); XCTAssertEqual(r.style.tempoUnknown, true)
         XCTAssertFalse(r.style.midi(for: .pa1000).events.contains { if case let .channel(s, a, _) = $0.kind { return s & 0xF0 == 0xB0 && a == 7 }; return false })
+    }
+    func testAGroupStopsTogetherAtTheEdges() {
+        let n = [(0, 40), (480, 41), (960, 45), (9000, 20)].map { StyleNote(tick: $0.0, length: 100, key: $0.1, velocity: 90) }
+        func move(_ s: ArraySlice<StyleNote>, _ t: Int, _ k: Int) -> [Int] { let m = Style.move(Array(s), ticks: t, keys: k, within: 1920); return [m.ticks, m.keys] }
+        XCTAssertEqual(move(n[1...], -960, 0), [-480, 0]); XCTAssertEqual(move(n[...], 5000, 100), [959, 82], "the note past the end does not count")
+        XCTAssertEqual(move(n[...], -1, -100), [0, -40]); XCTAssertEqual(move(n[1...1], 100, -1), [100, -1]); XCTAssertEqual(move(n[3...], 5, 5), [0, 0])
+    }
+    func testExportRepeatsWhatTheOriginalFileSaid() throws {
+        var s = Style.template(); let v = PartID(.variation, 1)
+        s.parts[v]!.tracks[1].notes = [90, 127, 80].map { StyleNote(tick: 0, length: 100, key: 36, velocity: $0) }
+        s.fileNotes = ["Set the Track Type to Drum: Acc 5."]
+        XCTAssertTrue(s.sheet(for: .pa700).contains("FROM THE ORIGINAL FILE\n- Set the Track Type"))
+        XCTAssertTrue(s.exportNotes(for: .pa700).contains { $0.hasPrefix("2 doubled notes") && $0.contains("Drum.") })
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).abench"); defer { try? FileManager.default.removeItem(at: url) }
+        try Project(banks: [], style: s, model: .pa700).save(to: url)
+        XCTAssertEqual(try Project.open(url).project.style.fileNotes, s.fileNotes)
     }
     func testAbsurdLengthsAreRefused() {
         XCTAssertThrowsError(try read([on(0, 9, 36), off(0x0FFF_FFFF, 9, 36)], end: 0x0FFF_FFFF, ppq: 24))

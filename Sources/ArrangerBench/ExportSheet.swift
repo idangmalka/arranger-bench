@@ -32,10 +32,13 @@ struct SamplePlan: Sendable {
         if format != .korg, list.contains(where: { $0.zones.contains { $0.korgLevel != 0 } }) {
             p.notes.append("Korg's level offsets are not included in this format, so the balance between samples may differ.")
         }
+        if format == .korg || format == .soundFont, list.contains(where: { $0.name == Multisample.unnamed && !$0.zones.isEmpty }) {
+            p.notes.append("The multisample still has no name of its own. Give it one first, because the keyboard lists it by name.")
+        }
         switch format {
         case .korg:
             let e = try Korg.export(list, named: name, for: model)
-            p.files = e.files; p.notes = e.notes; p.steps = model.sampleSteps
+            p.files = e.files; p.notes += e.notes; p.steps = model.sampleSteps(stereo: list.contains { $0.zones.contains(where: \.isStereo) })
             p.items = e.items.map { "\($0.file)  (\($0.about))" }
         case .soundFont:
             var out: [Multisample] = []
@@ -142,14 +145,19 @@ struct ExportSheet: View {
             Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red)
         } else {
             if kind == .style {
-                let parts = model.style.exportedParts, empty = model.style.parts.count - parts.count
-                if !parts.isEmpty { Text("Sections: \(parts.map(\.marker).joined(separator: ", "))\(empty > 0 ? ". Empty ones are left out." : "")") }
+                let parts = model.style.exportedParts
+                if !parts.isEmpty { Text("Sections: \(parts.map(\.marker).joined(separator: ", ")). Any other section already in the style on the keyboard stays as it is.").fixedSize(horizontal: false, vertical: true) }
             } else if case .success(let p) = plan {
                 let bytes = p.files.reduce(0) { $0 + $1.data.count }
                 Text("\(p.files.count) file\(p.files.count == 1 ? "" : "s"), \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
             }
             ForEach(checks, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true) }
-            if checks.isEmpty { Label("Ready for the \(target.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
+            let fileNotes = kind == .style ? model.style.fileNotes ?? [] : []
+            if !fileNotes.isEmpty {
+                Text("From the original file").font(.headline).padding(.top, 4)
+                ForEach(fileNotes, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
+            }
+            if checks.isEmpty, fileNotes.isEmpty { Label("Ready for the \(target.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
             let steps = kind == .style ? model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? []
             let items = kind == .style ? [] : (try? plan?.get())?.items ?? []
             if !items.isEmpty {

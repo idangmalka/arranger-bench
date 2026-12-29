@@ -213,7 +213,7 @@ final class KorgSetTests: XCTestCase {
         XCTAssertEqual(r[0].style.bpm, 98, "The tempo is stored apart, so it survives")
         XCTAssertEqual(r.map(\.style.name), ["Broken", "Fine"])
         XCTAssertTrue(r[0].style.parts.isEmpty); XCTAssertEqual(r[0].notes.count, 1); XCTAssertEqual(r[1].style.parts.count, 3)
-        XCTAssertTrue(r[1].notes.contains { $0.contains("tempo could not be read") })
+        XCTAssertEqual(r[1].style.tempoUnknown, true)
     }
 
     func testRejectsForeignAndEmptyFiles() {
@@ -298,6 +298,31 @@ final class KorgSetTests: XCTestCase {
                 XCTAssertTrue(($0 as? FormatError)?.message.contains("too large") == true, "\($0)")
             }
         }
+    }
+
+    /// Thousands of styles that share one damaged settings block, or are damaged themselves, once took a minute.
+    func testDamagedBlocksCountTowardsTheLimit() throws {
+        var bad = Bank.pack([UInt8](repeating: 0, count: 1 << 20)); bad[bad.count - 1] ^= 1
+        let r = KorgSet.Resource(name: "", kind: 7, slot: 0, packed: true, body: bad)
+        var budget = KorgSet.Budget(unpacked: 3 << 20, events: 10)
+        for left in [2, 1, 0] { XCTAssertThrowsError(try r.unpacked(&budget)); XCTAssertEqual(budget.unpacked, left << 20) }
+        XCTAssertThrowsError(try r.unpacked(&budget)) { XCTAssertEqual($0 as? FormatError, FormatError("The style is too large.")) }
+
+        // Styles that share one settings block all get its tempo.
+        let two = try KorgSet.readStyles(Bank.file([.init(name: "A", kind: 2, slot: 3, body: Bank.modern()), .init(name: "B", kind: 2, slot: 3, body: Bank.modern()),
+                                                    .init(name: "", kind: 7, slot: 3, body: Bank.settings(1, bpm: 98))]))
+        XCTAssertEqual(two.map(\.style.bpm), [98, 98])
+    }
+
+    func testNamesTracksThatNeedTheSetsOwnSounds() throws {
+        func note(_ changes: [Int: UInt8]) throws -> String? {
+            let drum = Bank.phrase(0, 1536, Bank.note(0, 48, 36, 100)), cv = Bank.stream(1536, [Bank.start(0, 0)], tail: [1, 0, 0])
+            let body = Bank.style("S", version: 0, present: 1, list: [1], phrases: [drum], elements: [Bank.element(1, 0x22, old: true, ranges: changes, [cv])])
+            return try KorgSet.readStyles(Bank.file([.init(name: "S", kind: 2, slot: 0, body: body)]))[0].notes.first { $0.contains("stored in the original set") }
+        }
+        XCTAssertNil(try note([:]))
+        XCTAssertNil(try note([6 + 2: 64]), "Perc plays nothing here, so its sound does not matter")
+        XCTAssertTrue(try XCTUnwrap(note([2: 64])).contains("keyboard: Drum."))
     }
 
     /// Any damage must end in a FormatError or a usable style, never in a crash.

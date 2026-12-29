@@ -198,9 +198,10 @@ struct StyleChooser: View {
     private var shown: [AppModel.StyleChoice.Entry] { search.isEmpty ? choice.entries : choice.entries.filter { $0.name.localizedCaseInsensitiveContains(search) } }
     private func open(_ e: AppModel.StyleChoice.Entry?) {
         guard let e else { return }
+        // Busy until then, so that nothing else starts in between. The sheet must close before a notice can open.
+        model.busy = "Opening “\(e.name)”…"
         model.styleChoice = nil
-        // The sheet must close before a notice can open.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.openStyle(e, choice.skipped) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.busy = nil; model.openStyle(e, choice.skipped) }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

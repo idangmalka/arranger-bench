@@ -13,7 +13,9 @@ jobs:
       - run: VERSION="${GITHUB_REF_NAME#v}" ./scripts/build-app.sh
       - run: |
           cd dist
-          ditto -c -k --keepParent "Arranger Bench.app" Arranger-Bench.zip
+          # Without the extra attributes, the signature stays valid whatever unpacks the file.
+          ditto -c -k --norsrc --noextattr --keepParent "Arranger Bench.app" Arranger-Bench.zip
+          mkdir check && unzip -q Arranger-Bench.zip -d check && codesign --verify --deep --strict "check/Arranger Bench.app"
           shasum -a 256 Arranger-Bench.zip > Arranger-Bench.zip.sha256
       - run: gh release create "$GITHUB_REF_NAME" dist/Arranger-Bench.zip dist/Arranger-Bench.zip.sha256 --title "Arranger Bench ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md
         env: { GH_TOKEN: "${{ github.token }}" }

@@ -55,12 +55,15 @@ public enum KorgSet {
 
         var budget = Budget(unpacked: maxUnpackedFile, events: maxEvents)
         var out: [(style: Style, notes: [String])] = [], failure: FormatError?
+        // Each settings block is read once, however many styles claim it.
+        var tempos: [Int: Int] = [:]
         for r in styles {
-            let bpm = settings[r.slot].flatMap { try? tempo($0, &budget) }
+            if let block = settings.removeValue(forKey: r.slot) { tempos[r.slot] = try? tempo(block, &budget) }
+            let bpm = tempos[r.slot]
             var one: (style: Style, notes: [String])
             do {
                 one = try style(r, &budget)
-                if bpm == nil { one.style.tempoUnknown = true; one.notes.append("The tempo could not be read, so 120 BPM is used here. Type the real tempo.") }
+                if bpm == nil { one.style.tempoUnknown = true }
             } catch let e as FormatError {
                 failure = e
                 one = (Style(name: r.name), ["This style could not be read: \(e.message)"])
@@ -93,11 +96,11 @@ public enum KorgSet {
         var body: [UInt8]
 
         func unpacked(_ budget: inout Budget) throws -> [UInt8] {
-            let limit = min(KorgSet.maxUnpackedChunk, budget.unpacked)
-            guard packed || body.count <= limit else { throw FormatError("The style is too large.") }
-            let out = packed ? try KorgSet.unpack(body, limit: limit) : body
-            budget.unpacked -= out.count
-            return out
+            let size = packed ? try KorgSet.unpackedSize(body) : body.count
+            guard size <= min(KorgSet.maxUnpackedChunk, budget.unpacked) else { throw FormatError("The style is too large.") }
+            // Counted first, so that data which turns out to be damaged uses up the limit too.
+            budget.unpacked -= size
+            return packed ? try KorgSet.unpack(body, limit: size) : body
         }
     }
 
@@ -147,11 +150,15 @@ public enum KorgSet {
         }
     }
 
+    static func unpackedSize(_ b: [UInt8]) throws -> Int {
+        guard b.count >= 12, b[0] == 0x4F, b[1] == 0x43, b[2] == 0x33, b[3] == 0x31 || b[3] == 0x32 else { throw FormatError("The compressed data is damaged.") }
+        return Int(b[4]) | Int(b[5]) << 8 | Int(b[6]) << 16 | Int(b[7]) << 24
+    }
+
     /// OC31 and OC32 are the same LZ77 stream: runs of literals, copies at three distance ranges, then a checksum.
     static func unpack(_ b: [UInt8], limit: Int) throws -> [UInt8] {
         let damaged = FormatError("The compressed data is damaged.")
-        guard b.count >= 12, b[0] == 0x4F, b[1] == 0x43, b[2] == 0x33, b[3] == 0x31 || b[3] == 0x32 else { throw damaged }
-        let size = Int(b[4]) | Int(b[5]) << 8 | Int(b[6]) << 16 | Int(b[7]) << 24
+        let size = try unpackedSize(b)
         guard size <= limit else { throw FormatError("The compressed data is too large.") }
         var out: [UInt8] = [], p = 8
         out.reserveCapacity(size)
@@ -375,6 +382,7 @@ public enum KorgSet {
                     let p = mine[i], t = Self.tracks[targets[i]]
                     guard to > from, p.length > 0 else { return }
                     log.add(p, t, part)
+                    if p.kind != 3, !p.notes.isEmpty { log.addSound(sounds, targets[i], t) }
                     if p.kind == 1 || p.kind == 2, !p.notes.isEmpty { log.addSettings(sounds, targets[i], t, part) }
                     if p.kind == 3 { return }
                     if !t.isDrums, !p.notes.isEmpty, cv.tracks[t.rawValue].source == nil { cv.tracks[t.rawValue].source = p.source }
@@ -454,6 +462,12 @@ public enum KorgSet {
         private var guitar = [PartID: Set<StyleTrack>](), drums = Set<StyleTrack>(), special = 0
         private var chords: [String: Int] = [:], unknownChords = false
         private var ranges: [String: [PartID: Set<StyleTrack>]] = [:], tables: [Int: [PartID: Set<StyleTrack>]] = [:], odd = [PartID: Set<StyleTrack>]()
+        private var userSounds = Set<StyleTrack>()
+
+        /// Banks 120 and 121 with 64 or more after them hold the sounds a user loaded: USER01.PCG, USER02.PCG, USERDK.PCG.
+        mutating func addSound(_ sounds: [UInt8], _ i: Int, _ t: StyleTrack) {
+            if [120, 121].contains(sounds[6 * i + 1]), (64...127).contains(sounds[6 * i + 2]) { userSounds.insert(t) }
+        }
 
         mutating func add(_ p: Phrase, _ t: StyleTrack, _ part: PartID) {
             special += p.special
@@ -489,6 +503,9 @@ public enum KorgSet {
         func notes() -> [String] {
             var out: [String] = []
             if !guitar.isEmpty { out.append("Guitar Mode tracks hold strumming commands, not notes, so they are left empty and the style will sound incomplete: \(places(guitar)).") }
+            if !userSounds.isEmpty {
+                out.append("Some tracks use sounds stored in the original set, not built into the keyboard: \(StyleTrack.allCases.filter(userSounds.contains).map(\.title).joined(separator: ", ")). Load that set's sounds first, or choose other sounds.")
+            }
             if let main = chords.min(by: { ($1.value, $0.key) < ($0.value, $1.key) })?.key {
                 out.append("\(chords.count == 1 ? "Recorded" : "Mostly recorded") in \(main). The mixer shows the key and chord of each track. Set the same Key/Chord on the keyboard.")
             }

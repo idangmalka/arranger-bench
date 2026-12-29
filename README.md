@@ -23,7 +23,7 @@ The app is not notarized by Apple, so macOS blocks it once. Open it, dismiss the
 - **Play** with the mouse or a MIDI keyboard.
 - **Export** Korg multisamples, SF2, WAV, or numbered samples for a drum kit.
 
-Korg multisamples cannot hold velocity layers or stereo, so each layer and side becomes its own multisample. You combine them in the keyboard's Sound Edit.
+Korg multisamples cannot hold velocity layers or stereo, so each layer and side becomes its own multisample. You combine them in the keyboard's Sound Edit, and the export steps say how.
 
 ## Styles
 
@@ -39,9 +39,11 @@ Playback uses the Mac's built-in General MIDI sounds, so a style will sound diff
 
 ## Getting files onto the keyboard
 
+To get your styles off the keyboard, save them to a USB stick: go to **Media > Save**, touch **New SET**, and save the User styles into it. Then open the `.SET` folder in Arranger Bench. Factory styles are not part of a normal save, so copy one to a User location first.
+
 Click **Export** and choose your model. The app shows that model's limits, warns about anything that will not survive, and gives the import steps. It covers the Pa5X, Pa4X, Pa1000, Pa700, Pa3X, Pa900, Pa600 and Pa300, plus KRONOS and Triton for samples.
 
-A style's tempo, track volumes and Key/Chord do not travel in a MIDI import. The text file lists the ones the app knows, so you can set them by hand.
+A style's tempo, track volumes and Key/Chord do not travel in a MIDI import. The text file lists the ones the app knows, so you can set them by hand. For a Korg style it also repeats what the original file asked for, such as NTT, key ranges and sounds that come from the set.
 
 To bring a style from the keyboard as MIDI instead of `.STY`, open it in Style Record, go to the Export SMF page, **hold SHIFT** and touch Execute. Without SHIFT you get one section only.
 

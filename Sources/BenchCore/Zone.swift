@@ -65,6 +65,8 @@ public struct Zone: Identifiable, Equatable, Sendable, Codable {
 }
 
 public struct Multisample: Equatable, Sendable, Codable {
+    /// The name of a multisample nobody has named yet.
+    public static let unnamed = "New Multisample"
     public var name: String
     public var zones: [Zone]
     public init(name: String, zones: [Zone] = []) { self.name = name; self.zones = zones }
@@ -340,8 +342,18 @@ public extension Zone {
               let to = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1) else {
             throw FormatError("“\(name)” has an unusable sample rate of \(sampleRate) Hz.")
         }
+        let ratio = Double(rate) / Double(sampleRate)
         var out = self
-        let ratio = Double(rate) / Double(sampleRate), count = Int((Double(frames) * ratio).rounded())
+        // A loop of a few cycles goes out of tune when its length is rounded, so it is written out several times first.
+        if let l = validLoop {
+            func off(_ n: Int) -> Double { let x = Double(l.length * n) * ratio; return abs(1200 * log2(max(1, x.rounded()) / x)) }
+            let n = (1...32).first { off($0) < 1 } ?? (1...32).min { off($0) < off($1) }!
+            if off(1) > 3, n > 1 {
+                out.channels = channels.map { x in Array(x[..<l.end]) + (1..<n).flatMap { _ in x[l.start..<l.end] } + x[l.end...] }
+                out.loop = SampleLoop(start: l.start, end: l.start + l.length * n)
+            }
+        }
+        let frames = out.frames, channels = out.channels, loop = out.loop, count = Int((Double(frames) * ratio).rounded())
         out.channels = try channels.map { x in
             guard let c = AVAudioConverter(from: from, to: to),
                   let src = AVAudioPCMBuffer(pcmFormat: from, frameCapacity: AVAudioFrameCount(x.count)),
@@ -363,7 +375,8 @@ public extension Zone {
         }
         out.sampleRate = rate
         if let l = loop {
-            out.loop = SampleLoop(start: Int((Double(l.start) * ratio).rounded()), end: min(count, Int((Double(l.end) * ratio).rounded())))
+            let start = Int((Double(l.start) * ratio).rounded())
+            out.loop = SampleLoop(start: start, end: min(count, start + Int((Double(l.length) * ratio).rounded())))
         }
         return out
     }

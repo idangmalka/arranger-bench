@@ -33,8 +33,12 @@ public enum AudioFiles {
         var chans = [[Float]](repeating: [], count: lanes)
         for c in chans.indices { chans[c].reserveCapacity(Int(file.length)) }
         // One read can return less than was asked for, so keep going to the end.
-        while file.framePosition < file.length {
-            try file.read(into: buf)
+        // The position is counted here: asking the file for it raises an exception Swift cannot catch when the header is damaged.
+        let total = file.length
+        var done: AVAudioFramePosition = 0
+        while done < total {
+            do { try file.read(into: buf) } catch { throw FormatError("\(url.lastPathComponent) is not audio that macOS can read.") }
+            done += AVAudioFramePosition(buf.frameLength)
             guard buf.frameLength > 0 else { break }
             guard let p = buf.floatChannelData else { throw FormatError("\(url.lastPathComponent) could not be decoded.") }
             // A damaged float file can hold NaN or infinity, which would spoil every later calculation.

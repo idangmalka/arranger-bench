@@ -56,6 +56,8 @@ enum DebugSnapshot {
             model.export = nil
             model.select(PartID(.variation, 1, 2))
             await shot("styles-empty")
+            // Playing is heard in the room, so it has to be asked for.
+            guard ProcessInfo.processInfo.environment["BENCH_PLAY"] != nil else { exit(0) }
             model.select(PartID(.variation, 1)); model.togglePlay()
             for i in 0..<6 { await wait(1); print("play \(i + 1)s progress:", model.stylePlayer.progress ?? -1, "notice:", model.notice?.title ?? "none") }
             exit(0)
@@ -127,6 +129,30 @@ enum DebugSnapshot {
         for (t, was) in [("97", "120"), ("128", "97"), ("135", "128")] { _ = await type(t, was); model.commitEdits(); await pause(0.2); check(model.style.bpm == Double(t), "typing tempo \(t) gives \(model.style.bpm)") }
         _ = await type("38", "33"); model.commitEdits()
         check(model.cv?.tracks[0].program == 38 && model.undoTitle == "Undo Change Program", "a program number is one edit")
+        // The program number of one chord variation, then another shown before the text is applied.
+        model.editStyle("t") { $0.parts[PartID(.variation, 1, 2)] = $0.parts[PartID(.variation, 1)] }; await pause()
+        func program(_ cv: Int) -> Int? { model.style.parts[PartID(.variation, 1, cv)]?.tracks[0].program }
+        check(await type("40", "38"), "found the program field")
+        model.select(PartID(.variation, 1, 2)); await pause()
+        check(program(1) == 40 && program(2) == 38, "a typed value stays in its own chord variation")
+        _ = await type("50", "38"); model.undo(); await pause()
+        check(program(2) == 38 && field("38") != nil && field("50") == nil, "undo also puts the text field right")
+        let steps = model.undoTitle
+        _ = await type("abc", "38"); model.undo(); await pause()
+        check(model.undoTitle == steps && field("abc") == nil, "undo of meaningless text takes back nothing else")
+        model.workspace = .samples
+        model.addMultisample(copy: false); model.bank = 0; await pause()
+        check(await type("First", "Grand Piano"), "found the name field again")
+        model.bank = 1; await pause()
+        check(model.banks.map(\.name) == ["First", Multisample.unnamed], "a typed name stays with its own multisample")
+        model.bank = 0; model.selection = [a]; await pause()
+        _ = await type("C5", "C3"); model.editSamples("Auto Map") { $0.autoMap() }; await pause()
+        check(z(a).root == 72 && z(a).low > 48, "a map uses the root still being typed")
+        var other = Style.template(name: "Second"); other.parts[PartID(.variation, 1)]!.tracks[0].notes = [StyleNote(tick: 0, length: 100, key: 40, velocity: 90)]
+        other.fileNotes = ["From the file."]
+        model.show(other, notes: ["From the file."]); await pause()
+        check(model.style.sheet(for: .pa1000).contains("From the file."), "import notes are there at export")
+        model.notice = nil; await pause()
         model.showExport(); await pause(); check(model.export == .style, "export opens"); model.export = nil
     }
 }

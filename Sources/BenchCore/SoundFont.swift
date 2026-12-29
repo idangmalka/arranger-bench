@@ -187,8 +187,12 @@ public enum SoundFont {
                 // Whole semitones of tuning fold into the root key, leaving only cents.
                 let cents = s(Gen.coarse) * 100 + s(Gen.fine) + h.corr
                 let semis = Int((Double(cents) / 100).rounded())
-                z.root = clamp(((0...127).contains(key) ? key : own) - semis, 0, 127)
+                z.root = clamp(((0...127).contains(key) ? key : own) - (z.fixedPitch ? 0 : semis), 0, 127)
                 z.tune = cents - semis * 100
+                if z.fixedPitch, abs(cents) <= 99 { z.tune = cents } else if z.fixedPitch {
+                    // The root has no effect on a sample with a fixed pitch, so whole semitones go into its speed.
+                    z.sampleRate = clamp(Int((Double(h.rate) * pow(2, Double(semis) / 12)).rounded()), 1000, 768_000)
+                }
                 if s(Gen.sampleModes) & 1 == 1 {
                     z.setStoredLoop(SampleLoop(start: h.ls + s(Gen.loopStart) + 32768 * s(Gen.loopStartC) - a,
                                                end: h.le + s(Gen.loopEnd) + 32768 * s(Gen.loopEndC) - a))

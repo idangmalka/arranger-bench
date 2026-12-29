@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor private final class Draft {
     var commit: (() -> Void)?
     var target: ((String) -> Void)?
-    func finish() { let c = commit; commit = nil; c?() }
+    @discardableResult func finish() -> Bool { let c = commit; commit = nil; c?(); return c != nil }
 }
 
 /// The text field behind every editable value. It applies on Return, when focus leaves, and before the app saves,
@@ -40,6 +40,7 @@ struct EntryField: View {
             .onAppear { text = shown }
             .onDisappear { draft.finish() }
             .onChange(of: shown) { text = shown }
+            .onChange(of: model.undoCount) { text = shown }
             .onChange(of: focused) { if !focused { draft.finish(); text = shown } }
     }
 }
@@ -53,18 +54,17 @@ struct ValueField: View {
     /// The chosen items do not share one value.
     var mixed = false
     var width: CGFloat = 56
-    /// Steps each item from its own value. Without it, a step sets the shown value plus or minus one.
-    var step: ((Int) -> Void)?
+    /// Steps each item from its own value, after anything still being typed has been applied.
+    let step: (Int) -> Void
     let set: (Int) -> Void
 
-    private func move(_ by: Int) { if let step { step(by) } else { set(min(max(value + by, range.lowerBound), range.upperBound)) } }
     var body: some View {
         HStack(spacing: 2) {
             EntryField(label: label, shown: mixed ? "" : isKey ? noteName(value) : String(value), placeholder: mixed ? "Mixed" : "") { t in
                 guard let v = isKey ? noteNumber(t) : Int(t.trimmingCharacters(in: .whitespaces)) else { return }
                 set(min(max(v, range.lowerBound), range.upperBound))
             }.monospacedDigit().frame(width: width)
-            Stepper(label) { move(1) } onDecrement: { move(-1) }.labelsHidden()
+            Stepper(label) { step(1) } onDecrement: { step(-1) }.labelsHidden()
                 .accessibilityLabel(label).accessibilityValue(mixed ? "Mixed" : isKey ? noteName(value) : String(value))
         }
     }

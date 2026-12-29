@@ -68,8 +68,8 @@ Before an event there may be a delta time: bytes that all have the top bit set, 
 
 The last byte of each two-value event also has its top bit set. Event code bit `40` means one more byte follows
 the code. On the first event of a phrase (379 times) it is the MIDI channel: 8 for Bass, 9 for Drum, 10 for Perc and 11 to 15 for
-the accompaniment tracks. 17 times it sits on an event one tick before the end and holds 113 to 120, which is no
-channel; its meaning there is unknown. The byte is skipped either way.
+the accompaniment tracks. 17 times it sits on an event one tick before the end and holds 113 to 120: always 128
+minus the track's channel. Why it is turned around there is unknown. The byte is skipped either way.
 
 All 23,532 phrases and 20,513 arrangements in the 505 intact styles parse to the last byte, and the deltas add up to
 the stated length in every one. All 743,795 note-ons have a note-off in the same phrase.
@@ -148,7 +148,9 @@ If the Break reading is wrong, the content of Break, Fill 3 and Fill 4 is swappe
 ### Sounds and track settings
 
 8 tracks of 6 bytes: volume or expression, bank MSB, bank LSB, program, lowest key, highest key. The banks
-and programs are proved (drum banks on Drum and Perc, basses on Bass). That the first byte is what the keyboard calls
+and programs are proved (drum banks on Drum and Perc, basses on Bass). MSB 120 and 121 with an LSB of 64 or more point to
+sounds a user loaded (korg-set-builder names 121/64, 121/65 and 120/64 as USER01.PCG, USER02.PCG and USERDK.PCG; that 66 to 69
+are user banks too is a guess). 341 styles use them, and need that set's sounds to be right. That the first byte is what the keyboard calls
 Expression is inferred. So is the key range: the fifth byte is never above the sixth, 21 to 108 is the usual pair, and 92% of
 recorded notes lie inside the narrower ones, which 2,605 playing bass and accompaniment slots in 134 styles have.
 
@@ -190,7 +192,7 @@ picks between several. Both are labels: a MIDI file cannot carry them, so they m
 ## Limits
 
 One style may unpack to 2 MB and one bank to 64 MB (the largest seen are 0.19 and 1.6 MB), and at most 4 million events are read
-and placed per bank. Files built to be slow are refused, or read, in under a second in a release build.
+and placed per bank. A block's stated size counts before it is unpacked, so damaged blocks use up the limit too. Files built to be slow are refused, or read, in under a second in a release build.
 
 ## Result
 

@@ -122,6 +122,9 @@ public struct Style: Equatable, Sendable, Codable {
     public var bpm = 120.0
     /// True while the opened file named no tempo and nobody has set one.
     public var tempoUnknown: Bool?
+    /// What the opened file held that a MIDI file cannot carry. Kept, so that it is there again at export.
+    public var fileNotes: [String]?
+    public static let noTempoNote = "The file's tempo could not be read, so 120 BPM is used here. Type the real tempo to hear it at the right speed."
     public var parts: [PartID: ChordVariation] = [:]
     public init(name: String) { self.name = name }
 
@@ -205,7 +208,6 @@ public extension Style {
         }
         if tempos.isEmpty {
             style.tempoUnknown = true
-            notes.append("The file names no tempo, so 120 BPM is used here. Type the real tempo to hear it at the right speed.")
         }
         if let t = tempos.first { style.bpm = clamp((t * 100).rounded() / 100, 30, 300) }
         if Set(tempos).count > 1 { notes.append("Only the first tempo, \(Int(style.bpm.rounded())) BPM, was kept. A style has one tempo.") }
@@ -539,6 +541,14 @@ public extension Style {
         return out
     }
 
+    /// How far these notes can move together. Stopping the whole group at an edge keeps its rhythm and its chords.
+    /// Notes past the end are hidden and stay where they are.
+    static func move(_ notes: [StyleNote], ticks: Int, keys: Int, within length: Int) -> (ticks: Int, keys: Int) {
+        let notes = notes.filter { $0.tick < length }
+        guard let first = notes.map(\.tick).min(), let last = notes.map(\.tick).max(), let low = notes.map(\.key).min(), let high = notes.map(\.key).max() else { return (0, 0) }
+        return (clamp(ticks, -first, length - 1 - last), clamp(keys, -low, 127 - high))
+    }
+
     /// The same notes with overlaps on one key removed.
     static func tidied(_ notes: [StyleNote]) -> [StyleNote] { withoutOverlaps(notes) }
 
@@ -562,6 +572,17 @@ public extension Style {
             }
         } else if used.contains(where: { ($0.element == .intro || $0.element == .ending || $0.element == .fill) && $0.number > 2 || $0.element == .breakdown }) {
             out.append("Korg's manual is unclear on whether this model imports Intro 3, Fill 3–4, Break and Ending 3 from one file. If any are missing, use File > Export This Chord Variation and import them one at a time.")
+        }
+        var merged = 0, mergedOn = Set<StyleTrack>()
+        for p in used {
+            for t in StyleTrack.allCases {
+                let end = parts[p]!.length(ppq), notes = parts[p]!.tracks[t.rawValue].notes.filter { $0.tick < end }
+                let extra = notes.count - Set(notes.map { $0.tick << 7 | $0.key }).count
+                if extra > 0 { merged += extra; mergedOn.insert(t) }
+            }
+        }
+        if merged > 0 {
+            out.append("\(merged) doubled note\(merged == 1 ? "" : "s") (one key hit twice at the same moment) will be merged, keeping the louder. These tracks may sound a little softer: \(StyleTrack.allCases.filter(mergedOn.contains).map(\.title).joined(separator: ", ")).")
         }
         let silent = used.flatMap { p in StyleTrack.allCases.filter { !parts[p]!.tracks[$0.rawValue].notes.isEmpty && parts[p]!.tracks[$0.rawValue].program == nil }.map(\.title) }
         if !silent.isEmpty { out.append("No sound is chosen for \(Set(silent).sorted().joined(separator: ", ")) in at least one section.") }
@@ -593,6 +614,8 @@ public extension Style {
                 s.append(line)
             }
         }
+        if let fileNotes, !fileNotes.isEmpty { s += ["", "FROM THE ORIGINAL FILE"] + fileNotes.map { "- " + $0 } }
+        s += ["", "Any other section already in the style on the keyboard stays as it is. Delete it there if you do not want it."]
         let left = exportNotes(for: model)
         if !left.isEmpty { s += ["", "CHECK"] + left.map { "- " + $0 } }
         return s.joined(separator: "\n") + "\n"

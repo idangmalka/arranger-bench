@@ -88,6 +88,7 @@ extension AppModel {
         }
     }
     func copyPart(to dest: PartID) {
+        commitEdits()
         guard let c = cv else { return }
         editStyle("Copy Section") { $0.parts[dest] = c }
         select(dest)
@@ -204,7 +205,8 @@ private struct MixerView: View {
         let kits = [(0, "Standard"), (8, "Room"), (16, "Power"), (24, "Electronic"), (25, "Analog"), (32, "Jazz"), (40, "Brush"), (48, "Orchestra")]
         let title: String
         if let p = d.program {
-            title = !gm ? "Korg \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\(p)" : t.isDrums ? (kits.first { $0.0 == p }?.1).map { "\($0) kit" } ?? "Drum kit \(p)" : GM.programs[min(127, p)]
+            // From 64 up, the second bank number points to sounds a user loaded, whose names are not in the file.
+            title = gm && (d.bankLSB ?? 0) >= 64 ? "User sound" : !gm ? "Korg \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\(p)" : t.isDrums ? (kits.first { $0.0 == p }?.1).map { "\($0) kit" } ?? "Drum kit \(p)" : GM.programs[min(127, p)]
         } else { title = "Not set" }
         return Menu(title) {
             if t.isDrums {
@@ -218,6 +220,7 @@ private struct MixerView: View {
             Divider()
             Button("Use This Sound in Every Section") {
                 model.editStyle("Set Sound Everywhere") { s in
+                    guard let d = s.parts[model.part]?.tracks[t.rawValue] else { return }
                     for p in s.parts.keys { s.parts[p]!.tracks[t.rawValue].bankMSB = d.bankMSB; s.parts[p]!.tracks[t.rawValue].bankLSB = d.bankLSB; s.parts[p]!.tracks[t.rawValue].program = d.program }
                 }
             }

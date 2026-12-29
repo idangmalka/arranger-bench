@@ -38,7 +38,9 @@ struct PianoRoll: View {
                                 roll(w)
                             }
                         }
-                        .onAppear { fit(w); reveal(sv) }
+                        // One turn later, the scroll view has its final height.
+                        .onAppear { fit(w); DispatchQueue.main.async { reveal(sv) } }
+                        .onChange(of: model.opened) { selected = []; fit(w); reveal(sv) }
                         .onChange(of: model.track) { selected = []; reveal(sv) }
                         .onChange(of: model.part) { selected = []; fit(w); reveal(sv) }
                         .onChange(of: ppq) { selected = []; fit(w); reveal(sv) }
@@ -52,10 +54,11 @@ struct PianoRoll: View {
         .onDeleteCommand(perform: deleteSelected)
         .onMoveCommand { d in
             let (t, k) = d == .left ? (-step, 0) : d == .right ? (step, 0) : d == .up ? (0, 1) : (0, -1)
-            let end = length
-            change("Nudge Notes", selected, merge: "nudge") { n in n.tick = min(max(0, n.tick + t), max(0, end - 1)); n.key = min(127, max(0, n.key + k)) }
+            let by = Style.move(notes.filter { selected.contains($0.id) }, ticks: t, keys: k, within: length), end = length
+            guard by.ticks != 0 || by.keys != 0 else { return }
+            change("Nudge Notes", selected, merge: "nudge \(selected.hashValue)") { n in if n.tick < end { n.tick += by.ticks; n.key += by.keys } }
         }
-        .onCommand(#selector(NSResponder.selectAll(_:))) { selected = Set(notes.map(\.id)) }
+        .onCommand(#selector(NSResponder.selectAll(_:))) { selected = Set(notes.filter { $0.tick < length }.map(\.id)) }
         .onCommand(#selector(NSText.copy(_:))) { copy() }
         .onCommand(#selector(NSText.cut(_:))) { copy(); deleteSelected() }
         .onCommand(#selector(NSText.paste(_:))) { paste() }
@@ -152,7 +155,8 @@ struct PianoRoll: View {
     }
 
     private func roll(_ w: CGFloat) -> some View {
-        let k = w / view.span, h = rowH * 128, shown = drag?.copy == true ? notes + notes.filter { drag!.ids.contains($0.id) }.map(moved) : notes.map(moved)
+        let k = w / view.span, h = rowH * 128, by = dragOffset, landed = notes.map { moved($0, by) }
+        let shown = drag?.copy == true ? notes + landed.filter { drag!.ids.contains($0.id) } : landed
         func px(_ t: Int) -> CGFloat { (Double(t) - view.start) * k }
         func rect(_ n: StyleNote) -> CGRect { CGRect(x: px(n.tick), y: y(n.key) + 1, width: max(4, CGFloat(n.length) * k - 1), height: rowH - 2) }
         return ZStack(alignment: .topLeading) {
@@ -212,12 +216,15 @@ struct PianoRoll: View {
         }.accessibilityElement(children: .contain).accessibilityLabel("Notes of \(model.track.title)")
     }
 
+    private var dragOffset: (ticks: Int, keys: Int) {
+        drag.map { d in Style.move(notes.filter { d.ids.contains($0.id) }, ticks: d.ticks, keys: d.keys, within: length) } ?? (0, 0)
+    }
     /// Where a note would land if the current drag ended now.
-    private func moved(_ n: StyleNote) -> StyleNote {
-        guard let d = drag, d.ids.contains(n.id), d.ticks != 0 || d.keys != 0 else { return n }
+    private func moved(_ n: StyleNote, _ by: (ticks: Int, keys: Int)) -> StyleNote {
+        guard let d = drag, d.ids.contains(n.id), n.tick < length, d.ticks != 0 || d.keys != 0 else { return n }
         var n = n
         if d.resize { n.length = min(max(step / 2, n.length + d.ticks), max(1, length - n.tick)) } else {
-            n.tick = min(max(0, n.tick + d.ticks), max(0, length - 1)); n.key = min(127, max(0, n.key + d.keys))
+            n.tick += by.ticks; n.key += by.keys
         }
         return n
     }
@@ -260,7 +267,9 @@ struct PianoRoll: View {
         guard let d = drag else { return }
         defer { drag = nil }
         guard d.ticks != 0 || d.keys != 0 else { return }
-        let result = notes.filter { d.ids.contains($0.id) }.map(moved)
+        let by = dragOffset, result = notes.filter { d.ids.contains($0.id) && $0.tick < length }.map { moved($0, by) }
+        // Held against an edge, a move ends where it began.
+        guard d.resize || by.ticks != 0 || by.keys != 0 else { return }
         if d.copy {
             let new = result.map { StyleNote(tick: $0.tick, length: min($0.length, max(1, length - $0.tick)), key: $0.key, velocity: $0.velocity) }
             model.editPart("Copy Notes") { $0.tracks[model.track.rawValue].notes += new }
@@ -298,6 +307,8 @@ struct PianoRoll: View {
     private func fit(_ w: CGFloat) { view = Viewport(start: 0, span: Double(min(length, cv.barTicks(ppq) * 4))) }
     private func reveal(_ sv: ScrollViewProxy) {
         let keys = notes.map(\.key).sorted()
-        sv.scrollTo(keys.isEmpty ? (model.track.isDrums ? 42 : model.track == .bass ? 40 : 60) : (keys.first! + keys.last!) / 2, anchor: .center)
+        let middle = keys.isEmpty ? (model.track.isDrums ? 42 : model.track == .bass ? 40 : 60)
+            : keys.last! - keys.first! > 20 ? keys[keys.count / 2] : (keys.first! + keys.last!) / 2
+        sv.scrollTo(middle, anchor: .center)
     }
 }

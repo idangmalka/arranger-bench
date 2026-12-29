@@ -254,7 +254,7 @@ public enum Korg {
     public static func export(_ list: [Multisample], named bank: String, for model: KeyboardModel) throws -> Export {
         let list = list.filter { !$0.zones.isEmpty }
         guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
-        var out = Export(), stems = Set<String>(), number = 0, layered = false, stereoUsed = false
+        var out = Export(), stems = Set<String>(), names = Set<String>(), number = 0, layered = false, stereoUsed = false
         let folder = fileStem(bank, 8)
         for ms in list {
             let layers = ms.layers(), stereo = ms.zones.contains(where: \.isStereo)
@@ -282,10 +282,16 @@ public enum Korg {
                     let tail = layerMark + (n > 1 ? "\(layerMark.isEmpty ? "" : "N")\(n)" : ""), room = (stereo ? 6 : 8) - tail.count
                     stem = fileStem(ms.name, max(1, room)) + tail; n += 1
                 } while !stems.insert(stem).inserted
+                // Names are cut to 16 characters, so two long ones can end up the same. The keyboard lists them by name.
+                var tag = "", again = 2
+                func title(_ side: Int) -> String {
+                    let label = tag + (layers.count > 1 ? " v\(ln + 1)" : "") + (stereo ? model.stereoSuffixes[side] : "")
+                    return String(asciiFold(ms.name).prefix(16 - label.count)) + label
+                }
+                while names.contains(title(0)) { tag = " \(again)"; again += 1 }
+                names.insert(title(0))
                 for side in 0..<(stereo ? 2 : 1) {
-                    let suffix = stereo ? model.stereoSuffixes[side] : ""
-                    let label = (layers.count > 1 ? " v\(ln + 1)" : "") + suffix
-                    let name = String(asciiFold(ms.name).prefix(16 - label.count)) + label, file = stem + suffix
+                    let suffix = stereo ? model.stereoSuffixes[side] : "", name = title(side), file = stem + suffix
                     var regions: [(Int, Int, Int, Int, Bool, String)] = [], written: [Int: String] = [:]
                     func add(_ z: Zone, _ audio: [Float], _ top: Int, _ index: Int) {
                         // A sample that returns on higher keys is stored once and used twice.
@@ -309,6 +315,7 @@ public enum Korg {
                     var about = ms.name
                     if layers.count > 1 { about += ", velocity \(layer.range.lowerBound)–\(layer.range.upperBound)" }
                     if stereo { about += side == 0 ? ", left" : ", right" }
+                    if !tag.isEmpty { about += ", listed as “\(name)”" }
                     out.items.append(("\(folder)/\(file).KMP", about))
                     number += 1
                 }

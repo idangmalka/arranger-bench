@@ -7,7 +7,7 @@ enum Workspace: String, CaseIterable { case samples = "Samples", styles = "Style
 
 @MainActor
 final class AppModel: ObservableObject {
-    struct Notice: Identifiable { let id = UUID(); var title: String; var lines: [String]; var reveal: URL? = nil }
+    struct Notice: Identifiable { var id = UUID(); var title: String; var lines: [String]; var reveal: URL? = nil }
     /// Styles found in the opened files, for the person to pick from. `index` is the place inside a Korg bank.
     struct StyleChoice: Identifiable {
         struct Entry: Identifiable, Hashable { let url: URL; let index: Int?; let name: String; var id: Self { self } }
@@ -20,11 +20,12 @@ final class AppModel: ObservableObject {
     }
 
     @Published var workspace = Workspace.samples { willSet { if newValue != workspace { commitEdits() } } }
-    @Published var banks = [Multisample(name: "New Multisample")]
-    @Published var bank = 0
-    @Published var selection = Set<UUID>()
+    @Published var banks = [Multisample(name: Multisample.unnamed)]
+    // Text still being typed belongs to what is on screen now, so it is applied before anything else is shown.
+    @Published var bank = 0 { willSet { if newValue != bank { commitEdits() } } }
+    @Published var selection = Set<UUID>() { willSet { if newValue != selection { commitEdits() } } }
     @Published var style = Style.template()
-    @Published var part = PartID(.variation, 1)
+    @Published var part = PartID(.variation, 1) { willSet { if newValue != part { commitEdits() } } }
     @Published var track = StyleTrack.drum
     @Published var muted = Set<Int>()
     @Published var solo: Int?
@@ -39,7 +40,9 @@ final class AppModel: ObservableObject {
     @Published var busy: String? { didSet { if busy == nil, oldValue != nil { DispatchQueue.main.async { self.becameIdle() } } } }
     @Published var notice: Notice?
     @Published var export: ExportKind?
-    @Published var styleChoice: StyleChoice?
+    @Published var styleChoice: StyleChoice? { didSet { if styleChoice == nil, oldValue != nil { DispatchQueue.main.async { self.becameIdle() } } } }
+    /// Counts the styles shown, so the piano roll can go to the first notes of each.
+    @Published private(set) var opened = 0
     @Published var devices: [String] = []
     @Published var heldKeys = Set<Int>()
     @Published var projectURL: URL?
@@ -48,13 +51,17 @@ final class AppModel: ObservableObject {
     @Published private var revision = 0
     @Published private var savedRevision = 0
     /// Applies text that is still being typed.
-    var pendingEdit: (() -> Void)?
+    var pendingEdit: (() -> Bool)?
+    /// Grows with every undo and redo, so that text fields show the restored value.
+    @Published private(set) var undoCount = 0
     private var savedKeyboard: KeyboardModel
+    /// The style as it was opened or last saved, to tell whether opening another would lose work.
+    private var keptStyle: Style?
     private var waitingFiles: [URL] = [], whenIdle: [() -> Void] = []
-    private var lastRevision = 0, autosaved = 0
+    private var lastRevision = 0, autosaved = (revision: -1, keyboard: KeyboardModel?.none)
     private var lastMerge = (key: "", at: Date.distantPast)
     private var audioWaiting = 0, audioAnswered = 0
-    private var recordingNotes: [Int: (tick: Int, velocity: Int, at: Date)] = [:]
+    private var recordingNotes: [Int: (tick: Int, velocity: Int, at: Date, track: StyleTrack, part: PartID)] = [:]
     /// Where each held MIDI key was pressed, so that its release goes to the same place.
     private var pressed: [Int: (workspace: Workspace, track: StyleTrack)] = [:]
     private var wantsRefresh = false, lastProgress = 0.0
@@ -64,16 +71,19 @@ final class AppModel: ObservableObject {
 
     init() {
         let k = UserDefaults.standard.string(forKey: "keyboard").flatMap(KeyboardModel.init) ?? .pa4x
-        keyboard = k; savedKeyboard = k
+        keyboard = k; savedKeyboard = k; keptStyle = style
     }
     func choose(_ k: KeyboardModel) { keyboard = k; UserDefaults.standard.set(k.rawValue, forKey: "keyboard") }
-    func commitEdits() { let e = pendingEdit; pendingEdit = nil; e?() }
+    /// True if there was text to apply, whether or not it made sense.
+    @discardableResult func commitEdits() -> Bool { let e = pendingEdit; pendingEdit = nil; return e?() ?? false }
     private func becameIdle() {
-        guard busy == nil else { return }
+        guard isIdle else { return }
         if !whenIdle.isEmpty { whenIdle.removeFirst()(); return becameIdle() }
         if !waitingFiles.isEmpty { let u = waitingFiles; waitingFiles = []; open(u) }
     }
-    func afterWork(_ act: @escaping () -> Void) { if busy == nil { act() } else { whenIdle.append(act) } }
+    /// Nothing is running, and nobody is choosing from the list of styles.
+    private var isIdle: Bool { busy == nil && styleChoice == nil }
+    func afterWork(_ act: @escaping () -> Void) { if isIdle { act() } else { whenIdle.append(act) } }
 
     /// Starts everything that touches the system, once the window is up.
     func launch() {
@@ -124,6 +134,7 @@ final class AppModel: ObservableObject {
     }
 
     func editBanks(_ name: String, merge: String? = nil, _ change: (inout [Multisample]) -> Void) {
+        commitEdits()
         let before = snapshot(name)
         var b = banks
         change(&b)
@@ -141,6 +152,7 @@ final class AppModel: ObservableObject {
         editSamples(name, merge: merge) { m in for i in m.zones.indices where ids.contains(m.zones[i].id) { change(&m.zones[i]) } }
     }
     func editStyle(_ name: String, merge: String? = nil, refresh: Bool = true, _ change: (inout Style) -> Void) {
+        commitEdits()
         let before = snapshot(name)
         var s = style
         change(&s)
@@ -150,21 +162,28 @@ final class AppModel: ObservableObject {
         if refresh { refreshPlayback() }
     }
     func editPart(_ name: String, merge: String? = nil, refresh: Bool = true, _ change: (inout ChordVariation) -> Void) {
+        commitEdits()
         guard var c = style.parts[part] else { return }
         change(&c)
-        editStyle(name, merge: merge, refresh: refresh) { $0.parts[part] = c }
+        editStyle(name, merge: merge.map { "\($0) \(part.marker)" }, refresh: refresh) { $0.parts[part] = c }
     }
     var undoTitle: String { undoStack.last.map { "Undo \($0.name)" } ?? "Undo" }
     var redoTitle: String { redoStack.last.map { "Redo \($0.name)" } ?? "Redo" }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
-    func undo() { guard busy == nil else { return }; commitEdits(); if let s = undoStack.popLast() { redoStack.append(snapshot(s.name)); restore(s) } }
+    func undo() {
+        guard busy == nil else { return }
+        let before = revision
+        // Text that means nothing changed nothing, so there is only the field to put right.
+        if commitEdits(), revision == before { undoCount += 1; return }
+        if let s = undoStack.popLast() { redoStack.append(snapshot(s.name)); restore(s) }
+    }
     func redo() { guard busy == nil else { return }; commitEdits(); if let s = redoStack.popLast() { undoStack.append(snapshot(s.name)); restore(s) } }
     private func restore(_ s: Snapshot) {
         // Show the workspace that changes, so nothing is undone out of sight.
         if s.banks != banks { workspace = .samples } else if s.style != style { workspace = .styles }
         banks = s.banks; bank = s.bank; selection = s.selection; style = s.style; part = s.part; track = s.track; revision = s.revision
-        lastMerge = ("", .distantPast)
+        lastMerge = ("", .distantPast); undoCount += 1
         refreshPlayback()
     }
 
@@ -174,6 +193,8 @@ final class AppModel: ObservableObject {
 
     /// Calls back with true once the current work is saved or the person chose to drop it, and false if they cancelled.
     func whenSafe(_ then: @escaping (Bool) -> Void) {
+        // Otherwise notes could still arrive while the save runs, and be lost.
+        if recording { stop() }
         commitEdits()
         guard isDirty else { return then(true) }
         let a = NSAlert()
@@ -192,12 +213,13 @@ final class AppModel: ObservableObject {
         guard busy == nil else { return }
         whenSafe { [self] ok in
             guard ok else { return }
-            replaceAll(Project(banks: [Multisample(name: "New Multisample")], style: .template(), model: keyboard), url: nil)
+            replaceAll(Project(banks: [Multisample(name: Multisample.unnamed)], style: .template(), model: keyboard), url: nil)
         }
     }
     private func replaceAll(_ p: Project, url: URL?, keepRecovery: Bool = false) {
         stop()
         banks = p.banks; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url
+        keptStyle = keepRecovery ? nil : p.style; opened += 1
         selection = Set(banks[0].zones.prefix(1).map(\.id))
         let parts = p.style.exportedParts
         part = parts.first ?? PartID(.variation, 1); track = firstTrack; muted = []; solo = nil
@@ -222,13 +244,13 @@ final class AppModel: ObservableObject {
             let failure = await Task.detached { () -> Error? in do { try content.save(to: url); return nil } catch { return error } }.value
             busy = nil
             if let failure { fail("The project could not be saved", failure); return then(false) }
-            projectURL = url; savedRevision = at; savedKeyboard = content.model
+            projectURL = url; savedRevision = at; savedKeyboard = content.model; keptStyle = content.style
             NSDocumentController.shared.noteNewRecentDocumentURL(url)
             if !isDirty { removeRecovery() }
             then(true)
         }
     }
-    private func openProject(_ url: URL) {
+    private func openProject(_ url: URL, others: [URL] = []) {
         whenSafe { [self] ok in
             guard ok else { return }
             busy = "Opening…"
@@ -241,6 +263,7 @@ final class AppModel: ObservableObject {
                     if !hasSamples, !style.exportedParts.isEmpty { workspace = .styles }
                     NSDocumentController.shared.noteNewRecentDocumentURL(url)
                     if !x.warnings.isEmpty { notice = Notice(title: "Project opened, with problems", lines: x.warnings) }
+                    if !others.isEmpty { open(others) }
                 case .failure(let e): fail("The project can't be opened", e)
                 }
             }
@@ -252,7 +275,7 @@ final class AppModel: ObservableObject {
             .appendingPathComponent("Arranger Bench", isDirectory: true).appendingPathComponent("Recovery.abench")
     }
     private func autosaveNow() {
-        guard isDirty, revision != autosaved, busy == nil, let url = recoveryURL else { return }
+        guard isDirty, autosaved != (revision, keyboard), busy == nil, let url = recoveryURL else { return }
         let content = project, at = revision
         Task {
             let ok = await Task.detached(priority: .utility) { () -> Bool in
@@ -263,11 +286,11 @@ final class AppModel: ObservableObject {
                 } catch { return false }
             }.value
             // A failed copy is tried again on the next tick. One that finished after a real save is no longer needed.
-            if ok { autosaved = at }
+            if ok { autosaved = (at, content.model) }
             if ok, !isDirty { removeRecovery() }
         }
     }
-    private func removeRecovery() { if let u = recoveryURL { try? FileManager.default.removeItem(at: u) } }
+    private func removeRecovery() { autosaved = (-1, nil); if let u = recoveryURL { try? FileManager.default.removeItem(at: u) } }
     private func offerRecovery() {
         guard let u = recoveryURL, FileManager.default.fileExists(atPath: u.path) else { return }
         let a = NSAlert()
@@ -304,14 +327,18 @@ final class AppModel: ObservableObject {
     }
 
     func open(_ urls: [URL]) {
-        guard busy == nil else { waitingFiles += urls; return }
+        guard isIdle else { waitingFiles += urls; return }
         commitEdits()
-        var files: [URL] = [], tooMany = 0
+        var files: [URL] = [], tooMany = 0, folder: String?
         for u in urls {
-            if u.pathExtension.lowercased() == Project.fileExtension { return openProject(u) }
+            if u.pathExtension.lowercased() == Project.fileExtension {
+                return openProject(u, others: urls.filter { $0.pathExtension.lowercased() != Project.fileExtension })
+            }
             var isFolder: ObjCBool = false
             FileManager.default.fileExists(atPath: u.path, isDirectory: &isFolder)
             guard isFolder.boolValue else { files.append(u); continue }
+            // A folder is usually named after the instrument recorded in it.
+            if urls.count == 1 { folder = u.lastPathComponent }
             let inside = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants])
             var found = (inside?.compactMap { $0 as? URL } ?? []).filter { (Self.audioTypes + Self.bankTypes + Self.styleTypes).contains($0.pathExtension.lowercased()) }
             // The samples of a Korg bank are read through its KMP or KSC, not one by one.
@@ -332,8 +359,8 @@ final class AppModel: ObservableObject {
         }
         if !styles.isEmpty {
             findStyles(styles, skipped)
-            if !audio.isEmpty || !sets.isEmpty { afterWork { self.openSamples(audio, sets, []) } }
-        } else { openSamples(audio, sets, skipped) }
+            if !audio.isEmpty || !sets.isEmpty { afterWork { [folder] in self.openSamples(audio, sets, [], folder: folder, besideStyles: true) } }
+        } else { openSamples(audio, sets, skipped, folder: folder) }
     }
 
     var firstTrack: StyleTrack { StyleTrack.allCases.first { !(cv?.tracks[$0.rawValue].notes.isEmpty ?? true) } ?? .drum }
@@ -360,7 +387,12 @@ final class AppModel: ObservableObject {
             }
         }
     }
+    /// A project holds one style, so an edited one is offered for saving before another takes its place.
     func openStyle(_ e: StyleChoice.Entry, _ skipped: [String] = []) {
+        commitEdits()
+        if style != keptStyle, !style.exportedParts.isEmpty { whenSafe { ok in if ok { self.readStyle(e, skipped) } } } else { readStyle(e, skipped) }
+    }
+    private func readStyle(_ e: StyleChoice.Entry, _ skipped: [String]) {
         busy = "Opening “\(e.name)”…"
         Task {
             let r = await Task.detached(priority: .userInitiated) { () -> Result<(style: Style, notes: [String]), Error> in
@@ -376,22 +408,26 @@ final class AppModel: ObservableObject {
             }.value
             busy = nil
             switch r {
-            case .success(let x): show(x.style, notes: x.notes + skipped)
+            case .success(let x):
+                var s = x.style
+                s.fileNotes = x.notes
+                let old = style.exportedParts.isEmpty ? [] : ["This took the place of “\(style.name)”, because a project holds one style. Undo brings it back. To keep both, use Save As for this one."]
+                show(s, notes: (s.tempoUnknown == true ? [Style.noTempoNote] : []) + x.notes + skipped + old)
             case .failure(let error): fail("“\(e.name)” can't be opened", error)
             }
         }
     }
-    /// Opening a style is undoable, so nothing needs confirming.
     func show(_ s: Style, notes: [String]) {
         stop()
         editStyle("Open Style", refresh: false) { $0 = s }
         part = s.exportedParts.first ?? s.parts.keys.sorted().first ?? PartID(.variation, 1)
         track = firstTrack; muted = []; solo = nil; workspace = .styles
+        keptStyle = s; opened += 1
         if !notes.isEmpty { notice = Notice(title: "Style opened", lines: notes) }
     }
 
-    private func openSamples(_ audio: [URL], _ bankFiles: [URL], _ skipped: [String]) {
-        workspace = .samples
+    private func openSamples(_ audio: [URL], _ bankFiles: [URL], _ skipped: [String], folder: String?, besideStyles: Bool = false) {
+        if !besideStyles { workspace = .samples }
         busy = "Reading and detecting pitch…"
         Task {
             let r = await Task.detached(priority: .userInitiated) { Self.load(audio, bankFiles) }.value
@@ -401,6 +437,7 @@ final class AppModel: ObservableObject {
             var overflow: [Zone] = []
             editBanks("Add Samples") { b in
                 if !r.zones.isEmpty {
+                    if let folder, b[bank].zones.isEmpty, b[bank].name == Multisample.unnamed { b[bank].name = folder }
                     overflow = b[bank].add(r.zones)
                     if !overflow.isEmpty {
                         var rest = overflow, at = bank + 1
@@ -420,8 +457,15 @@ final class AppModel: ObservableObject {
             if !mystery.isEmpty, mystery.count < r.zones.count { lines.append("No clear pitch in \(Self.names(mystery)). Set the root by hand, or use Drum map.") }
             let doubtful = r.zones.filter { $0.detected?.isUncertain == true && !$0.rootFromFile }
             if !doubtful.isEmpty { lines.append("Check the root by ear for \(Self.names(doubtful)). The pitch was hard to read.") }
-            if !lines.isEmpty { notice = Notice(title: r.zones.isEmpty && r.sets.isEmpty ? "Nothing was opened" : "Opened, with notes", lines: lines) }
+            let none = r.zones.isEmpty && r.sets.isEmpty
+            if besideStyles, !none { lines.insert("The samples are in the Samples workspace.", at: 0) }
+            guard !lines.isEmpty else { return }
+            if besideStyles { tell(none ? "Samples not opened" : "Samples opened too", lines) } else { notice = Notice(title: none ? "Nothing was opened" : "Opened, with notes", lines: lines) }
         }
+    }
+    /// Adds to the message on screen instead of replacing it.
+    private func tell(_ title: String, _ lines: [String]) {
+        if var n = notice { n.lines += ["\(title):"] + lines; notice = n } else { notice = Notice(title: title, lines: lines) }
     }
     private static func names(_ z: [Zone]) -> String {
         z.prefix(8).map { "“\($0.name)”" }.joined(separator: ", ") + (z.count > 8 ? " and \(z.count - 8) more" : "")
@@ -478,6 +522,7 @@ final class AppModel: ObservableObject {
         }
     }
     func matchLoudness() {
+        commitEdits()
         let t = current.zones.filter { targetIDs.contains($0.id) && $0.loudnessDb.isFinite }
         guard t.count > 1 else {
             notice = Notice(title: "Nothing to match", lines: ["Select at least two samples, or none to match them all."]); return
@@ -494,6 +539,7 @@ final class AppModel: ObservableObject {
         }
     }
     func layerByLoudness() {
+        commitEdits()
         var m = current
         do { try m.layerByLoudness(); editSamples("Velocity Layers") { $0 = m } } catch { fail("Can't build layers", error) }
     }
@@ -510,13 +556,14 @@ final class AppModel: ObservableObject {
         selection.subtract(ids)
     }
     func addMultisample(copy: Bool) {
-        var m = copy ? current : Multisample(name: "New Multisample")
+        commitEdits()
+        var m = copy ? current : Multisample(name: Multisample.unnamed)
         if copy { m.name += " copy"; for i in m.zones.indices { m.zones[i].id = UUID() } }
         editBanks(copy ? "Duplicate Multisample" : "New Multisample") { $0.insert(m, at: bank + 1) }
         bank += 1; selection = Set(current.zones.prefix(1).map(\.id))
     }
     func removeMultisample() {
-        editBanks("Delete Multisample") { $0.remove(at: bank); if $0.isEmpty { $0 = [Multisample(name: "New Multisample")] } }
+        editBanks("Delete Multisample") { $0.remove(at: bank); if $0.isEmpty { $0 = [Multisample(name: Multisample.unnamed)] } }
         selection = Set(current.zones.prefix(1).map(\.id))
     }
     func noteOn(_ key: Int, velocity: Int = 100) {
@@ -537,6 +584,7 @@ final class AppModel: ObservableObject {
         startStyle()
     }
     func stop() {
+        if recording { for k in Array(recordingNotes.keys) { finishNote(k) } }
         stylePlayer.stop(); playing = false; recording = false
         ticker?.invalidate(); ticker = nil; recordingNotes = [:]; wantsRefresh = false
     }
@@ -578,16 +626,17 @@ final class AppModel: ObservableObject {
         guard recording else { return }
         if velocity == 0 { return finishNote(key) }
         guard let cv, let p = stylePlayer.progress else { return }
-        recordingNotes[key] = (Int(p * Double(cv.length(style.ppq))), velocity, Date())
+        recordingNotes[key] = (Int(p * Double(cv.length(style.ppq))), velocity, Date(), from.track, part)
     }
     private func finishNote(_ key: Int) {
-        guard let on = recordingNotes.removeValue(forKey: key), let cv else { return }
+        guard let on = recordingNotes.removeValue(forKey: key), let cv = style.parts[on.part] else { return }
         let len = cv.length(style.ppq), step = max(1, style.ppq / max(recordGrid, 1))
         // Timed by the clock, not the position: a note may be held for a whole loop or longer.
         let held = Int(Date().timeIntervalSince(on.at) * style.bpm / 60 * Double(style.ppq))
         let start = recordGrid == 0 ? on.tick % len : (on.tick + step / 2) / step * step % len
         let n = StyleNote(tick: start, length: min(max(style.ppq / 16, held), len - start), key: key, velocity: on.velocity)
-        editPart("Record", merge: "record", refresh: false) { $0.tracks[track.rawValue].notes.append(n) }
+        // It belongs where the key was pressed, whatever is on screen now.
+        editStyle("Record", merge: "record \(on.part.marker)", refresh: false) { $0.parts[on.part]?.tracks[on.track.rawValue].notes.append(n) }
         wantsRefresh = true
     }
 

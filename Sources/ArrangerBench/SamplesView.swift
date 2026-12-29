@@ -156,6 +156,13 @@ struct WaveformEditor: View {
         model.editZones([zone.id], "Change Loop", merge: "loop\(zone.id)") { $0.loop = l }
     }
 
+    private func moveLoop(start: Int = 0, end: Int = 0) {
+        model.editZones([zone.id], "Change Loop", merge: "loop\(zone.id)") { z in
+            guard let l = z.validLoop else { return }
+            z.loop = SampleLoop(start: min(max(0, l.start + start), max(0, l.end - 16)), end: max(min(l.start + 16, z.frames), min(z.frames, l.end + end)))
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -177,9 +184,9 @@ struct WaveformEditor: View {
             HStack(spacing: 10) {
                 if let l = zone.validLoop {
                     Text("Loop").foregroundStyle(.secondary)
-                    ValueField(label: "Loop start", value: l.start, range: 0...max(0, l.end - 16), width: 74) { setLoop(SampleLoop(start: $0, end: l.end)) }
+                    ValueField(label: "Loop start", value: l.start, range: 0...max(0, l.end - 16), width: 74, step: { moveLoop(start: $0) }) { setLoop(SampleLoop(start: $0, end: l.end)) }
                     Text("to").foregroundStyle(.secondary)
-                    ValueField(label: "Loop end", value: l.end, range: min(l.start + 16, zone.frames)...zone.frames, width: 74) { setLoop(SampleLoop(start: l.start, end: $0)) }
+                    ValueField(label: "Loop end", value: l.end, range: min(l.start + 16, zone.frames)...zone.frames, width: 74, step: { moveLoop(end: $0) }) { setLoop(SampleLoop(start: l.start, end: $0)) }
                     Text(String(format: "%.0f ms", Double(l.length) / Double(zone.sampleRate) * 1000)).foregroundStyle(.secondary).monospacedDigit()
                     Spacer()
                     Seam(samples: zone.channels[0], loop: l).frame(width: 150, height: 34).help("The join: end of the loop on the left, its start on the right. A smooth line means no click.")
