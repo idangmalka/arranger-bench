@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds dist/Arranger Bench.app for Apple Silicon and Intel.
 set -eu
-VERSION=${VERSION:-0.2.1}
+VERSION=${VERSION:-0.3.0}
 cd "$(dirname "$0")/.."
 swift build -c release --arch arm64 --arch x86_64
 BIN=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
