@@ -277,7 +277,11 @@ final class AppModel: ObservableObject {
     }
 
     private var recoveryURL: URL? {
-        try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        #if DEBUG
+        // A test run must never see or replace the recovery copy of someone's real work.
+        if let dir = ProcessInfo.processInfo.environment["BENCH_SNAPSHOT"] { return URL(fileURLWithPath: dir).appendingPathComponent("Recovery.abench") }
+        #endif
+        return try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("Arranger Bench", isDirectory: true).appendingPathComponent("Recovery.abench")
     }
     private func autosaveNow() {
