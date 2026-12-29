@@ -35,13 +35,26 @@ The importer accepts both, but none of the 13 files had them. 17 Pa600 files in 
 If bit `20` of a resource tag is set, the body is compressed: `OC31` or `OC32`, unpacked size (4, **little-endian**),
 an LZ77 stream, and the XOR of all unpacked bytes. All 1012 resources unpack with the right size and checksum. All are OC31.
 
+**OC31 codes (proved).** Two-byte numbers are big-endian here. A copy may reach into its own output, so distance 1 repeats a byte.
+
+| Code | Meaning |
+|---|---|
+| `00 n` | n + 18 plain bytes follow |
+| `01 hi lo` | that many plain bytes follow; `01 00 00` is the end, before the checksum byte |
+| `02` to `0F` | code + 2 plain bytes follow |
+| `10` to `1F` | copy. Length: the low 3 bits + 2, but 0 means the next byte + 10, and 1 means the next two bytes. Then a word w: distance (w >> 2) + 16,385, and 16,384 more if code bit `08` is set |
+| `20` to `3F` | copy. Length: the low 5 bits + 2, but 0 means the next byte + 34, and 1 means the next two bytes. Then a word w: distance (w >> 2) + 1 |
+| `40` to `FF` | copy of (code >> 5) + 1 bytes, 3 to 8. One more byte b: distance (code & 31) × 64 + (b >> 2) + 1 |
+
+The lowest 2 bits of every copy, in w or b, say how many plain bytes (0 to 3) follow it directly, without a code of their own.
+
 ## Style
 
 The unpacked body is a tree of the same chunks. Bit `08` in a tag marks a leaf.
 
 ```
 01vv0000                 vv = version: 0, 2, 4 or 5
-  010x0x08               name length (1), name, 3 unknown bytes, element mask (2), more
+  010x0x08               name length (1), name, 3 unknown bytes, element mask (2, see Elements), more
   02000000               phrase pool
     01000008             phrase count P (2), slot count S (2), S phrase numbers from 1 (2 each)
     0k000008 ...         P phrases
@@ -137,7 +150,12 @@ That such variations stay silent on a keyboard follows from this reading and was
 
 What follows the table (1 to 17 bytes) is unknown.
 
-Version 5 always has 15 elements. Older versions store only those in the element mask (bit count matches in 76 of 76).
+Bit n of the element mask, counted from the lowest, stands for position n in the table below. Its meaning depends on the version:
+
+- **Before version 5** the mask names the elements that are stored (bit count matches in 76 of 76).
+- **Version 5** always stores 15 elements, and the mask names those that play notes: the bit is set for all 3,729 elements with notes and clear for all 1,833
+  without patterns. Of the 873 that hold only patterns without notes it is clear for 872. So an empty pattern does not count. What a keyboard does where the mask and the music disagree is not known.
+  The last 2 bytes of the header are a second mask in these styles, `7FFF` in all 429, so it seems to name the stored elements, with notes or not (inferred).
 
 | Position | Element | Status |
 |---|---|---|
@@ -180,8 +198,9 @@ should be recorded on Maj7 or min7, but only 39% of its uses are, against 8% for
 ## Tempo
 
 In the settings resource, one byte in beats per minute: offset 17 of leaf `00000008` or `00010008`; offset 7 of
-`04000108`; or, in `04020008`, after 8 bytes, two zero-terminated strings, and a counted string with its zero, one
-flag byte then the tempo. The last two sit in `00000000` / `01000000`. All 506 values lie between 57 and 192. The byte
+`04000108`; or, in `04020008`, after 8 bytes, two zero-terminated strings, and a string with a 4-byte count and no zero after it, one
+flag byte then the tempo. The last two sit in `00000000` / `01000000`. The first two count only at the top level: the same tags also occur deeper in
+the settings, with other content. All 506 values lie between 57 and 192. The byte
 before is 1 in 22 styles; it is a flag, not a high byte, as a ballad would otherwise play at 313.
 
 ## Guitar phrases
@@ -261,11 +280,16 @@ What is written:
 - An untouched block keeps its bytes, compressed as they were. An edited track becomes one phrase as long as its section. Phrases of other tracks, all unknown bytes and the settings stay the same.
 - In an edited track, the events that were there before keep their order within a tick. Korg's files often store a controller after a note of the same tick. A new event goes to a usual place: ends, then controllers, then
   beginnings. Three things may still differ: an end on the last tick comes one tick earlier, the spare byte that some events carry is left out, and a controller no Korg style uses is left out if it was added here, with a note.
+- The velocity of a note's end stays with its note, also when the note itself is edited. A note that was added or copied takes it from an original note of that track with the same key, length and velocity, or else gets 64, and an RX noise 0.
+- The app shows a note without length as one of 1 tick. In an edited track it keeps no length if it was there before and was not made longer. A copy of it gets 1 tick.
+- A shorter section drops what lies past its new end. Where that takes away the end of a pitch bend or of the pedal (controller 64), one is written on the last tick. The MIDI export does the same.
+- The element mask of version 5 follows the notes: a section that gets its first note is added, and one that loses its last is taken out. The mask of older versions, and the bit of any other section, stay.
+- A drum pattern has no key and chord, also on an accompaniment track. One that is chosen there is not saved, and the writer says so.
 - Notes of one key that overlap can end at other times, because the file does not say which end belongs to which note. The writer counts them and names the track.
 - Strumming commands stay as they are, or are cleared. A cleared guitar track becomes a guitar pattern without events, with its old key and chord: the 13 files hold 28 such patterns. Commands that were copied to a track
   without a guitar pattern are left out, and the writer names the track. It also says so when a section around strumming is edited.
 - Track Type, NTT and key range stay as the bank has them. The writer names the tracks where the mixer shows something else, as after a copy.
-- A new tempo changes one byte of the settings. A new name changes the two table entries. The older name inside the style stays, as it does in 98 of the real styles.
+- A new tempo changes one byte of the settings. A new name changes the table entry of the style, and that of the settings only if both held the same name. In 136 of the 505 styles they differ, and there the settings keep theirs. The older name inside the style stays, as it does in 98 of the real styles.
 - The bank holds the one style and its settings, at the place they had.
 
 What is refused, because nothing seen shows how to do it safely: a new length for a section with guitar phrases, changed commands or other notes on a guitar track, an edit to a track whose phrases were recorded in different chords, deleting a
@@ -278,6 +302,10 @@ chord variation that the Chord Table picks, the last one of a section or any in 
 - One note was changed in each of 524 styles, in a track with a single phrase as long as its section. All 19,598 events of those tracks that were not on its old or new key kept their tick and order, but for ends on the last tick.
 - korg-set-builder reads all 3,243: lengths, index, compression and its checksum, and 187,680 sound entries. It had to be told the number of the newer table, `05010018`, which it does not list. It read the tempo in the 1,271
   whose settings it knows. It does not read notes, so a separate Python reader did, and found the same 5.6 million notes as the app.
+
+A second reader, written in Python from this document and the bytes, is in `scripts/sty-check`. It chose 10,588 edits of 24 kinds in the 505 styles by itself. The app wrote 10,279 of them, and refused 309 with a reason.
+In the written ones every requested change was there and nothing else differed, but for what is listed above: 4,169 overlapping notes that swapped ends, each counted by the app, and 558 notes without length, on keys that were edited or copied, that now have 1 tick.
+All 505 untouched styles kept their bytes. An earlier run had found faults in the element mask, the ends of bends and pedals, the key and chord of drum patterns and the ends of notes. Each has a test now.
 
 **Not proved:** that a keyboard takes such a file. In particular, whether it minds one phrase as long as the section, a changed style with the original's version history (field 6) and date (field 5), or a bank with one style.
 

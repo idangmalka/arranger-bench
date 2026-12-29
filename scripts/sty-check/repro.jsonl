@@ -1,0 +1,5 @@
+{"id": "FAVORITE01-004-source-0", "file": "FAVORITE01.STY", "index": 4, "kind": "source", "ops": [{"op": "source", "p": "i2cv1", "t": 7, "root": 2, "type": 2}]}
+{"id": "FAVORITE01-013-copyover-0", "file": "FAVORITE01.STY", "index": 13, "kind": "copyover", "ops": [{"op": "copy", "from": "f4cv1", "to": "i1cv1"}]}
+{"id": "FAVORITE01-027-key-0", "file": "FAVORITE01.STY", "index": 27, "kind": "key", "ops": [{"op": "note", "p": "i1cv1", "t": 6, "old": [28320, 8, 79, 97, 0], "new": [28320, 8, 90, 97, 0]}]}
+{"id": "FAVORITE01-031-length-0", "file": "FAVORITE01.STY", "index": 31, "kind": "length", "ops": [{"op": "note", "p": "v4cv1", "t": 6, "old": [1440, 58, 72, 90, 0], "new": [1440, 16, 72, 90, 0]}]}
+{"id": "FAVORITE10-006-bars-0", "file": "FAVORITE10.STY", "index": 6, "kind": "bars", "ops": [{"op": "bars", "p": "i1cv1", "n": 1}]}

@@ -246,8 +246,8 @@ final class KorgStyleWriterTests: XCTestCase {
     }
 
     /// Variation 1 with one accompaniment pattern on Acc 1, chord variations that play it, and what the arrangements hold beside it.
-    private func small(_ ph: [UInt8], kind: UInt8 = 2, table: [UInt8] = [UInt8](repeating: 0, count: 24), ranges: [Int: UInt8] = [:], _ extra: [[(Int, [UInt8])]] = [[]]) -> Data {
-        let cvs = extra.map { Bank.stream(1536, [Bank.start(0, 0)] + $0, tail: [1, kind, 3]) }
+    private func small(_ ph: [UInt8], kind: UInt8 = 2, table: [UInt8] = [UInt8](repeating: 0, count: 24), ranges: [Int: UInt8] = [:], long: Int = 1536, _ extra: [[(Int, [UInt8])]] = [[]]) -> Data {
+        let cvs = extra.map { Bank.stream(long, [Bank.start(0, 0)] + $0, tail: [1, kind, 3]) }
         return bank(Bank.style("Old", version: 0, present: 1, list: [Int](repeating: 1, count: cvs.count), phrases: [ph], elements: [Bank.element(UInt8(1 << cvs.count - 1), 0x22, old: true, table: table, ranges: ranges, cvs)]))
     }
 
@@ -550,7 +550,7 @@ final class KorgStyleWriterTests: XCTestCase {
         XCTAssertEqual([f.bars, f.beats, f.beatUnit], [2, 3, 4]); XCTAssertEqual(keys(r, PartID(.fill, 3), .bass), [[0, 200, 40, 99]]); XCTAssertEqual(f.tracks[0].source?.name, "Gm7"); XCTAssertEqual(f.tracks[0].bankLSB, 3)
         XCTAssertNil(r.parts[PartID(.intro, 1)], "an empty section is not written")
         XCTAssertTrue(o.changed.contains("Fill 3, chord variation 1 (new)"))
-        // Fill 3 is the 14th section, in both lists of sections that have music.
+        // Fill 3 is the 14th section, in the list of sections with music and in the one of stored sections.
         let head = try KorgStyleTree(raw(o.bank, 2)).head.body
         XCTAssertEqual(Array(head[8...9]), [0x24, 0x01]); XCTAssertEqual(Array(head.suffix(2)), [0x24, 0x01])
 
@@ -565,6 +565,87 @@ final class KorgStyleWriterTests: XCTestCase {
         s = try open(bank(Bank.style("Old", version: 0, present: 1, list: [1], phrases: [Bank.phrase(0, 768, Bank.note(0, 48, 36, 127))], elements: [e])))
         s.parts[brk] = s.parts[v1]
         XCTAssertTrue(try KorgStyleWriter.write(s).problems[0].contains("no room for Break"))
+    }
+
+    /// Korg lists a section only if it plays notes. One with an empty pattern is not listed, so it must be when it gets music.
+    func testTheListOfSectionsFollowsTheNotes() throws {
+        let intro = PartID(.intro, 1), drum = StyleTrack.drum.rawValue
+        let none = Bank.stream(1536, [], tail: [0]), one = Bank.stream(1536, [Bank.start(0, 0)], tail: [1, 0, 0])
+        let body = Bank.style("New", version: 5, present: 0x7FFF, list: [1, 2], phrases: [Bank.phrase(0, 1536, Bank.note(0, 48, 36, 127)), Bank.phrase(0, 1536, [])],
+                              elements: (0..<15).map { Bank.element(1, 0x22, old: false, [[0, 4].contains($0) ? one : none]) })
+        func file(_ list: Int) -> Data { bank(body.replacing(present: 0x7FFF, with: list, onlyFirst: true)) }
+        func lists(_ s: Style) throws -> [Int] {
+            let h = try KorgStyleTree(raw(written(s).out.bank, 2)).head.body, n = Int(h[0]) + 4
+            return [n, h.count - 2].map { Int(h[$0]) << 8 | Int(h[$0 + 1]) }
+        }
+        var s = try open(file(1))
+        XCTAssertEqual(s.parts[intro]?.tracks[drum].notes, []); XCTAssertEqual(try lists(s), [1, 0x7FFF])
+        s.parts[intro]!.tracks[drum].notes = [StyleNote(tick: 0, length: 20, key: 38, velocity: 90)]
+        XCTAssertEqual(try lists(s), [0x11, 0x7FFF])
+        s = try open(file(1)); s.parts[intro] = s.parts[v1]
+        XCTAssertEqual(try lists(s), [0x11, 0x7FFF], "a copy")
+        // Controllers alone are not music.
+        s = try open(file(1)); s.parts[intro]!.tracks[drum].controls = [MIDIEvent(0, .channel(status: 0xB9, d1: 11, d2: 90))]
+        XCTAssertEqual(try lists(s), [1, 0x7FFF])
+        // Without its last note a section leaves the list, but it is still stored.
+        s = try open(file(1)); s.parts[v1]!.tracks[drum].notes = []
+        XCTAssertEqual(try lists(s), [0, 0x7FFF])
+        // An odd list stays as it is where nobody touched the section.
+        s = try open(file(0x11)); s.parts[v1]!.tracks[drum].notes[0].velocity = 50
+        XCTAssertEqual(try lists(s), [0x11, 0x7FFF])
+        // The older list says which sections are stored, so a section without notes stays in it.
+        s = try open(small(Bank.phrase(2, 1536, Bank.note(0, 100, 60, 90)))); s.parts[v1]!.tracks[StyleTrack.acc1.rawValue].notes = []
+        let o = try written(s)
+        XCTAssertEqual(try KorgStyleTree(raw(o.out.bank, 2)).head.body.suffix(2), [0, 1]); XCTAssertEqual(o.style.parts.count, 1)
+    }
+
+    /// The end of a bend or a pedal can lie past the new end of a section. It would sound on into whatever plays next.
+    func testAShorterSectionLetsGoOfBendAndPedal() throws {
+        let acc1 = StyleTrack.acc1.rawValue
+        func left(_ events: [(Int, [UInt8])]) throws -> [[Int]] {
+            let d = small(Bank.phrase(2, 3072, Bank.note(0, 100, 60, 90) + events), long: 3072)
+            var s = try open(d); s.parts[v1]!.bars = 1
+            return try written(s).style.parts[v1]!.tracks[acc1].controls.map { if case let .channel(st, a, b) = $0.kind { return [$0.tick, Int(st >> 4), Int(a), Int(b)] }; return [] }
+        }
+        let bend: [(Int, [UInt8])] = [(200, [6, 127, 0xFF]), (2000, [6, 10, 0xD0]), (2100, [6, 0, 0xC0])], pedal: [(Int, [UInt8])] = [(1535, [3, 64, 0xFF]), (1600, [3, 64, 0x80])]
+        XCTAssertEqual(try left(bend), [[200, 14, 127, 127], [1535, 14, 0, 64]])
+        XCTAssertEqual(try left(pedal), [[1535, 11, 64, 127], [1535, 11, 64, 0]])
+        // One that ends in time, and one that the original never ends, stay as they are.
+        XCTAssertEqual(try left([(200, [6, 127, 0xFF]), (300, [6, 0, 0xC0]), (2000, [6, 5, 0xC0])]), [[200, 14, 127, 127], [300, 14, 0, 64]])
+        XCTAssertEqual(try left([(200, [3, 64, 0xFF])]), [[200, 11, 64, 127]])
+    }
+
+    /// The mixer offers a key and chord on every melodic track, but a drum pattern has no place for one.
+    func testSaysWhenADrumPatternTakesNoKeyAndChord() throws {
+        let acc1 = StyleTrack.acc1.rawValue, d = small(Bank.phrase(0, 1536, Bank.note(0, 100, 36, 90)), kind: 0)
+        var s = try open(d); XCTAssertNil(s.parts[v1]!.tracks[acc1].source)
+        s.parts[v1]!.tracks[acc1].source = SourceChord(root: 2, type: "Maj7")
+        let said = ["The key and chord chosen here is not saved on Variation 1, chord variation 1, Acc 1. The bank has a drum pattern there, which has no key and chord, so the keyboard does not transpose it."]
+        XCTAssertEqual(try written(s).out.notes, said); XCTAssertEqual(try written(s).out.changed, [])
+        s.parts[v1]!.tracks[acc1].notes[0].velocity = 50
+        XCTAssertEqual(try written(s).out.notes, said)
+        s.parts[v1]!.tracks[acc1].source = nil
+        XCTAssertEqual(try written(s).out.notes, [])
+    }
+
+    /// Notes that look alike can still end differently, and an edited note keeps the end it had.
+    func testAnEditKeepsHowEveryNoteEnds() throws {
+        let acc1 = StyleTrack.acc1.rawValue
+        // Two of 40 ticks that are released differently, one without length and one of a single tick, and one that is edited.
+        let ph: [(Int, [UInt8])] = [(0, [1, 60, 0x80 | 70]), (40, [0, 60, 0x80 | 11]), (100, [1, 60, 0x80 | 70]), (140, [0, 60, 0x80 | 22]), (200, [1, 61, 0x80 | 70]), (200, [0, 61, 0x80 | 33]),
+                                    (300, [1, 61, 0x80 | 70]), (301, [0, 61, 0x80 | 44]), (400, [1, 65, 0x80 | 70]), (440, [0, 65, 0x80 | 55])]
+        func ends(_ change: (inout [StyleNote]) -> Void) throws -> [[Int]] {
+            var s = try open(small(Bank.phrase(2, 1536, ph))); change(&s.parts[v1]!.tracks[acc1].notes)
+            var budget = KorgSet.Budget(unpacked: 0, events: 1000)
+            return try KorgSet.events(KorgStyleTree(raw(written(s).out.bank, 2)).phrases[0].body, &budget).events.filter { $0.kind == 0 }.map { [$0.tick, $0.a, $0.b] }
+        }
+        let rest = [[40, 60, 11], [140, 60, 22], [200, 61, 33], [301, 61, 44]]
+        XCTAssertEqual(try ends { $0[4].velocity = 99 }, rest + [[440, 65, 55]])
+        XCTAssertEqual(try ends { $0[4].length = 20 }, rest + [[420, 65, 55]])
+        XCTAssertEqual(try ends { $0[4].key = 66 }, rest + [[440, 66, 55]])
+        XCTAssertEqual(try ends { $0[4].tick = 500 }, rest + [[540, 65, 55]])
+        XCTAssertEqual(try ends { $0[2].length = 5 }, [rest[0], rest[1], [205, 61, 33], rest[3], [440, 65, 55]], "no longer without length")
+        XCTAssertEqual(try ends { $0.append(StyleNote(tick: 600, length: 30, key: 70, velocity: 70)) }, rest + [[440, 65, 55], [630, 70, 64]])
     }
 
     func testDeletingASection() throws {
@@ -778,7 +859,12 @@ final class KorgStyleWriterTests: XCTestCase {
                     edits += 1
                     // Only the phrase, the list that names it and, for a new sound, one block of the section may differ.
                     let (a, z) = (try KorgStyleTree(bytes), try KorgStyleTree(raw(o.bank, 2)))
-                    if round < 6 { XCTAssertEqual(a.head.body, z.head.body, label) }
+                    // The header changes only where a section got its first note or lost its last one.
+                    let now = try KorgSet.readStyles(o.bank)[0].style, place = try XCTUnwrap(touched.first), bit = try XCTUnwrap(KorgSet.elements.firstIndex(of: place)), at = Int(a.head.body[0]) + 4 + (bit > 7 ? 0 : 1)
+                    func plays(_ s: Style) -> Bool { s.parts.contains { p, v in p.element == place.element && p.number == place.number && v.tracks.contains { !$0.notes.isEmpty } } }
+                    var head = a.head.body
+                    if a.version == 5, plays(s) != plays(now) { head[at] ^= 1 << UInt8(bit & 7); XCTAssertEqual(head[at] >> UInt8(bit & 7) & 1 == 1, plays(now), label) }
+                    XCTAssertEqual(head, z.head.body, label)
                     for (g, h) in zip(a.elements, z.elements) {
                         if round > 2, touched.contains(g.id) { continue }
                         XCTAssertEqual(g.blocks[0].body, h.blocks[0].body, label)
@@ -820,9 +906,9 @@ private struct Seeded: RandomNumberGenerator {
 
 private extension Array where Element == UInt8 {
     /// Changes the lists of sections with music in the header of `Bank.modern`.
-    func replacing(present: Int, with v: Int) -> [UInt8] {
+    func replacing(present: Int, with v: Int, onlyFirst: Bool = false) -> [UInt8] {
         var out = self
-        for i in 0..<48 where Int(out[i]) << 8 | Int(out[i + 1]) == present { out[i] = UInt8(v >> 8); out[i + 1] = UInt8(v & 255) }
+        for i in 0..<48 where Int(out[i]) << 8 | Int(out[i + 1]) == present { out[i] = UInt8(v >> 8); out[i + 1] = UInt8(v & 255); if onlyFirst { break } }
         return out
     }
 }

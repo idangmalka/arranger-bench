@@ -139,20 +139,23 @@ public struct ChordVariation: Equatable, Sendable, Codable {
     public mutating func clip(_ ppq: Int) {
         let end = length(ppq)
         for t in tracks.indices {
-            var pedal = false, bent = false, release: [MIDIEvent] = [], sawPedal = false, sawBend = false
-            for e in tracks[t].controls {
-                guard case let .channel(st, a, b) = e.kind else { continue }
-                if st & 0xF0 == 0xB0, a == 64 {
-                    if e.tick < end { pedal = b >= 64 } else if pedal, !sawPedal { sawPedal = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 64, d2: 0))) }
-                } else if st & 0xF0 == 0xE0 {
-                    if e.tick < end { bent = !(a == 0 && b == 64) } else if bent, !sawBend { sawBend = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 0, d2: 64))) }
-                }
-            }
             tracks[t].notes.removeAll { $0.tick >= end }
             for n in tracks[t].notes.indices { tracks[t].notes[n].length = min(tracks[t].notes[n].length, end - tracks[t].notes[n].tick) }
-            tracks[t].controls.removeAll { $0.tick >= end }
-            tracks[t].controls += release
+            tracks[t].controls = Self.clip(tracks[t].controls, end)
         }
+    }
+
+    static func clip(_ controls: [MIDIEvent], _ end: Int) -> [MIDIEvent] {
+        var pedal = false, bent = false, release: [MIDIEvent] = [], sawPedal = false, sawBend = false
+        for e in controls {
+            guard case let .channel(st, a, b) = e.kind else { continue }
+            if st & 0xF0 == 0xB0, a == 64 {
+                if e.tick < end { pedal = b >= 64 } else if pedal, !sawPedal { sawPedal = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 64, d2: 0))) }
+            } else if st & 0xF0 == 0xE0 {
+                if e.tick < end { bent = !(a == 0 && b == 64) } else if bent, !sawBend { sawBend = true; release.append(MIDIEvent(max(0, end - 1), .channel(status: st, d1: 0, d2: 64))) }
+            }
+        }
+        return controls.filter { $0.tick < end } + release
     }
 }
 

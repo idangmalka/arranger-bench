@@ -436,7 +436,7 @@ public enum KorgStyleWriter {
         var expected: [PartID: ChordVariation] = [:]
         /// Where a shorter length took away tempo changes.
         var cutTempo = Set<PartID>()
-        private var late = 0, volumes = false, keptSource = Set<String>(), keptSound = Set<String>(), leftOut = Set<String>(), strummed: [String] = [], uncopied: [String] = [], partly: [String] = [], replaced: [String] = [], recorded: [String] = []
+        private var late = 0, volumes = false, keptSource = Set<String>(), unkeyed: [String] = [], keptSound = Set<String>(), leftOut = Set<String>(), strummed: [String] = [], uncopied: [String] = [], partly: [String] = [], replaced: [String] = [], recorded: [String] = []
 
         init(tree: KorgStyleTree, old: Style, new: Style, out: Output) {
             self.tree = tree; self.old = old; self.new = new; self.out = out
@@ -484,6 +484,7 @@ public enum KorgStyleWriter {
             if late > 0 { out.notes.append("\(late) note\(late == 1 ? "" : "s") past the last bar \(late == 1 ? "is" : "are") left out. Add bars to keep \(late == 1 ? "it" : "them").") }
             if volumes { out.notes.append("Mixer volumes are not saved, because their place in the bank is not known. Set them on the keyboard.") }
             if !keptSource.isEmpty { out.notes.append("The original key and chord stays on \(keptSource.sorted().joined(separator: ", ")), because the bank needs one.") }
+            if !unkeyed.isEmpty { out.notes.append("The key and chord chosen here is not saved on \(unkeyed.joined(separator: "; ")). The bank has a drum pattern there, which has no key and chord, so the keyboard does not transpose it.") }
             if !keptSound.isEmpty { out.notes.append("The original sound or expression stays on \(keptSound.sorted().joined(separator: ", ")), where a number is missing here.") }
             if !strummed.isEmpty { out.notes.append("Guitar Mode tracks keep their original strumming: \(strummed.joined(separator: "; ")). The strum heard here is only a rough guess, so check on the keyboard that it fits what you changed around it.") }
             if !uncopied.isEmpty { out.notes.append("The guitar is missing on \(uncopied.joined(separator: "; ")). This app can't put Guitar Mode commands where the original bank has none.\(byHand)") }
@@ -495,7 +496,7 @@ public enum KorgStyleWriter {
 
         private mutating func element(_ e: Int) {
             let id = tree.elements[e].id, at = tree.elements[e].blocks[0].tag >> 16 & 255 == 0 ? 2 : 1, sig = Int(tree.elements[e].blocks[0].body[at])
-            let parts = tree.elements[e].numbers.map { PartID(id.element, id.number, $0) }, wasEmpty = !parts.contains { old.parts[$0] != nil }
+            let parts = tree.elements[e].numbers.map { PartID(id.element, id.number, $0) }
             // A section made here and never filled is not in the bank, and need not be.
             let live = parts.indices.filter { new.parts[parts[$0]] != nil && (old.parts[parts[$0]] != nil || !new.parts[parts[$0]]!.isEmpty) }
 
@@ -513,16 +514,23 @@ public enum KorgStyleWriter {
             for i in parts.indices {
                 if live.contains(i) { variation(e, i, parts[i]) } else if old.parts[parts[i]] != nil { delete(e, i, parts[i], others: live) }
             }
-            if wasEmpty, !live.isEmpty { fill(e) }
+            func plays(_ s: [PartID: ChordVariation]) -> Bool { parts.contains { s[$0]?.tracks.contains { !$0.notes.isEmpty } == true } }
+            if plays(old.parts) != plays(expected) { list(e, plays(expected)) }
             sounds(e, live.map { parts[$0] }, id)
         }
 
-        /// Marks a section that had no patterns as one that has. Newer styles list them twice.
-        private mutating func fill(_ e: Int) {
-            guard let bit = KorgSet.elements.firstIndex(of: tree.elements[e].id), let n = tree.head.body.first.map({ Int($0) + 4 }), tree.head.body.count == n + 15 else {
-                out.problems.append("\(tree.elements[e].id.title) can't be added to this style, because its list of sections is of an unknown kind."); return
+        /// Newer styles store all sections and list those that play notes. Empty patterns do not count. Older ones list the sections
+        /// they store, so there the list stays. A second list, at the end, names every stored section, with notes or not.
+        private mutating func list(_ e: Int, _ plays: Bool) {
+            guard tree.version >= 5, let bit = KorgSet.elements.firstIndex(of: tree.elements[e].id), let n = tree.head.body.first.map({ Int($0) + 4 }) else { return }
+            let at = n + (bit > 7 ? 0 : 1), mask = UInt8(1) << UInt8(bit & 7)
+            guard (tree.head.body[at] & mask != 0) != plays else { return }
+            guard tree.head.body.count == n + 15 else {
+                if plays { out.problems.append("\(tree.elements[e].id.title) can't be added to this style, because its list of sections is of an unknown kind.") }
+                return
             }
-            for p in [n, tree.head.body.count - 2] { tree.head.body[p + (bit > 7 ? 0 : 1)] |= 1 << UInt8(bit & 7) }
+            tree.head.body[at] ^= mask
+            if plays { tree.head.body[at + 13] |= mask }
         }
 
         private mutating func delete(_ e: Int, _ i: Int, _ part: PartID, others: [Int]) {
@@ -555,8 +563,11 @@ public enum KorgStyleWriter {
                 if d.volume != o.volume { volumes = true }
                 late += d.notes.count { $0.tick >= length }
                 d.notes.removeAll { $0.tick >= length }
+                let whole = d.controls
                 d.controls.removeAll { $0.tick >= length }
                 if !sameMusic(d, o) || isResized {
+                    // A bend or pedal that is let go only after the new end is let go there.
+                    d.controls = ChordVariation.clip(whole, length)
                     // What the track had already can stay, whatever it is.
                     let had = Set(o.controls.compactMap { e -> UInt8? in if case let .channel(st, c, _) = e.kind, st & 0xF0 == 0xB0 { return c }; return nil }).union(controllers)
                     let kept = d.controls.filter { if case let .channel(st, c, _) = $0.kind { return st & 0xF0 == 0xB0 ? had.contains(c) : [0xD0, 0xE0].contains(st & 0xF0) }; return false }
@@ -596,10 +607,14 @@ public enum KorgStyleWriter {
                     // Patterns of one track may differ in key and chord. Then the reader's choice stands until something is changed.
                     want.tracks[t.rawValue].source = o.source
                     if !t.isDrums, isNew || d.source != nil && d.source != o.source, let c = chord, Int(c[0]) < KorgSet.chordTypes.count, c[1] < 12 { want.tracks[t.rawValue].source = SourceChord(root: Int(c[1]), type: KorgSet.chordTypes[Int(c[0])]) }
-                } else if !isGuitar { chord = nil; want.tracks[t.rawValue].source = nil }
+                } else if !isGuitar {
+                    if d.source != nil, d.source != o.source, !d.notes.isEmpty { unkeyed.append(place) }
+                    chord = nil; want.tracks[t.rawValue].source = nil
+                }
 
                 if isNew {
-                    let p = tree.add((strum.map { tree.phrases[$0.phrase].tag } ?? ((kind + 2) << 24 | 8), Self.phrase(d, length, ends(mine), order(a, n)) + (chord ?? [])))
+                    let was = played(a, n)
+                    let p = tree.add((strum.map { tree.phrases[$0.phrase].tag } ?? ((kind + 2) << 24 | 8), Self.phrase(d, length, was.ends, was.order) + (chord ?? [])))
                     let first = slots.firstIndex { $0.slot.track == n } ?? slots.firstIndex { $0.slot.track > n } ?? slots.count
                     slots.removeAll { $0.slot.track == n }
                     slots.insert((.init(kind: kind, track: n, phrase: p), nil), at: first)
@@ -638,40 +653,32 @@ public enum KorgStyleWriter {
             tree.elements.lazy.flatMap(\.variations).flatMap(\.slots).first { $0.track == track && $0.kind != 3 }?.kind ?? (track < 2 ? 0 : track == 2 ? 1 : 2)
         }
 
-        /// How the notes of these phrases ended: the strength of the release, and whether a note had no length at all.
-        private func ends(_ slots: [KorgStyleTree.Slot]) -> [[Int]: (release: Int, isPoint: Bool)] {
-            var out: [[Int]: (release: Int, isPoint: Bool)] = [:], budget = KorgSet.Budget(unpacked: 0, events: KorgSet.maxEvents)
-            for s in slots {
-                var open: [Int: [KorgSet.Event]] = [:]
-                for ev in (try? KorgSet.events(tree.phrases[s.phrase].body, &budget))?.events ?? [] {
-                    let noise = ev.kind >= 12 ? 1 : 0, k = ev.a << 1 | noise
-                    if ev.kind == 1 || ev.kind == 13 { open[k, default: []].append(ev) } else if ev.kind == 0 || ev.kind == 12, open[k]?.isEmpty == false {
-                        let on = open[k]!.removeFirst()
-                        out[[k, max(1, ev.tick - on.tick), max(1, on.b)]] = (ev.b, ev.tick == on.tick)
-                    }
-                }
-            }
-            return out
-        }
+        /// How a note of the original ended: the strength of the release, and whether it had no length at all.
+        private struct End { var tick: Int, key: Int, length: Int, velocity: Int, release: UInt8, isPoint: Bool }
 
-        /// What a track plays at each tick, in the order of the file: its place in the usual order, then what it is.
-        private func order(_ a: KorgStyleTree.Arrangement, _ track: Int) -> [Int: [[Int]]] {
-            var out: [Int: [[Int]]] = [:], playing: [Int: Int] = [:], budget = KorgSet.Budget(unpacked: 0, events: KorgSet.maxEvents)
+        /// What a track plays, looped phrases too. `ends` has its notes, and `order` what is at each tick, in the order of the file: its
+        /// place in the usual order, then what it is.
+        private func played(_ a: KorgStyleTree.Arrangement, _ track: Int) -> (ends: [End], order: [Int: [[Int]]]) {
+            var ends: [End] = [], out: [Int: [[Int]]] = [:], playing: [Int: Int] = [:], budget = KorgSet.Budget(unpacked: 0, events: KorgSet.maxEvents)
             func place(_ i: Int, _ from: Int, _ to: Int) {
                 guard a.slots[i].track == track, let p = try? KorgSet.events(tree.phrases[a.slots[i].phrase].body, &budget), p.length > 0, to > from else { return }
-                var open: [Int: [Int]] = [:], list: [(tick: Int, what: [Int])] = []
+                var open: [Int: [KorgSet.Event]] = [:], list: [(tick: Int, what: [Int])] = [], mine: [End] = []
                 for ev in p.events {
                     let k = ev.a << 1 | (ev.kind >= 12 ? 1 : 0)
                     switch ev.kind {
-                    case 1, 13: open[k, default: []].append(ev.tick); list.append((ev.tick, [2, k, max(1, ev.b)]))
-                    case 0, 12: if open[k]?.isEmpty == false { list.append((ev.tick, [open[k]!.removeFirst() == ev.tick ? 3 : 0, k])) }
+                    case 1, 13: open[k, default: []].append(ev); list.append((ev.tick, [2, k, max(1, ev.b)]))
+                    case 0, 12:
+                        guard open[k]?.isEmpty == false, let on = open[k]?.removeFirst() else { continue }
+                        list.append((ev.tick, [on.tick == ev.tick ? 3 : 0, k]))
+                        mine.append(End(tick: on.tick, key: k, length: max(1, ev.tick - on.tick), velocity: max(1, on.b), release: UInt8(ev.b), isPoint: ev.tick == on.tick))
                     case 3, 5, 6: list.append((ev.tick, [1, ev.kind, ev.a, ev.b]))
                     default: break
                     }
                 }
                 for start in stride(from: from, to: to, by: p.length) {
-                    guard (try? budget.spend(list.count + 1)) != nil else { return }
+                    guard (try? budget.spend(list.count + mine.count + 1)) != nil else { return }
                     for x in list where start + x.tick <= to { out[start + x.tick, default: []].append(x.what) }
+                    for var x in mine where start + x.tick < to { x.tick += start; ends.append(x) }
                 }
             }
             for ev in a.events where ev.meta[0] == 3 || ev.meta[0] == 4 {
@@ -681,12 +688,31 @@ public enum KorgStyleWriter {
             }
             for (i, from) in playing.sorted(by: { $0.key < $1.key }) { place(i, from, a.length) }
             // Hundreds of events at one tick are not music, and would take long to search.
-            return out.filter { $0.value.count < 500 }
+            return (ends, out.filter { $0.value.count < 500 })
+        }
+
+        /// The end each note had before. A note nobody touched is found by all it is, then an edited one by what it kept.
+        private static func ends(_ notes: [StyleNote], _ was: [End], _ length: Int) -> [End?] {
+            func key(_ n: StyleNote) -> Int { n.key << 1 | (n.isNoise ? 1 : 0) }
+            let mine = notes.map { [$0.tick, key($0), $0.length, $0.velocity] }
+            // A shorter section, and the last tick, have cut the notes here in the same way.
+            let all = was.map { [$0.tick, $0.key, max(1, min($0.tick + $0.length, length - 1) - $0.tick), $0.velocity] }
+            var out = [End?](repeating: nil, count: notes.count), free = Array(was.indices), left = Array(notes.indices)
+            for same in [[0, 1, 2, 3], [0, 1], [0, 2, 3], [1, 2, 3]] {
+                var pool = Dictionary(grouping: free.reversed()) { i in same.map { all[i][$0] } }, taken = Set<Int>()
+                for n in left { if let i = pool[same.map { mine[n][$0] }]?.popLast() { out[n] = was[i]; taken.insert(i) } }
+                free.removeAll(where: taken.contains); left.removeAll { out[$0] != nil }
+            }
+            // A copy of a note ends like it, but has the length that was asked for.
+            let like = Dictionary(zip(all, was).map { (Array($0[1...]), $1) }, uniquingKeysWith: { a, _ in a })
+            for n in left { out[n] = like[Array(mine[n][1...])]; out[n]?.isPoint = false }
+            for n in notes.indices where notes[n].length > 1 { out[n]?.isPoint = false }
+            return out
         }
 
         /// Events that were there before keep their order within a tick. New ones follow the usual one: ends, then controllers, then
         /// beginnings, then the ends of notes without length.
-        private static func phrase(_ d: TrackData, _ length: Int, _ ends: [[Int]: (release: Int, isPoint: Bool)], _ was: [Int: [[Int]]]) -> [UInt8] {
+        private static func phrase(_ d: TrackData, _ length: Int, _ ends: [End], _ was: [Int: [[Int]]]) -> [UInt8] {
             var all: [(tick: Int, place: Int, order: Int, bytes: [UInt8])] = [], busy: [Int: Int] = [:], left = was, last: [Int: Int] = [:]
             /// Odd at the place of an old event, even between two of them, and never before `floor`.
             func place(_ tick: Int, _ what: [Int], _ floor: Int = 0) -> Int {
@@ -703,9 +729,8 @@ public enum KorgStyleWriter {
             }
             // Of notes that begin together on one key, the first in the file ends first. So the places go to them by length. The old
             // order had that already, and an edited note joins it.
-            var starts = d.notes.sorted { ($0.tick, $0.key, $0.isNoise ? 1 : 0, $0.length) < ($1.tick, $1.key, $1.isNoise ? 1 : 0, $1.length) }.map { n in
-                (note: n, velocity: clamp(n.velocity, 1, 127), end: ends[[n.key << 1 | (n.isNoise ? 1 : 0), n.length, n.velocity]], on: 0)
-            }
+            let notes = d.notes.sorted { ($0.tick, $0.key, $0.isNoise ? 1 : 0, $0.length) < ($1.tick, $1.key, $1.isNoise ? 1 : 0, $1.length) }
+            var starts = zip(notes, Self.ends(notes, ends, length)).map { (note: $0, velocity: clamp($0.velocity, 1, 127), end: $1, on: 0) }
             for i in starts.indices { let n = starts[i].note; starts[i].on = place(n.tick, [2, n.key << 1 | (n.isNoise ? 1 : 0), starts[i].velocity]) }
             var first = 0
             while first < starts.count {
@@ -725,7 +750,7 @@ public enum KorgStyleWriter {
                 busy[k] = max(busy[k, default: 0], isPoint ? n.tick : n.tick + n.length)
                 let order = isPoint ? 3 : 0, off = isPoint ? n.tick : n.tick + n.length
                 all.append((n.tick, on, 2, [n.isNoise ? 13 : 1, UInt8(n.key), UInt8(velocity) | 128]))
-                all.append((off, place(off, [order, k], isPoint ? on : 0), order, [n.isNoise ? 12 : 0, UInt8(n.key), UInt8(end?.release ?? (n.isNoise ? 0 : 64)) | 128]))
+                all.append((off, place(off, [order, k], isPoint ? on : 0), order, [n.isNoise ? 12 : 0, UInt8(n.key), (end?.release ?? (n.isNoise ? 0 : 64)) | 128]))
             }
             return KorgStyleTree.stream(length, all.enumerated().sorted { ($0.element.tick, $0.element.place, $0.element.order, $0.offset) < ($1.element.tick, $1.element.place, $1.element.order, $1.offset) }.map { ($0.element.tick, $0.element.bytes) })
         }
