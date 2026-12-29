@@ -317,7 +317,7 @@ struct ExportSheet: View {
             Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
         } else {
             let done = try? plan?.get(), list = kind == .style ? model.checks : [], sections = kind == .style ? model.style.exportedSections : []
-            let checks = checks, opened = kind == .style ? model.style.fileNotes ?? [] : [], byHand = list.filter { $0.kind.group == .byHand && $0.kind != .sounds }
+            let checks = checks, opened = kind == .style ? model.style.fileNotes ?? [] : [], byHand = list.filter { $0.kind.group == .byHand && $0.kind != .sounds && $0.kind != .own }
             // Sounds that are missing and what the export leaves out are more than a setting.
             let differs = list.filter { $0.kind == .sounds || $0.kind.group == .lost && $0.kind != .neverChosen }
             let facts = (done?.info ?? []) + list.filter { $0.kind == .neverChosen }.map { "\($0.title). \($0.advice)" } + opened.filter { Self.canWait($0, beside: checks) }

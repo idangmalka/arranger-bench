@@ -56,7 +56,7 @@ struct EventList: View {
     }
 
     private func name(_ k: Int) -> String {
-        let extra = model.track.isDrums || data.isDrumPattern ? GM.drums[k] : data.isGuitar ? GuitarMode.name(k) : nil
+        let extra = model.showsDrums ? model.drumName(k) : data.isDrumPattern ? GM.drums[k] : data.isGuitar ? GuitarMode.name(k) : nil
         return extra.map { "\(noteName(k)), \($0)" } ?? noteName(k)
     }
 

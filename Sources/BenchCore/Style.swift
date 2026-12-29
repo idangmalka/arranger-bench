@@ -77,6 +77,8 @@ public struct TrackData: Equatable, Sendable, Codable {
     public var bankMSB: Int?
     public var bankLSB: Int?
     public var program: Int?
+    /// A sound of the person's own, which plays here in place of the one the numbers name. The numbers are what a Korg file gets.
+    public var own: OwnSound?
     public var expression: Int?
     /// Mixer volume. Korg drops it from MIDI imports, so it is listed in the keyboard notes and used for listening.
     public var volume: Int?
@@ -679,7 +681,8 @@ public extension Style {
         let cut = parts.keys.sorted().filter { p in let end = parts[p]!.length(ppq); return parts[p]!.tracks.contains { $0.notes.contains { $0.tick >= end } } }
         if !cut.isEmpty { out.append("Notes past the last bar are left out of \(PartID.list(cut)). Add bars there to keep them.") }
         if let g = guitarNote(used) { out.append(g) }
-        let silent = used.flatMap { p in StyleTrack.allCases.filter { !parts[p]!.tracks[$0.rawValue].notes.isEmpty && parts[p]!.tracks[$0.rawValue].program == nil }.map(\.title) }
+        out += ownSoundNotes()
+        let silent = used.flatMap { p in StyleTrack.allCases.filter { !parts[p]!.tracks[$0.rawValue].notes.isEmpty && parts[p]!.tracks[$0.rawValue].program == nil && parts[p]!.tracks[$0.rawValue].own == nil }.map(\.title) }
         if !silent.isEmpty { out.append("No sound is chosen for \(Set(silent).sorted().joined(separator: ", ")) in at least one section.") }
         return out
     }
@@ -727,7 +730,7 @@ public extension Style {
                 var line = "  " + t.title.padding(toLength: 7, withPad: " ", startingAt: 0)
                 line += d.program.map { "sound \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\($0)" } ?? "no sound chosen"
                 let sound = soundLabel(t, d, on: model)
-                if sound.origin != .none { line += " (\(sound.title)\(sound.origin == .general ? ", General MIDI" : ""))" }
+                if let o = d.own { line += " until you type another number, in place of your own sound “\(o.name)”" } else if sound.origin != .none { line += " (\(sound.title)\(sound.origin == .general ? ", General MIDI" : ""))" }
                 if let v = d.volume { line += ", volume \(v)" }
                 if let k = d.source { line += ", Key/Chord \(k.name)" }
                 if let k = d.trackType { line += ", Track Type \(k)" }
@@ -798,7 +801,7 @@ public extension Style {
             let src = s.parts[part]!.tracks[t.rawValue].source
             // A noise or a guitar command is picked by its key, so moving it would pick another one.
             let track = s.parts[part]!.tracks[t.rawValue]
-            if track.isDrumPattern { continue }
+            if track.isDrumPattern || track.own?.isKit == true { continue }
             for i in track.notes.indices where track.isHeard(track.notes[i]) {
                 s.parts[part]!.tracks[t.rawValue].notes[i].key = Self.follow(s.parts[part]!.tracks[t.rawValue].notes[i].key, from: src, root: root, type: type)
             }

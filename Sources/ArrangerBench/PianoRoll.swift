@@ -23,7 +23,7 @@ struct PianoRoll: View {
     /// The names of strumming commands are long.
     private var gutter: CGFloat { guitar ? 112 : 74 }
     private var guitar: Bool { model.isGuitarTrack }
-    private func keyName(_ k: Int) -> String { (model.track.isDrums ? GM.drums[k] : guitar ? GuitarMode.name(k) : nil) ?? noteName(k) }
+    private func keyName(_ k: Int) -> String { (model.showsDrums ? model.drumName(k) : guitar ? GuitarMode.name(k) : nil) ?? noteName(k) }
 
     private var cv: ChordVariation { model.cv ?? ChordVariation() }
     private var notes: [StyleNote] { paint ?? stored }
@@ -131,7 +131,7 @@ struct PianoRoll: View {
 
     private var trackMenu: some View {
         Menu("Track") {
-            if model.track.isDrums { Button("Remap Drums…") { remapping = true }.disabled(model.style.keysUsed(by: model.track).isEmpty); Divider() }
+            if model.showsDrums { Button("Remap Drums…") { remapping = true }.disabled(model.style.keysUsed(by: model.track).isEmpty); Divider() }
             if !model.track.isDrums { Button("NTT and Key Range…") { model.styleJob = .track }; Divider() }
             Toggle("Apply to Every Section", isOn: $everywhere)
             if !model.track.isDrums, model.track != .bass {
@@ -181,8 +181,8 @@ struct PianoRoll: View {
     private var labels: some View {
         VStack(spacing: 0) {
             ForEach((0...127).reversed(), id: \.self) { k in
-                let drum = model.track.isDrums ? GM.drums[k] : guitar && (!(96...127).contains(k) || k == 96) ? GuitarMode.name(k) : nil
-                Text(drum ?? (k % 12 == 0 || model.track.isDrums ? noteName(k) : ""))
+                let drum = model.showsDrums ? model.drumName(k) : guitar && (!(96...127).contains(k) || k == 96) ? GuitarMode.name(k) : nil
+                Text(drum ?? (k % 12 == 0 || model.showsDrums ? noteName(k) : ""))
                     .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.8).padding(.trailing, 5)
                     .frame(width: gutter, height: rowH, alignment: .trailing)
                     .background(model.heldKeys.contains(k) ? Color.accentColor.opacity(0.6) : [1, 3, 6, 8, 10].contains(k % 12) ? Color.secondary.opacity(0.18) : .clear)
@@ -420,14 +420,15 @@ struct DrumRemapSheet: View {
     let track: StyleTrack
     @State private var map: [Int: Int]
     init(track: StyleTrack, map: [Int: Int] = [:]) { self.track = track; _map = State(initialValue: map) }
-    static func names(_ keys: [Int]) -> String { keys.map { k in GM.drums[k].map { "\($0) (\(noteName(k)))" } ?? noteName(k) }.joined(separator: ", ") }
-    private func name(_ k: Int) -> String { GM.drums[k] ?? "no standard name" }
+    static func names(_ keys: [Int], _ name: (Int) -> String? = { GM.drums[$0] }) -> String { keys.map { k in name(k).map { "\($0) (\(noteName(k)))" } ?? noteName(k) }.joined(separator: ", ") }
+    private var isOwn: Bool { model.cv?.tracks[track.rawValue].own != nil }
+    private func name(_ k: Int) -> String { model.drumName(k) ?? (isOwn ? "no sample" : "no standard name") }
 
     var body: some View {
         let used = model.style.keysUsed(by: track), changed = map.filter { $0.key != $0.value }, merged = model.style.keysMerged(on: track, map)
         VStack(alignment: .leading, spacing: 12) {
             Text("Remap Drums").font(.title2.bold())
-            Text("Moves the notes of the \(track.title) track to other keys, in every section and chord variation. The names are those of a General MIDI kit; your keyboard's kit may differ.")
+            Text("Moves the notes of the \(track.title) track to other keys, in every section and chord variation. \(isOwn ? "The names are those of the samples in your own sound." : "The names are those of a General MIDI kit; your keyboard's kit may differ.")")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
@@ -441,11 +442,11 @@ struct DrumRemapSheet: View {
                             ValueField(label: "New key for \(noteName(u.key))", value: to, range: 0...127, isKey: true, step: { map[u.key] = min(127, max(0, (map[u.key] ?? u.key) + $0)) }) { map[u.key] = $0 }
                             Text(name(to)).lineLimit(1).fontWeight(to == u.key ? .regular : .semibold).frame(width: 110, alignment: .leading)
                             Button { model.stylePlayer.audition(to, track: track, program: model.cv?.tracks[track.rawValue].program) } label: { Image(systemName: "speaker.wave.2") }
-                                .buttonStyle(.borderless).help("Hear the new key on the Mac's kit").accessibilityLabel("Hear \(noteName(to))").disabled(model.playing)
+                                .buttonStyle(.borderless).help("" + (isOwn ? "Hear the new key" : "Hear the new key on the Mac's kit") + "").accessibilityLabel("Hear \(noteName(to))").disabled(model.playing)
                         }
                         if let others = merged[u.key] {
                             GridRow {
-                                HStack(spacing: 5) { WarningMark(); Text("Also used by \(Self.names(others)). Hits at the same time will double.") }
+                                HStack(spacing: 5) { WarningMark(); Text("Also used by \(Self.names(others, model.drumName)). Hits at the same time will double.") }
                                     .font(.caption).fixedSize(horizontal: false, vertical: true).gridCellColumns(6)
                             }
                         }

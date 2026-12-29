@@ -71,6 +71,10 @@ public struct Multisample: Equatable, Sendable, Codable {
     public static let unnamed = "New Multisample"
     public var name: String
     public var zones: [Zone]
+    /// Which sound this is, wherever a style or My Sounds holds it. Given with the first samples, and gone with the last.
+    public var soundID: UUID?
+    /// Another one after every edit.
+    public var soundVersion: UUID?
     public init(name: String, zones: [Zone] = []) { self.name = name; self.zones = zones }
 }
 

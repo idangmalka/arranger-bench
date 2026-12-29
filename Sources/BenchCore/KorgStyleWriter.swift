@@ -320,6 +320,7 @@ public enum KorgStyleWriter {
         }
         out.name = name
         if edit.tree.usesUserSounds { out.notes.append("Some tracks play sounds that were loaded from the original set. Those sounds are not in this folder. They must be in the same places on the keyboard, or other sounds are heard.") }
+        out.notes += style.ownSoundNotes()
         guard out.problems.isEmpty else { return out }
 
         // Read it again with the same reader that opened it. What it finds must be what was asked for.

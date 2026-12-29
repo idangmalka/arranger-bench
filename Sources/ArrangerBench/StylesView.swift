@@ -32,6 +32,12 @@ struct StylesView: View {
     /// What the preview plays with, and the same in full.
     static func heardWith(_ model: AppModel) -> (text: String, help: String) {
         let from = model.fromSet, n = model.setTracks.count, all = model.cv?.tracks.count { !$0.notes.isEmpty } ?? 0, mac = "Plays with the Mac's built-in sounds"
+        let heard = model.ownTracks, mine = model.cv?.tracks.enumerated().count { heard[$0.offset] != nil && !$0.element.notes.isEmpty } ?? 0
+        if model.isPreparingSound { return ("Preparing your sound…", "Your own sound is being prepared. Until then the Mac's sound plays.") }
+        if mine > 0 {
+            let rest = all - mine - n
+            return ("\(mine) of \(all) tracks with your own sounds", "\(mine) of \(all) tracks play your own sounds." + (n > 0 ? " \(n) play with recordings from the set, roughly." : "") + (rest > 0 ? " The others play with the Mac's built-in sounds." : ""))
+        }
         guard model.playsSet, model.setSounds != nil else { return (mac, mac + ".") }
         if let t = from.trouble { return ("The set's recordings could not be read", "The set's recordings could not be read, so the Mac's sounds play instead. \(t)") }
         let unread = from.unread.tracks.count, why = "saved in a format that this app cannot read yet, or damaged. The Mac's sounds play instead."
@@ -313,7 +319,18 @@ struct MixerView: View {
 
     private func soundMenu(_ t: StyleTrack, _ d: TrackData) -> some View {
         let sound = model.style.soundLabel(t, d, on: model.keyboard)
-        return Menu(sound.title) {
+        return Menu {
+            Menu("My Sounds") {
+                let all = model.soundChoices
+                if all.isEmpty { Text("Nothing here yet. Import samples first.") }
+                ForEach(all, id: \.id) { c in Button { model.useSound(c.id, on: t) } label: { if c.id == d.own?.id { Label(c.name, systemImage: "checkmark") } else { Text(c.name) } } }
+            }
+            Button("Import Samples…") { model.importSounds(for: t) }
+            if let o = d.own {
+                Button("Show “\(o.name)” in Samples") { model.openSound(o.id, ofStyle: true) }
+                Button("Stop Using “\(o.name)”") { model.stopUsingSound(on: t) }
+            }
+            Divider()
             if t.isDrums {
                 ForEach(GM.kits, id: \.0) { k in Button(k.1) { set(t, 120, k.0) } }
             } else {
@@ -327,16 +344,16 @@ struct MixerView: View {
             Button("Use This Sound in Every Section") {
                 model.editStyle("Set Sound Everywhere") { s in
                     guard let d = s.parts[model.part]?.tracks[t.rawValue] else { return }
-                    for p in s.parts.keys { s.parts[p]!.tracks[t.rawValue].bankMSB = d.bankMSB; s.parts[p]!.tracks[t.rawValue].bankLSB = d.bankLSB; s.parts[p]!.tracks[t.rawValue].program = d.program }
+                    for p in s.parts.keys where !(d.own?.isKit == true && s.parts[p]!.tracks[t.rawValue].isGuitar) { s.parts[p]!.tracks[t.rawValue].takeSound(from: d) }
                 }
             }
-        }
-        .help([sound.title, sound.about, sound.hint, "The menu lists General MIDI sounds. For a Korg sound, choose Bank and Program Numbers."].compactMap { $0 }.joined(separator: "\n"))
+        } label: { if d.own != nil { Label(sound.title, systemImage: "waveform").labelStyle(.titleAndIcon) } else { Text(sound.title) } }
+        .help([sound.title, sound.about, sound.hint, "The menu holds your own sounds and those of General MIDI. For a Korg sound, choose Bank and Program Numbers."].compactMap { $0 }.joined(separator: "\n"))
         .popover(isPresented: Binding(get: { model.numbersFor == t }, set: { if !$0, model.numbersFor == t { model.numbersFor = nil } }), arrowEdge: .bottom) { SoundNumbers(track: t).environmentObject(model) }
         .accessibilityLabel("\(t.title) sound").accessibilityValue(sound.title).accessibilityHint(sound.hint ?? "")
     }
     private func set(_ t: StyleTrack, _ msb: Int, _ p: Int) {
-        model.editPart("Choose Sound") { $0.tracks[t.rawValue].bankMSB = msb; $0.tracks[t.rawValue].bankLSB = 0; $0.tracks[t.rawValue].program = p }
+        model.editPart("Choose Sound") { $0.tracks[t.rawValue].bankMSB = msb; $0.tracks[t.rawValue].bankLSB = 0; $0.tracks[t.rawValue].program = p; $0.tracks[t.rawValue].own = nil }
     }
 }
 
@@ -388,7 +405,10 @@ private struct NumberEntry: View {
         EntryField(label: "\(t.title) \(label)", shown: value.map(String.init) ?? "", placeholder: "–") { text in
             let text = text.trimmingCharacters(in: .whitespaces)
             guard text.isEmpty || Int(text) != nil else { return }
-            model.editPart("Change \(label)") { $0.tracks[t.rawValue][keyPath: key] = Int(text).map { min(max($0, 0), 127) } }
+            let v = Int(text).map { min(max($0, 0), 127) }
+            // The number of an own sound is the same wherever the track plays it.
+            guard let o = model.cv?.tracks[t.rawValue].own, [\.bankMSB, \.bankLSB, \.program].contains(key) else { return model.editPart("Change \(label)") { $0.tracks[t.rawValue][keyPath: key] = v } }
+            model.editStyle("Change \(label)") { s in for p in s.parts.keys where s.parts[p]!.tracks[t.rawValue].own?.id == o.id { s.parts[p]!.tracks[t.rawValue][keyPath: key] = v } }
         }.multilineTextAlignment(.trailing)
     }
 }
@@ -406,7 +426,7 @@ struct SoundNumbers: View {
             GridRow { Text("Program"); NumberEntry(label: "Program", value: d.program, track: track, key: \.program).frame(width: 56) }
             VStack(alignment: .leading, spacing: 4) {
                 Text(sound.title).fontWeight(.medium)
-                Text(sound.hint ?? (sound.origin == .list ? "The name comes from Korg's sound list for the \(KorgSounds.listed(for: model.keyboard).rawValue)." : "The numbers are in the sound list of your keyboard's manual.")).font(.caption).foregroundStyle(.secondary)
+                Text(d.own != nil ? "The number your sound has on the keyboard, once you have put it there. It is written for this track in every section that plays the sound." : sound.hint ?? (sound.origin == .list ? "The name comes from Korg's sound list for the \(KorgSounds.listed(for: model.keyboard).rawValue)." : "The numbers are in the sound list of your keyboard's manual.")).font(.caption).foregroundStyle(.secondary)
             }.frame(width: 260, alignment: .leading).fixedSize(horizontal: false, vertical: true).gridCellColumns(2)
         }.padding(14)
     }

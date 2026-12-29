@@ -45,7 +45,7 @@ public final class SamplePlayer: @unchecked Sendable {
                 if !engine.isRunning { try engine.start() }
                 // Names do not affect the sound, so renaming must not reload a large bank.
                 var ms = ms
-                ms.name = "Preview"
+                ms.name = "Preview"; ms.soundID = nil; ms.soundVersion = nil
                 for i in ms.zones.indices { ms.zones[i].name = "S\(i)"; ms.zones[i].detected = nil }
                 if loaded != ms { take(ms) }
                 let key = clamp(key, 0, 127)
@@ -149,6 +149,13 @@ public final class StylePlayer: @unchecked Sendable {
     private final class Voice { let sampler = AVAudioUnitSampler(); var holds: SetSounds.Instrument? }
     /// By track, made when first needed. Only the keys of what a voice holds go to it.
     private var voices: [Int: Voice] = [:]
+    /// The person's own sounds of the section on screen. They play with and without a loop, and are loaded with the first note.
+    private var standing: [Int: SetSounds.Instrument] = [:]
+    private let mix = AVAudioMixerNode()
+    /// Own samples are often as loud as a file can hold, and several tracks together would be cut off.
+    private let limiter = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
+        componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
     private var connected = false
     private var sequencer: AVAudioSequencer?
     /// Every key the running loop can be holding, by channel.
@@ -157,7 +164,10 @@ public final class StylePlayer: @unchecked Sendable {
     private let lock = NSLock()
     private var clock: Clock?
 
-    public init() { engine.attach(synth) }
+    public init() { engine.attach(synth); engine.attach(mix); engine.attach(limiter) }
+
+    /// Tells which own sounds belong to the tracks on screen. Opens no sound device.
+    public func own(_ sounds: [Int: SetSounds.Instrument]) { queue.async { [self] in standing = sounds } }
 
     /// 0..<1 through the loop, or nil when no sound is running. Safe to call from any thread.
     public var progress: Double? {
@@ -165,7 +175,12 @@ public final class StylePlayer: @unchecked Sendable {
     }
 
     private func prepare() throws {
-        if !connected { engine.connect(synth, to: engine.mainMixerNode, format: nil); connected = true }
+        if !connected {
+            engine.connect(synth, to: mix, format: nil); engine.connect(mix, to: limiter, format: nil); engine.connect(limiter, to: engine.mainMixerNode, format: nil)
+            AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
+            AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.05, 0)
+            connected = true
+        }
         if !engine.isRunning { try engine.start() }
     }
 
@@ -266,12 +281,12 @@ public final class StylePlayer: @unchecked Sendable {
         sounding = [:]
     }
     /// Gives each track its sound. A sampler that has none left, or fails, leaves its track to the synth.
-    private func load(_ sounds: [Int: SetSounds.Instrument]) {
+    private func load(_ sounds: [Int: SetSounds.Instrument], only: Bool = false) {
         var fresh = false
-        for (i, v) in voices where sounds[i] == nil && v.holds != nil { v.sampler.reset(); v.holds = nil }
+        for (i, v) in voices where !only && sounds[i] == nil && v.holds != nil { v.sampler.reset(); v.holds = nil }
         for (i, x) in sounds where voices[i]?.holds != x {
             let v = voices[i] ?? Voice()
-            if voices[i] == nil { voices[i] = v; engine.attach(v.sampler); engine.connect(v.sampler, to: engine.mainMixerNode, format: nil) }
+            if voices[i] == nil { voices[i] = v; engine.attach(v.sampler); engine.connect(v.sampler, to: mix, fromBus: 0, toBus: mix.nextAvailableInputBus, format: nil) }
             v.holds = nil
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("bench-\(UUID().uuidString).sf2")
             defer { try? FileManager.default.removeItem(at: file) }
@@ -289,7 +304,13 @@ public final class StylePlayer: @unchecked Sendable {
     private typealias Out = (unit: AVAudioUnitMIDIInstrument, ch: UInt8)
     private func plays(_ track: Int, _ key: Int) -> Bool { voices[track]?.holds?.keys.contains(key) == true }
     /// Without a loop nobody has said which sounds belong to the style that is open now, so single keys then play the synth.
-    private func out(_ t: StyleTrack, _ key: Int) -> Out { sequencer != nil && plays(t.rawValue, key) ? (voices[t.rawValue]!.sampler, 0) : (synth, UInt8(t.channel)) }
+    private func out(_ t: StyleTrack, _ key: Int) -> Out {
+        if sequencer == nil {
+            guard let x = standing[t.rawValue] else { return (synth, UInt8(t.channel)) }
+            if voices[t.rawValue]?.holds != x { load([t.rawValue: x], only: true) }
+        }
+        return plays(t.rawValue, key) ? (voices[t.rawValue]!.sampler, 0) : (synth, UInt8(t.channel))
+    }
     /// All that can sound for a track.
     private func outs(_ t: StyleTrack) -> [Out] { [(synth, UInt8(t.channel))] + (voices[t.rawValue].map { $0.holds == nil ? [] : [($0.sampler, UInt8(0))] } ?? []) }
 
@@ -327,7 +348,7 @@ public final class StylePlayer: @unchecked Sendable {
             // What was held when the sound changed is let go in both places.
             if velocity > 0 {
                 let (unit, ch) = out(track, key)
-                if sequencer == nil { unit.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
+                if sequencer == nil, unit === synth { unit.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
                 unit.startNote(k, withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: ch)
             } else { for (unit, ch) in outs(track) { unit.stopNote(k, onChannel: ch) } }
         }

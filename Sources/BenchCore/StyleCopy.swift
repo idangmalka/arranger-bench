@@ -181,7 +181,7 @@ private struct StyleCopyJob {
             guard let one = all.compactMap({ new.parts[$0]?.tracks[t.rawValue] }).first(where: { !$0.notes.isEmpty }) else { continue }
             for p in places where new.parts[p]?.tracks[t.rawValue].notes.isEmpty == true {
                 var d = new.parts[p]!.tracks[t.rawValue]
-                (d.bankMSB, d.bankLSB, d.program, d.expression, d.volume) = (one.bankMSB, one.bankLSB, one.program, one.expression, one.volume)
+                d.takeSound(from: one); (d.expression, d.volume) = (one.expression, one.volume)
                 if d != new.parts[p]!.tracks[t.rawValue] { new.parts[p]!.tracks[t.rawValue] = d }
             }
         }
@@ -278,13 +278,13 @@ private struct StyleCopyJob {
         let holder = isShared ? others.compactMap { new.parts[$0]?.tracks[t.rawValue] }.first { !$0.notes.isEmpty }! : there
         func sound(_ x: TrackData) -> [Int?] { [x.bankMSB, x.bankLSB, x.program, x.expression, x.ntt, x.lowKey, x.highKey] }
         if isShared {
-            if sound(d) != sound(holder) { say(.sound, "\(to.name), \(t.title)") }
-            (out.bankMSB, out.bankLSB, out.program, out.expression, out.volume) = (holder.bankMSB, holder.bankLSB, holder.program, holder.expression, holder.volume)
+            if sound(d) != sound(holder) || d.own != holder.own { say(.sound, "\(to.name), \(t.title)") }
+            out.takeSound(from: holder); (out.expression, out.volume) = (holder.expression, holder.volume)
         } else {
-            if d.program == nil || s.isDrums != t.isDrums { (out.bankMSB, out.bankLSB, out.program) = (there.bankMSB, there.bankLSB, there.program) }
+            if d.program == nil && d.own == nil || s.isDrums != t.isDrums { out.takeSound(from: there) }
             if file?.isStage == false { out.volume = holder.volume }
             out.expression = d.expression ?? there.expression
-            if out.usesUserSound, !isSame { say(.userSound, place) }
+            if out.own == nil, out.usesUserSound, !isSame { say(.userSound, place) }
         }
         out.unknownSettings = there.unknownSettings
         // What the file can't take stays as it is there.

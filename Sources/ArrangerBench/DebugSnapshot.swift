@@ -184,6 +184,21 @@ enum DebugSnapshot {
             model.workspace = .samples
             model.addFromLibrary((0..<9).map { i in var z = Zone(name: "Recording \(i)", sampleRate: 44100, channels: [(0..<44100).map { Float(sin(Double($0) * 0.03)) * 0.3 }]); z.root = 40 + i * 5; return z }, AddRequest(place: .newMultisample, name: "Nine recordings"))
             if name == "samples-all" { try? await Task.sleep(for: .seconds(1)); while model.busy { try? await Task.sleep(for: .seconds(0.1)) }; model.selectNew() }
+        case "own-samples", "own-styles", "own-checklist":
+            model.endWelcome()
+            func sound(_ name: String, _ keys: [(String, Int, Int)]) -> Multisample {
+                var m = Multisample(name: name, zones: keys.map { k in var z = Zone(name: k.0, sampleRate: 44100, channels: [(0..<22050).map { Float(sin(Double($0) * 0.02 * Double(1 + k.1 % 5))) * 0.3 }]); z.root = k.1; z.low = k.1; z.high = k.2; return z })
+                m.soundID = UUID(); m.soundVersion = UUID(); return m
+            }
+            if model.own.entries.isEmpty {
+                let kit = sound("Darbuka Kit", [("Dum", 36, 36), ("Tek", 38, 38), ("Ka", 42, 42)]), oud = sound("Oud", [("Oud Low", 36, 59), ("Oud High", 60, 96)]), flute = sound("Flute", [("Flute", 0, 127)])
+                for m in [kit, oud, flute] { _ = try? model.shelf?.write(m, over: nil) }
+                model.loadShelf(); try? await Task.sleep(for: .seconds(1))
+                model.useSound(kit.soundID!, on: .drum); try? await Task.sleep(for: .seconds(0.6)); model.useSound(oud.soundID!, on: .acc1); try? await Task.sleep(for: .seconds(0.6)); model.openSound(oud.soundID!, ofStyle: true)
+                model.editStyle("t") { $0.parts[model.part]!.tracks[StyleTrack.drum.rawValue].notes = (0..<16).map { StyleNote(tick: $0 * 240, length: 120, key: [36, 42, 38, 40][$0 % 4], velocity: 100) }; $0.parts[model.part]!.tracks[StyleTrack.acc1.rawValue].notes = [StyleNote(tick: 0, length: 960, key: 60, velocity: 90)] }
+                model.track = .drum
+            }
+            model.workspace = name == "own-samples" ? .samples : .styles; UserDefaults.standard.set(name == "own-checklist", forKey: "showChecklist")
         case "test-kit": model.endWelcome(); model.showTestKit(); try? await Task.sleep(for: .seconds(6))
         case "proposal-drums", "proposal-doubts":
             model.endWelcome(); model.workspace = .library; try? await Task.sleep(for: .seconds(0.5))

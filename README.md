@@ -39,6 +39,8 @@ Open a whole `.KST` or `.SET` folder, or only its `PCM` folder, and every record
   A to ' are the white keys and the row above has the black ones. Z and X change the octave, C and V the velocity, 1 and 2 bend the pitch, 3 to 8 set the modulation, and Tab is the sustain pedal.
   In the Library it plays the chosen recording on all keys, and in Styles the chosen track. The metronome is now ⇧⌘K.
 - **Right-click** a piano key to choose the samples on it or to give the chosen ones that root, lowest or highest key. Right-click a sample to detect its pitch, process it or select the others.
+- **My Sounds:** every multisample and drum kit you make is also kept in the app, so it is there the next time you open it, in any project. The list is at the left. Double-click a sound to open it. Projects keep their own copies, so deleting a sound from the list changes no project.
+- **Use in Style** gives the sound to a track of the style: Drum, Perc, Bass or Acc 1 to 5.
 - **Export** in the format that suits the job:
 
 | Format | What arrives on the keyboard | Handwork left |
@@ -57,6 +59,8 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 
 - **Open** Korg `.STY` style banks, `.PAD` pads, Pa5X `.STG` styles with their pads, and whole `.SET` folders straight from the keyboard, MIDI files exported by a Korg, plain MIDI files, and MIDI-based Yamaha styles with their chord tables.
 - **Edit** all 15 sections in a piano roll, with up to six chord variations for each Variation and two for the rest.
+- **Your own sounds:** the Sound menu of each track lists My Sounds, and **Import Samples…** there turns your files into a sound and plays the track with it. The track gets it in the section on screen, in the sections where it has no notes yet, and wherever it had the same sound before. The piano roll names the keys of a drum kit after your samples.
+  An exported style never holds the sounds. It names a number, and the keyboard plays the sound it has there. So export the sounds from Samples, put them on the keyboard, and type their numbers under **Bank and Program Numbers**. The checklist reminds you, and marks notes that have no sample.
 - **Copy** a section, a chord variation or a single track from another style or pad file, or within the style. The app says beforehand what can't come along.
 - **Insert, cut or duplicate bars** for all tracks of a section at once.
 - **Event list:** every note and controller of a track with its exact position and value, to read or to change. The list button beside the piano roll shows it.
@@ -72,7 +76,7 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 - **Save as a Korg style bank (experimental).** A style you opened from a `.STY` bank can go back into that format, with everything you did not change kept as it was. Nobody has loaded one on a keyboard yet. See [below](#a-style-as-a-korg-bank-experimental).
 - **Save as a Pa5X style (experimental).** The same for a style you opened from a `.STG` file. Nobody has loaded one on a keyboard yet. See [below](#a-pa5x-style-experimental).
 
-All other playback uses the Mac's built-in General MIDI sounds, so a style will sound different on the keyboard.
+Apart from your own sounds, all other playback uses the Mac's built-in General MIDI sounds, so a style will sound different on the keyboard.
 
 ## Getting files onto the keyboard
 

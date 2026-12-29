@@ -5,10 +5,10 @@ import Foundation
 public struct StyleCheck: Identifiable, Equatable, Sendable {
     public enum Group: String, CaseIterable, Sendable { case silent = "Not heard as on the keyboard", byHand = "Set on the keyboard", lost = "Differs from the original" }
     public enum Kind: Int, CaseIterable, Sendable {
-        case guitar, noises, sounds, keyChord, trackType, chordTable, ntt, keyRange, tempo, neverChosen, unknown
-        public var group: Group { switch self { case .guitar, .noises: .silent; case .tempo, .neverChosen, .unknown: .lost; default: .byHand } }
+        case guitar, noises, ownSilent, own, sounds, keyChord, trackType, chordTable, ntt, keyRange, tempo, neverChosen, unknown
+        public var group: Group { switch self { case .guitar, .noises, .ownSilent: .silent; case .tempo, .neverChosen, .unknown: .lost; default: .byHand } }
         /// Something here is silent or missing. The others only need a setting.
-        public var needsALook: Bool { self == .guitar || self == .tempo }
+        public var needsALook: Bool { self == .guitar || self == .tempo || self == .ownSilent }
         /// The list of sections and tracks in the text file already says these, line by line.
         var isInTheTrackList: Bool { ![.tempo, .neverChosen, .unknown].contains(self) }
     }
@@ -40,7 +40,9 @@ public struct StyleCheck: Identifiable, Equatable, Sendable {
 
 public extension Style {
     /// What to know and what to do, the most important first. Empty for a style that says nothing beyond its notes.
-    var checks: [StyleCheck] {
+    var checks: [StyleCheck] { checks(ownKeys: [:]) }
+    /// `ownKeys` tells on which keys the person's own sounds have a sample, as far as they are at hand.
+    func checks(ownKeys: [UUID: Set<Int>]) -> [StyleCheck] {
         var at: [StyleCheck.Kind: [StyleCheck.Place]] = [:], noises = 0, chords: [String: Int] = [:]
         for id in parts.keys.sorted() {
             let cv = parts[id]!
@@ -51,7 +53,13 @@ public extension Style {
                 let squeaks = d.notes.count(where: \.isNoise)
                 if squeaks > 0 { noises += squeaks; add(.noises, t, "\(squeaks)") }
                 if d.isGuitar { add(.guitar, t) }
-                if d.usesUserSound { add(.sounds, t) }
+                if let o = d.own {
+                    add(.own, t, "“\(o.name)”, " + (d.program.map { "number \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\($0)" } ?? "no number yet"))
+                    if !d.isGuitar, let on = ownKeys[o.id] {
+                        let off = Set(d.notes.filter(d.isHeard).map(\.key)).subtracting(on).sorted()
+                        if !off.isEmpty { add(.ownSilent, t, off.prefix(6).map { (t.isDrums ? GM.drums[$0].map { "\($0) " } ?? "" : "") + noteName($0) }.joined(separator: ", ") + (off.count > 6 ? " and \(off.count - 6) more" : "")) }
+                    }
+                } else if d.usesUserSound { add(.sounds, t) }
                 if d.isDrumPattern { add(.trackType, t) }
                 if let n = d.nttName, d.ntt != TrackData.usualNTT { add(.ntt, t, n) }
                 if let r = d.keyRange { add(.keyRange, t, r) }
@@ -72,6 +80,11 @@ public extension Style {
                 (title, advice) = ("Strumming on \(names(k))", "The piano roll shows the strumming commands by name. Only the keyboard's virtual guitar can play them as they are meant. The strum this app can play is a rough guess. Set the Track Type to Guitar on the keyboard.")
             case .noises:
                 (title, advice) = ("\(noises) RX noise\(noises == 1 ? "" : "s")", "Such as string squeaks. Kept and exported, but only the keyboard's own sounds have them.")
+            case .ownSilent:
+                (title, advice) = ("Notes without a sample: \(names(k))", "Your own sound has nothing on these keys, so the notes are silent. Move the notes, for drums with Track > Remap Drums, or add samples for these keys.")
+            case .own:
+                let kits = StyleTrack.allCases.filter { t in !t.isDrums && places.contains { $0.track == t && parts[$0.part]!.tracks[t.rawValue].own?.isKit == true } }.map(\.title)
+                (title, advice) = ("Your own sounds: \(names(k))", "A style file holds only the number of a sound, not the sound. Put these sounds on the keyboard first. Then type the numbers they have there under Bank and Program Numbers." + (kits.isEmpty ? "" : " With a drum kit, \(kits.joined(separator: ", ")) also \(kits.count == 1 ? "needs" : "need") the Track Type Drum there."))
             case .sounds:
                 (title, advice) = ("Sounds from the original set: \(names(k))", "They are not built into the keyboard. Load that set's sounds first, or choose other sounds.")
             case .keyChord:
@@ -97,7 +110,7 @@ public extension Style {
         let guitars = tracks(.guitar), sounds = tracks(.sounds)
         if guitars > 0 { out.append("\(guitars) of 8 tracks \(guitars == 1 ? "is a guitar track" : "are guitar tracks"), \(strums ? "strummed only roughly" : "silent") here.") }
         if sounds > 0 { out.append("\(sounds) of 8 tracks need\(sounds == 1 ? "s" : "") the set's own sounds.") }
-        let hand = checks.count { $0.kind.group == .byHand && $0.kind != .sounds }, rest = checks.count { $0.kind.group == .lost }
+        let hand = checks.count { $0.kind.group == .byHand && $0.kind != .sounds && $0.kind != .own }, rest = checks.count { $0.kind.group == .lost }
         if hand > 0 { out.append("\(hand) thing\(hand == 1 ? "" : "s") to set on the keyboard.") }
         if out.isEmpty { out.append(rest > 0 ? "\(rest) thing\(rest == 1 ? " differs" : "s differ") from the original." : "\(checks[0].title): not heard here.") }
         return out.joined(separator: " ")

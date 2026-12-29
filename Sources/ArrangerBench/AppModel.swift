@@ -24,14 +24,19 @@ final class AppModel: ObservableObject {
     enum ExportKind: Identifiable { case samples, style, testKit; var id: Self { self } }
     private struct Snapshot {
         var banks: [Multisample], bank: Int, selection: Set<UUID>, style: Style, part: PartID, track: StyleTrack
-        var workspace: Workspace, revision: Int, name: String, set: KorgFolder?
+        var workspace: Workspace, revision: Int, name: String, set: KorgFolder?, sounds: [UUID: Multisample]
     }
 
     @Published var workspace = Workspace.samples {
         willSet { if newValue != workspace { commitEdits(); library.auditioner.stop() } }
         didSet { if welcoming { endWelcome() }; if workspace != oldValue { typing.releaseAll() } }
     }
-    @Published var banks = [Multisample(name: Multisample.unnamed)]
+    @Published var banks = [Multisample(name: Multisample.unnamed)] { didSet { knownChecks = nil } }
+    /// Sounds of the person's own that the style plays and that are not open in Samples, see `OwnSounds`.
+    @Published var sounds: [UUID: Multisample] = [:] { didSet { knownChecks = nil } }
+    @Published var own = OwnSounds()
+    /// My Sounds on the disk.
+    lazy var shelf: SoundShelf? = supportFolder.map { SoundShelf(folder: $0.appendingPathComponent("My Sounds", isDirectory: true)) }
     // Text still being typed belongs to what is on screen now, so it is applied before anything else is shown.
     @Published var bank = 0 { willSet { if newValue != bank { commitEdits() } } }
     @Published var selection = Set<UUID>() { willSet { if newValue != selection { commitEdits(); if workspace == .samples { library.auditioner.stop() } } } }
@@ -47,14 +52,15 @@ final class AppModel: ObservableObject {
     var exportNotes: [String] {
         guard !style.exportedParts.isEmpty else { return [] }
         if let k = knownNotes, k.keyboard == keyboard { return k.notes }
-        let hasGuitar = checks.contains { $0.kind == .guitar }, n = style.exportNotes(for: keyboard).filter { !(hasGuitar && $0.contains(": Set the Track Type to Guitar")) }
+        let hasGuitar = checks.contains { $0.kind == .guitar }, n = style.exportNotes(for: keyboard).filter { !(hasGuitar && $0.contains(": Set the Track Type to Guitar")) && !$0.hasPrefix("Your own sounds are not in this file") }
         knownNotes = (keyboard, n)
         return n
     }
-    var checks: [StyleCheck] { if let c = knownChecks { return c }; let c = style.checks; knownChecks = c; return c }
+    var checks: [StyleCheck] { if let c = knownChecks { return c }; let used = style.ownIDs
+        let c = used.isEmpty ? style.checks : style.checks(ownKeys: used.reduce(into: [:]) { $0[$1] = sound($1)?.soundingKeys }); knownChecks = c; return c }
     /// The track whose bank and program numbers are open.
     @Published var numbersFor: StyleTrack?
-    @Published var part = PartID(.variation, 1) { willSet { if newValue != part { commitEdits() } } }
+    @Published var part = PartID(.variation, 1) { willSet { if newValue != part { commitEdits() } } didSet { if part != oldValue { fetchOwnSounds() } } }
     @Published var track = StyleTrack.drum
     @Published var muted = Set<Int>()
     @Published var solo: Int?
@@ -129,14 +135,16 @@ final class AppModel: ObservableObject {
     /// `clears` counts how often the safety copy was dropped on purpose.
     private var clears = 0, saidUnsafe = false
     private var projectID: UUID?
-    private var wantsRefresh = false, lastProgress = 0.0
+    var wantsRefresh = false
+    private var lastProgress = 0.0
     private var ticker: Timer?, autosave: Timer?, soon: Timer?, midi: MIDIInput?
 
     let samplePlayer = SamplePlayer(), stylePlayer = StylePlayer()
     let library: LibraryModel
     static let playOnSelectKey = "playOnSelect"
     /// Test runs keep their settings beside their pictures and make no sound.
-    private let defaults: UserDefaults, isTest: Bool, isSilent: Bool, supportFolder: URL?
+    private let defaults: UserDefaults, isTest: Bool, supportFolder: URL?
+    let isSilent: Bool
     /// Shows a question and returns the place of the button. Tests put their answers here.
     var ask: @MainActor (Question) -> Int = { q in
         let a = NSAlert()
@@ -188,10 +196,10 @@ final class AppModel: ObservableObject {
         defer { asking -= 1; idleSoon() }
         return act()
     }
-    private func question(_ q: Question) -> Int { whileAsking { ask(q) } }
+    func question(_ q: Question) -> Int { whileAsking { ask(q) } }
 
     /// Runs work on another thread with the window off. After Cancel nothing more happens, and a late result is thrown away.
-    private func run<T>(_ text: String, total: Int? = nil, canStop: Bool = false, _ work: @escaping @Sendable (Job) -> T, then: @escaping @MainActor (T) -> Void) {
+    func run<T>(_ text: String, total: Int? = nil, canStop: Bool = false, _ work: @escaping @Sendable (Job) -> T, then: @escaping @MainActor (T) -> Void) {
         let job = Job()
         var ended = false
         progress = Progress(text: text, done: total.map { _ in 0 }, total: total, cancel: canStop ? { [weak self] in
@@ -221,6 +229,7 @@ final class AppModel: ObservableObject {
         copyDelay = 3
         // Still needed for someone who never pauses, and after a copy that failed.
         autosave = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.autosaveNow() } }
+        loadShelf()
         offerRecovery()
         checkSafety()
     }
@@ -242,7 +251,7 @@ final class AppModel: ObservableObject {
     /// The samples added last, if they are more than one, not selected already, and in the multisample on show.
     var newIDs: Set<UUID> { let n = added.intersection(current.zones.map(\.id)); return n.count > 1 && n != selection ? n : [] }
     func selectNew() { let n = newIDs; if !n.isEmpty { sampleFilter = ""; selection = n } }
-    private func selectFirst(of new: [Zone]) {
+    func selectFirst(of new: [Zone]) {
         added = Set(new.map(\.id))
         selection = Set(current.zones.filter { added.contains($0.id) }.prefix(1).map(\.id))
     }
@@ -252,7 +261,7 @@ final class AppModel: ObservableObject {
     // MARK: Editing and undo
 
     private func snapshot(_ name: String) -> Snapshot {
-        Snapshot(banks: banks, bank: bank, selection: selection, style: style, part: part, track: track, workspace: workspace, revision: revision, name: name, set: setFolder)
+        Snapshot(banks: banks, bank: bank, selection: selection, style: style, part: part, track: track, workspace: workspace, revision: revision, name: name, set: setFolder, sounds: sounds)
     }
     private func commit(_ before: Snapshot, merge: String?) {
         let now = Date()
@@ -263,18 +272,18 @@ final class AppModel: ObservableObject {
         lastRevision += 1; revision = lastRevision
         while undoStack.count > 200 { undoStack.removeFirst() }
         // Adding up every snapshot takes long with thousands of samples, and only new audio can make the total grow.
-        if Self.audioDiffers(before.banks, banks) { trimHistory() }
+        if Self.audioDiffers(before.banks, banks) || before.sounds.keys != sounds.keys { trimHistory() }
     }
     /// Audio kept only for undo and redo.
     var historyLimit = 1_500_000_000
     /// Forgets the steps furthest from now. The next step either way always stays.
     private func trimHistory() {
         // Counted once and then subtracted, because hundreds of steps can go before the last user of a buffer does.
-        let live = Self.buffers(banks)
+        let live = Self.buffers(banks + sounds.values)
         var users: [UnsafeRawPointer: Int] = [:], total = 0
-        for s in undoStack + redoStack { for (p, n) in Self.buffers(s.banks) where live[p] == nil { if users[p] == nil { total += n }; users[p, default: 0] += 1 } }
+        for s in undoStack + redoStack { for (p, n) in Self.buffers(s.banks + s.sounds.values) where live[p] == nil { if users[p] == nil { total += n }; users[p, default: 0] += 1 } }
         var undos = 0, redos = 0
-        func forget(_ s: Snapshot) { for (p, n) in Self.buffers(s.banks) { if let k = users[p] { users[p] = k - 1; if k == 1 { total -= n } } } }
+        func forget(_ s: Snapshot) { for (p, n) in Self.buffers(s.banks + s.sounds.values) { if let k = users[p] { users[p] = k - 1; if k == 1 { total -= n } } } }
         while total > historyLimit {
             let u = undoStack.count - undos, r = redoStack.count - redos
             if u > 1, u >= r { forget(undoStack[undos]); undos += 1 } else if r > 1 { forget(redoStack[redos]); redos += 1 } else { break }
@@ -298,23 +307,32 @@ final class AppModel: ObservableObject {
         return d
     }
     /// Audio open now.
-    var openBytes: Int { Self.buffers(banks).values.reduce(0, +) }
+    var openBytes: Int { Self.buffers(banks + sounds.values).values.reduce(0, +) }
     var historyBytes: Int {
-        let live = Set(Self.buffers(banks).keys)
+        let live = Set(Self.buffers(banks + sounds.values).keys)
         var old: [UnsafeRawPointer: Int] = [:]
-        for s in undoStack + redoStack { old.merge(Self.buffers(s.banks)) { a, _ in a } }
+        for s in undoStack + redoStack { old.merge(Self.buffers(s.banks + s.sounds.values)) { a, _ in a } }
         return old.filter { !live.contains($0.key) }.values.reduce(0, +)
     }
 
-    func editBanks(_ name: String, merge: String? = nil, _ change: (inout [Multisample]) -> Void) {
+    func editBanks(_ name: String, merge: String? = nil, _ change: (inout [Multisample]) -> Void) { edit(name, merge: merge) { b, _ in change(&b) } }
+    /// Changes samples and the style in one step, so that a track never plays something that undo has taken away.
+    func edit(_ name: String, merge: String? = nil, refresh: Bool = true, _ change: (inout [Multisample], inout Style) -> Void) {
         commitEdits()
         let before = snapshot(name)
-        var b = banks
-        change(&b)
-        guard b != banks else { return }
-        banks = b
-        bank = min(bank, max(0, banks.count - 1))
+        var b = banks, s = style
+        change(&b, &s)
+        let keep = b == banks ? [] : identify(&b, after: banks, &s)
+        if s != style { s.syncChordTables() }
+        let hasNewStyle = s != style
+        guard hasNewStyle || b != banks else { return }
+        if b != banks { banks = b; bank = min(bank, max(0, banks.count - 1)) }
+        if hasNewStyle { style = s }
+        settleSounds(before: before.banks)
         commit(before, merge: merge)
+        shelve(keep)
+        fetchOwnSounds()
+        if hasNewStyle, refresh { refreshPlayback() }
     }
     func editSamples(_ name: String, merge: String? = nil, _ change: (inout Multisample) -> Void) {
         let i = bank
@@ -324,17 +342,7 @@ final class AppModel: ObservableObject {
     func editZones(_ ids: Set<UUID>, _ name: String, merge: String? = nil, _ change: (inout Zone) -> Void) {
         editSamples(name, merge: merge) { m in for i in m.zones.indices where ids.contains(m.zones[i].id) { change(&m.zones[i]) } }
     }
-    func editStyle(_ name: String, merge: String? = nil, refresh: Bool = true, _ change: (inout Style) -> Void) {
-        commitEdits()
-        let before = snapshot(name)
-        var s = style
-        change(&s)
-        s.syncChordTables()
-        guard s != style else { return }
-        style = s
-        commit(before, merge: merge)
-        if refresh { refreshPlayback() }
-    }
+    func editStyle(_ name: String, merge: String? = nil, refresh: Bool = true, _ change: (inout Style) -> Void) { edit(name, merge: merge, refresh: refresh) { _, s in change(&s) } }
     func editPart(_ name: String, merge: String? = nil, refresh: Bool = true, _ change: (inout ChordVariation) -> Void) {
         commitEdits()
         guard var c = style.parts[part] else { return }
@@ -357,19 +365,20 @@ final class AppModel: ObservableObject {
     }
     func redo() { guard !busy else { return }; commitEdits(); if let s = redoStack.popLast() { undoStack.append(snapshot(s.name)); restore(s) } }
     private func restore(_ s: Snapshot) {
-        let audioChanges = Self.audioDiffers(s.banks, banks)
+        let audioChanges = Self.audioDiffers(s.banks, banks) || s.sounds.keys != sounds.keys
         // Show the workspace that changes, so nothing is undone out of sight.
-        if s.banks != banks { workspace = .samples } else if s.style != style { workspace = .styles }
-        banks = s.banks; bank = s.bank; selection = s.selection; style = s.style; part = s.part; track = s.track; revision = s.revision
+        if s.banks != banks { workspace = s.style != style ? s.workspace : .samples } else if s.style != style { workspace = .styles }
+        banks = s.banks; sounds = s.sounds; bank = s.bank; selection = s.selection; style = s.style; part = s.part; track = s.track; revision = s.revision
         if s.set != setFolder { useSet(s.set) }
         lastMerge = ("", .distantPast); fieldReset += 1
         if audioChanges { trimHistory() }
+        shelveRestored(); fetchOwnSounds()
         refreshPlayback()
     }
 
     // MARK: Project
 
-    private var project: Project { Project(banks: banks, style: style, model: keyboard) }
+    private var project: Project { Project(banks: banks, style: style, model: keyboard, sounds: spareSounds) }
 
     /// Calls back with true once the current work is saved or the person chose to drop it, and false if they cancelled.
     func whenSafe(_ then: @escaping (Bool) -> Void) {
@@ -391,10 +400,10 @@ final class AppModel: ObservableObject {
             replaceAll(Project(banks: [Multisample(name: Multisample.unnamed)], style: .template(), model: keyboard), url: nil)
         }
     }
-    private func replaceAll(_ p: Project, url: URL?, keepRecovery: Bool = false) {
+    func replaceAll(_ p: Project, url: URL?, keepRecovery: Bool = false) {
         stop(); endWelcome()
         useSet(nil)
-        banks = p.banks; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url; projectID = nil
+        banks = p.banks; sounds = Dictionary((p.sounds ?? []).compactMap { m in m.soundID.map { ($0, m) } }) { a, _ in a }; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url; projectID = nil
         keptStyle = keepRecovery ? nil : p.style; opened += 1
         selection = Set(banks[0].zones.prefix(1).map(\.id)); added = []
         let parts = p.style.exportedParts
@@ -402,6 +411,7 @@ final class AppModel: ObservableObject {
         // A warning nobody has read yet outlives the project, such as the one that no safety copies can be kept.
         undoStack = []; redoStack = []; keepOnlyWarnings()
         lastRevision += 1; revision = lastRevision; savedRevision = revision
+        fetchOwnSounds()
         if !keepRecovery { removeRecovery() }
     }
     func save(as new: Bool = false, replacing: Bool = false, then: @escaping (Bool) -> Void = { _ in }) {
@@ -550,6 +560,7 @@ final class AppModel: ObservableObject {
             let r = try Project.open(o.url)
             replaceAll(r.project, url: nil, keepRecovery: true)
             savedRevision = -1
+            rescueSounds()
             if !hasSamples { workspace = .styles }
             if r.warnings.isEmpty { clears += 1; return recovery.adopt(o) }
             // What could be read is open and gets a safety copy of its own. The damaged original is kept, but not offered at every start.
@@ -572,7 +583,7 @@ final class AppModel: ObservableObject {
         return true
     }
     /// The app is really going away, with the person's consent.
-    func finish() { library.close(); samplePlayer.cleanUp(); recovery?.end() }
+    func finish() { finishShelf(); library.close(); samplePlayer.cleanUp(); recovery?.end() }
 
     // MARK: Opening
 
@@ -588,6 +599,16 @@ final class AppModel: ObservableObject {
         p.allowedContentTypes = (Self.audioTypes + Self.bankTypes + Self.styleTypes + [Project.fileExtension]).compactMap { UTType(filenameExtension: $0) } + [.folder]
         p.message = "Choose a project, samples, a style, or a folder: a whole SET or KST folder, its PCM folder, or your own recordings."
         if whileAsking({ p.runModal() }) == .OK { open(p.urls) }
+    }
+
+    /// Asks for the files of a new sound. Tests put their answer here.
+    lazy var pickSamples: @MainActor () -> [URL]? = {
+        let p = NSOpenPanel()
+        p.allowsMultipleSelection = true; p.canChooseDirectories = true
+        p.allowedContentTypes = (Self.audioTypes + ["ksf", "kmp", "ksc", "sf2"]).compactMap { UTType(filenameExtension: $0) } + [.folder]
+        p.message = "Choose one or more recordings, a folder of them, a Korg KMP or KSC, or a SoundFont. They become a sound of your own."
+        p.prompt = "Import"
+        return p.runModal() == .OK ? p.urls : nil
     }
 
     /// What was found in the opened files, sorted by who reads it.
@@ -816,7 +837,9 @@ final class AppModel: ObservableObject {
         default: return nil
         }
     }
-    private func openSamples(_ f: Found, _ id: UUID, beside: Bool = false) {
+    /// Where imported samples go. With a target they become a sound of their own, and the track plays it at once.
+    struct SoundTarget { var track: StyleTrack? }
+    func openSamples(_ f: Found, _ id: UUID, beside: Bool = false, for target: SoundTarget? = nil) {
         let asked = f.audio.count + f.banks.count
         func change(_ edit: (inout OpenReport) -> Void) { if var r = reports.first(where: { $0.id == id }) { edit(&r); keep(r) } }
         change { $0.isReading = true }
@@ -825,13 +848,28 @@ final class AppModel: ObservableObject {
             return endReading(id, unopened: asked)
         }
         let facts = f.facts
-        if !beside { workspace = .samples }
+        if !beside, target?.track == nil { workspace = .samples }
         let files = audio.count + f.banks.count, room = openLimit - openBytes, isFirst = !self.hasSamples
         run("Reading and detecting pitch…", total: files, canStop: true) { Self.load(audio, f.banks, facts, room: room, isFirst: isFirst, $0) } then: { [self] r in
             var lines = r.warnings + left, aside: [String] = []
-            let before = current.zones
-            var overflow: [Zone] = []
-            editBanks("Add Samples") { b in
+            // New files must not change what a track plays already.
+            let inUse = target == nil && !r.zones.isEmpty && current.soundID.map(style.ownIDs.contains) == true, apart = target != nil || inUse, usedName = current.name, usedID = current.soundID
+            let before = apart ? [] : current.zones
+            var overflow: [Zone] = [], firstNew: UUID?, given = Given()
+            edit("Add Samples") { b, s in
+                if apart {
+                    let new = Self.sounds(of: r.zones, named: f.folder, drums: target?.track?.isDrums == true)
+                    let at = b.indices.contains(bank) && !b[bank].zones.isEmpty ? bank + 1 : b.count
+                    b.insert(contentsOf: new, at: at)
+                    b = b.filter { !$0.zones.isEmpty || $0.name != Multisample.unnamed } + r.sets
+                    let first = (new + r.sets).first
+                    firstNew = first?.zones.first?.id
+                    if let t = target?.track, let i = b.firstIndex(where: { m in m.zones.contains { $0.id == firstNew } }) {
+                        b[i].soundID = UUID(); b[i].soundVersion = UUID(); own.fresh.insert(b[i].soundID!)
+                        given = give(b[i].own!, to: t, &s)
+                    }
+                    return
+                }
                 if !r.zones.isEmpty {
                     if let folder = f.folder, b[bank].zones.isEmpty, b[bank].name == Multisample.unnamed { b[bank].name = folder }
                     overflow = b[bank].add(r.zones)
@@ -839,9 +877,10 @@ final class AppModel: ObservableObject {
                 }
                 if !r.sets.isEmpty { b = b.filter { !$0.zones.isEmpty || $0.name != Multisample.unnamed } + r.sets }
             }
-            if !r.sets.isEmpty { bank = banks.count - r.sets.count } else if !overflow.isEmpty, overflow.count == r.zones.count { bank += 1 }
+            if apart { if let i = banks.firstIndex(where: { m in m.zones.contains { $0.id == firstNew } }) { bank = i } } else if !r.sets.isEmpty { bank = banks.count - r.sets.count } else if !overflow.isEmpty, overflow.count == r.zones.count { bank += 1 }
             selectFirst(of: r.zones + r.sets.flatMap(\.zones))
             if !overflow.isEmpty { aside.append("\(before.isEmpty ? "" : "Your key map was left as it is. ")\(overflow.count) sample\(overflow.count == 1 ? "" : "s") found no free keys and went into “Added Samples”.") }
+            if inUse { aside.append("They went into “\(current.name)”, because your style plays “\(usedName)” and that must not change unasked.") }
             let mystery = r.zones.filter { !$0.hasPitch }
             // The samples that began a multisample here, and became a kit because most of them have no pitch.
             let fresh = before.isEmpty ? r.zones : overflow, kit = Multisample.isKit(fresh) ? Set(fresh.map(\.id)) : []
@@ -859,7 +898,9 @@ final class AppModel: ObservableObject {
             // Reasons that are already there came first, but a reader looks for what is wrong with these files.
             news.problems = lines + news.problems; news.aside += aside
             if beside, !none, news.action == nil || news.style != nil && news.action?.title == "Show Checklist" { news.action = .init(title: "Show Samples") { [weak self] in self?.workspace = .samples } }
+            if news.action == nil, inUse, let id = usedID { let ids = Set(r.zones.map(\.id)); news.action = .init(title: "Add to “\(usedName)”") { [weak self] in self?.move(ids, to: id) } }
             if news.action == nil, !crowded(r.zones).isEmpty { news.action = layers(for: r.zones) }
+            if let t = target?.track, !none { track = t; news.aside.insert("\(t.title) plays “\(current.name)” now. It is also in My Sounds.", at: 0); news.aside += given.lines; if let a = given.action { news.action = a } }
             guard !news.problems.isEmpty || !news.aside.isEmpty || beside else { return keep(news) }
             tell(news)
         }
@@ -867,7 +908,7 @@ final class AppModel: ObservableObject {
         afterWork { [weak self] in self?.endReading(id, unopened: asked) }
     }
     /// Puts samples that found no key into multisamples of their own.
-    private static func insert(_ zones: [Zone], named name: String, into b: inout [Multisample], at: Int, byName: Bool = true) {
+    static func insert(_ zones: [Zone], named name: String, into b: inout [Multisample], at: Int, byName: Bool = true) {
         var rest = zones, i = 0
         while !rest.isEmpty {
             var m = Multisample(name: i == 0 ? name : "\(name) \(i + 1)")
@@ -1033,7 +1074,7 @@ final class AppModel: ObservableObject {
     func addMultisample(copy: Bool) {
         commitEdits()
         var m = copy ? current : Multisample(name: Multisample.unnamed)
-        if copy { m.name += " copy"; for i in m.zones.indices { m.zones[i].id = UUID() } }
+        if copy { m.name += " copy"; m.soundID = nil; m.soundVersion = nil; for i in m.zones.indices { m.zones[i].id = UUID() } }
         editBanks(copy ? "Duplicate Multisample" : "New Multisample") { $0.insert(m, at: bank + 1) }
         bank += 1; selection = Set(current.zones.prefix(1).map(\.id))
     }
@@ -1082,7 +1123,7 @@ final class AppModel: ObservableObject {
     var setTracks: [Int: SetSounds.Instrument] {
         guard playsSet, setSounds != nil, let cv else { return [:] }
         return fromSet.sounds.filter { i, _ in
-            guard let w = fromSet.wishes[i], let a = SetSounds.address(cv.tracks[i]) else { return false }
+            guard cv.tracks[i].own == nil, let w = fromSet.wishes[i], let a = SetSounds.address(cv.tracks[i]) else { return false }
             return w.address == a && w.name == style.soundName(a)
         }
     }
@@ -1092,7 +1133,7 @@ final class AppModel: ObservableObject {
         let heard = heardStyle
         guard playsSet, let setSounds, let cv = heard.parts[part] else { return }
         var wishes: [Int: FromSet.Wish] = [:]
-        for (i, t) in cv.tracks.enumerated() { if let a = SetSounds.address(t), !t.notes.isEmpty { wishes[i] = .init(address: a, name: heard.soundName(a), keys: Set(t.notes.map(\.key))) } }
+        for (i, t) in cv.tracks.enumerated() { if t.own == nil, let a = SetSounds.address(t), !t.notes.isEmpty { wishes[i] = .init(address: a, name: heard.soundName(a), keys: Set(t.notes.map(\.key))) } }
         guard wishes != fromSet.wishes || fromSet.trouble != nil else { return }
         soundTask?.cancel()
         soundTask = Task { [weak self, part] in
@@ -1111,7 +1152,7 @@ final class AppModel: ObservableObject {
     private func startStyle() {
         fetchSounds()
         guard !isSilent else { return }
-        stylePlayer.play(heardStyle, part: part, muted: effectiveMutes, click: click || recording, sounds: setTracks, done: audioReply { $0.stop() })
+        stylePlayer.play(heardStyle, part: part, muted: effectiveMutes, click: click || recording, sounds: setTracks.merging(ownTracks) { $1 }, done: audioReply { $0.stop() })
     }
     func toggleRecord() {
         guard cv != nil else { return }
@@ -1220,7 +1261,8 @@ final class AppModel: ObservableObject {
             try x.data.write(to: u, options: .atomic)
             Companion.remove(for: u)
             let lost = late == 0 ? [] : ["\(late) note\(late == 1 ? "" : "s") past the last bar \(late == 1 ? "was" : "were") left out."]
-            announce("Exported “\(u.lastPathComponent)”", lost + x.steps.enumerated().map { "\($0 + 1). \($1)" }, summary: x.warning, reveal: u, warning: late > 0 || x.warning != nil)
+            let mine = style.ownSoundNotes([part])
+            announce("Exported “\(u.lastPathComponent)”", lost + mine + x.steps.enumerated().map { "\($0 + 1). \($1)" }, summary: x.warning, reveal: u, warning: late > 0 || x.warning != nil || !mine.isEmpty)
         } catch { fail("Export failed", error) }
     }
     /// Asks where to write one chord variation. Tests put their answer here.

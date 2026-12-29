@@ -581,7 +581,8 @@ public enum KorgStageWriter {
             say(fresh.map(\.name)) { "New: \($0). Choose the chords that play them in the Chord Table, or they may stay silent." }
             say(progressions.map(\.title)) { "The chord progression in the Chords track of \($0) stays as it was. Check that it still fits." }
             if newSounds { out.notes.append("Effects that the original adds to a track's sound stay as they were, also under a new sound.") }
-            if expected.values.contains(where: { $0.tracks.contains { !$0.notes.isEmpty && $0.usesUserSound } }) { out.notes.append("Some tracks play sounds that a user loaded. Those sounds are not in this file. They must be in the same places on the keyboard, or other sounds are heard.") }
+            if expected.values.contains(where: { $0.tracks.contains { !$0.notes.isEmpty && $0.own == nil && $0.usesUserSound } }) { out.notes.append("Some tracks play sounds that a user loaded. Those sounds are not in this file. They must be in the same places on the keyboard, or other sounds are heard.") }
+            out.notes += new.ownSoundNotes()
         }
     }
 }

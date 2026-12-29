@@ -14,6 +14,17 @@ public actor SetSounds {
         let bank: Data
         /// The keys on which everything the keyboard would play is here.
         public let keys: Set<Int>
+        /// A person's own sound, which plays also while no loop runs.
+        var isOwn = false
+        /// Keys with a sample that had to be left out, because the sound is too big for one sampler.
+        public private(set) var missing = Set<Int>()
+        init(id: UUID, bank: Data, keys: Set<Int>) { self.id = id; self.bank = bank; self.keys = keys }
+        /// Takes a moment for a long one. Every key belongs to the sound: one without a sample is silent, as on the keyboard.
+        public init(own m: Multisample, first: Set<Int> = [], rings: Bool, limit: Int = 128 << 20) throws {
+            let x = try SoundFont.own(m, first: first, rings: rings, limit: limit)
+            self.init(id: UUID(), bank: x.data, keys: Set(0...127))
+            isOwn = true; missing = x.missing
+        }
         public static func == (a: Self, b: Self) -> Bool { a.id == b.id }
     }
     struct Parts { var index: KorgSetIndex, map: KorgKeyMap, library: BankLibrary, found: [Int?], entries: [Entry], multis: [UInt64: Int], drums: [UInt64: Int] }

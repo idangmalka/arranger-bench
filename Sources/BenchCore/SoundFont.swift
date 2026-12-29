@@ -49,25 +49,50 @@ public enum SoundFont {
     /// What `SamplePlayer` hands to Apple's sampler for some of the keys. It differs from the exported file in two ways:
     /// where zones overlap only the one a Korg would play is there, and each key of a fixed-pitch zone has a root of its own,
     /// because the sampler ignores scale tuning. So does each of the highest keys.
-    static func preview(_ ms: Multisample, keys part: ClosedRange<Int> = 0...127) throws -> Data {
+    static func preview(_ ms: Multisample, keys part: ClosedRange<Int> = 0...127) throws -> Data { try preview(ms, spread(ms, Set(part))) }
+    private static func preview(_ ms: Multisample, _ keys: [UUID: [ClosedRange<Int>]], release: (Zone) -> Int = { _ in -3986 }) throws -> Data {
+        try write([Multisample(name: ms.name, zones: ms.zones.filter { keys[$0.id] != nil })], ms.name, keys: keys, release: release)
+    }
+    private static func spread(_ ms: Multisample, _ part: Set<Int>) -> [UUID: [ClosedRange<Int>]] {
         var keys: [UUID: [ClosedRange<Int>]] = [:]
         for l in ms.layers() {
             let owners = ms.keyOwners(l.indices)
-            for k in part {
+            for k in part.sorted() {
                 guard let i = owners[k] else { continue }
                 let z = ms.zones[i]
                 if !alone(z, k), let last = keys[z.id]?.last, last.upperBound == k - 1 { keys[z.id]![keys[z.id]!.count - 1] = last.lowerBound...k } else { keys[z.id, default: []].append(k...k) }
             }
         }
-        return try write([Multisample(name: ms.name, zones: ms.zones.filter { keys[$0.id] != nil })], ms.name, keys: keys)
+        return keys
+    }
+
+    /// A person's own sound for one sampler, as `SamplePlayer` would play it. If it is too big, the keys in `first` come first, and `missing` are
+    /// those left out. `rings` lets samples without a loop sound to their end, like drums.
+    static func own(_ ms: Multisample, first: Set<Int>, rings: Bool, limit: Int) throws -> (data: Data, missing: Set<Int>) {
+        let zones = Dictionary(ms.zones.map { ($0.id, $0) }) { a, _ in a }, on = ms.soundingKeys.intersection(0...127)
+        func fits(_ k: [UUID: [ClosedRange<Int>]]) -> Bool {
+            var ranges = 0, bytes = 0
+            for (id, r) in k { let z = zones[id]!; ranges += r.count * z.channels.count; bytes += z.frames * z.channels.count * 2 }
+            return ranges <= previewLimit && bytes <= limit
+        }
+        var part = on, keys = spread(ms, on)
+        if !fits(keys) {
+            part = []; keys = [:]
+            for k in on.sorted(by: { (first.contains($0) ? 0 : 1, $0) < (first.contains($1) ? 0 : 1, $1) }) {
+                let more = spread(ms, part.union([k]))
+                if fits(more) { part.insert(k); keys = more }
+            }
+        }
+        guard !keys.isEmpty else { throw FormatError("“\(ms.name)” is too big to play in a style.") }
+        return (try preview(ms, keys) { rings && $0.validLoop == nil ? 7973 : -3986 }, on.subtracting(part))
     }
 
     /// For `SetSounds`: every zone sounds, also where several lie on one key. `release` is in timecents, for 100 dB.
     static func layered(_ ms: Multisample, release: Int? = nil) throws -> Data {
         let keys = Dictionary(uniqueKeysWithValues: ms.zones.map { z in (z.id, z.low > previewTop ? (z.low...z.high).map { $0...$0 } : (z.high <= previewTop ? [z.low...z.high] : [z.low...previewTop] + (previewTop + 1...z.high).map { $0...$0 })) })
-        return try write([ms], ms.name, keys: keys, release: release ?? -3986)
+        return try write([ms], ms.name, keys: keys) { _ in release ?? -3986 }
     }
-    private static func write(_ list: [Multisample], _ title: String, keys: [UUID: [ClosedRange<Int>]]?, release: Int = -3986) throws -> Data {
+    private static func write(_ list: [Multisample], _ title: String, keys: [UUID: [ClosedRange<Int>]]?, release: (Zone) -> Int = { _ in -3986 }) throws -> Data {
         let list = list.filter { !$0.zones.isEmpty }
         guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
         guard list.count <= 128 else { throw FormatError("A SoundFont bank holds 128 instruments; this would need \(list.count).") }
@@ -99,7 +124,7 @@ public enum SoundFont {
                     igen.le16(Gen.keyRange); igen.u8(r.lowerBound); igen.u8(r.upperBound)
                     igen.le16(Gen.velRange); igen.u8(z.velLow); igen.u8(z.velHigh)
                     // The default release of 1 ms cuts a low note off with a click. This one takes 0.1 s to fall by 100 dB.
-                    var gens = [(Gen.release, release), (Gen.rootKey, root), (Gen.coarse, z.tune / 100), (Gen.fine, z.tune % 100),
+                    var gens = [(Gen.release, release(z)), (Gen.rootKey, root), (Gen.coarse, z.tune / 100), (Gen.fine, z.tune % 100),
                                 (Gen.sampleModes, z.validLoop == nil ? 0 : 1)]
                     if z.fixedPitch, !own { gens.append((Gen.scaleTuning, 0)) }
                     if z.isStereo { gens.append((Gen.pan, side == 0 ? -500 : 500)) }

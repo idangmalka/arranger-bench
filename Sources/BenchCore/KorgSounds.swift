@@ -41,7 +41,7 @@ public struct SoundLabel: Equatable, Sendable {
     public var about: String
     /// Only for a number without a name: what Korg's lists say near it.
     public var hint: String?
-    public enum Origin: Sendable { case list, set, general, none }
+    public enum Origin: Sendable { case list, set, general, own, none }
     /// Whether the name comes from Korg's list, the opened set or General MIDI.
     public var origin = Origin.none
 }
@@ -50,6 +50,11 @@ public extension Style {
     private static let kits = [0: "Standard", 8: "Room", 16: "Power", 24: "Electronic", 25: "Analog", 32: "Jazz", 40: "Brush", 48: "Orchestra"]
 
     func soundLabel(_ t: StyleTrack, _ d: TrackData, on model: KeyboardModel) -> SoundLabel {
+        if let o = d.own {
+            var d = d; d.own = nil
+            let x = soundLabel(t, d, on: model)
+            return SoundLabel(title: o.name, about: "Your own sound. An exported style names \(d.program == nil ? "no sound" : "“\(x.title)”") here. \(d.program == nil ? "" : x.about)", origin: .own)
+        }
         guard let p = d.program else { return SoundLabel(title: "Not chosen", about: "No sound is chosen.") }
         let number = "\(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\(p)", list = KorgSounds.listed(for: model), at = "Bank \(d.bankMSB ?? 0).\(d.bankLSB ?? 0), program \(p)."
         let general = t.isDrums ? Self.kits[p].map { "\($0) kit" } ?? "Drum kit \(p)" : GM.programs[clamp(p, 0, 127)]

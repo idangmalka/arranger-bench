@@ -21,16 +21,18 @@ public enum SavedMark: Equatable, Sendable {
 /// An audio file is named after its content and never changes. So a save adds the files that are new, then replaces
 /// project.json in one step, then removes what is no longer needed. If the app ends anywhere in between, project.json and
 /// every file it names are whole. Before each of the last two steps the disk is told to write out all it holds back, so the
-/// same should be true if the power fails, as far as the disk obeys. Version 1 kept each sample in Audio/<sample id>.f32; it can still be opened. Version 3 has Chord Tables that were set by hand, which version 2 would lose.
+/// same should be true if the power fails, as far as the disk obeys. Version 1 kept each sample in Audio/<sample id>.f32; it can still be opened. Version 3 has Chord Tables that were set by hand, which version 2 would lose. Version 4 has sounds of the person's own on style tracks, and is only written where there are any.
 public struct Project: Equatable, Sendable, Codable {
     public static let fileExtension = "abench"
-    static let currentVersion = 3
+    static let currentVersion = 4
     public var version = Project.currentVersion
     public var banks: [Multisample]
     public var style: Style
     public var model: KeyboardModel
+    /// Sounds of the person's own that the style plays and that are not among the banks. On the disk they stand behind the banks.
+    public var sounds: [Multisample]?
 
-    public init(banks: [Multisample], style: Style, model: KeyboardModel) { self.banks = banks; self.style = style; self.model = model }
+    public init(banks: [Multisample], style: Style, model: KeyboardModel, sounds: [Multisample] = []) { self.banks = banks; self.style = style; self.model = model; self.sounds = sounds.isEmpty ? nil : sounds }
 
     private struct AudioInfo: Codable, Hashable {
         var channels: Int, frames: Int
@@ -42,6 +44,8 @@ public struct Project: Equatable, Sendable, Codable {
         var project: Project; var audio: [String: AudioInfo]
         /// New at every save, so that one copy of the app can tell when another has saved the same file.
         var saved: UUID?
+        /// How many of the banks at the end are `sounds`.
+        var own: Int?
     }
     public struct ChangedOnDisk: LocalizedError {
         public var errorDescription: String? { "Another copy of the app has saved this project in the meantime." }
@@ -74,7 +78,9 @@ extension Project {
         try check()
 
         var stored = Stored(project: self, audio: [:], saved: id), seen = Set<UUID>()
-        stored.project.version = Self.currentVersion
+        let extra = sounds ?? []
+        stored.project.banks += extra; stored.project.sounds = nil; stored.own = extra.isEmpty ? nil : extra.count
+        stored.project.version = extra.isEmpty && style.ownIDs.isEmpty ? 3 : Self.currentVersion
         for b in stored.project.banks.indices {
             // Copies of a multisample can share ids; each stored sample needs its own.
             for i in stored.project.banks[b].zones.indices where !seen.insert(stored.project.banks[b].zones[i].id).inserted {
@@ -282,7 +288,7 @@ extension Project {
     }
 
     /// Runs `work` for each number on several threads. The results keep their order.
-    fileprivate static func sideBySide<T>(_ count: Int, width: Int = 8, _ work: (Int) -> T) -> [T] {
+    static func sideBySide<T>(_ count: Int, width: Int = 8, _ work: (Int) -> T) -> [T] {
         var out = [T?](repeating: nil, count: count), next = 0
         let lock = NSLock()
         out.withUnsafeMutableBufferPointer { p in
@@ -309,6 +315,15 @@ extension Project {
             if r.warnings.isEmpty || mark(url).map({ $0.id == r.id }) ?? true { return r }
         }
         return try read(url)
+    }
+
+    /// What a project holds, without reading its audio.
+    static func outline(_ url: URL) throws -> (project: Project, seconds: Double, bytes: Int, date: Date, mark: UUID) {
+        let u = url.appendingPathComponent("project.json"), json = try Data(contentsOf: u), stored = try JSONDecoder().decode(Stored.self, from: json)
+        guard stored.project.version <= currentVersion else { throw FormatError("This project was made by a newer version of Arranger Bench.") }
+        var seconds = 0.0, bytes = 0
+        for z in stored.project.banks.flatMap(\.zones) { if let a = stored.audio[z.id.uuidString] { seconds += Double(a.frames) / Double(max(1, z.sampleRate)); bytes += a.frames * a.channels * 2 } }
+        return (stored.project, seconds, bytes, (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast, mark(json, url).id)
     }
 
     private static func read(_ url: URL) throws -> (project: Project, warnings: [String], id: UUID?) {
@@ -341,6 +356,8 @@ extension Project {
                 return z
             }
         }
+        let own = clamp(stored.own ?? 0, 0, stored.project.banks.count), extra = stored.project.banks.suffix(own).filter { !$0.zones.isEmpty && $0.soundID != nil }
+        stored.project.banks.removeLast(own); stored.project.sounds = extra.isEmpty ? nil : Array(extra)
         if stored.project.banks.isEmpty { stored.project.banks = [Multisample(name: "New Multisample")] }
         stored.project.style.sanitize()
         return (stored.project, warnings, mark(json, url).id)

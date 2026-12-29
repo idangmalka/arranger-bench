@@ -42,6 +42,7 @@ struct ChecklistPanel: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 5) { if c.kind.needsALook { WarningMark() }; Text(c.title).fontWeight(.medium) }
             Text(c.advice).font(.callout).foregroundStyle(.secondary)
+            if c.kind == .own { Button("Export Your Sounds…") { model.exportOwnSounds() }.controlSize(.small).help("Shows them in Samples and opens the export there, to put them on the keyboard") }
             DisclosureGroup(isExpanded: Binding(get: { open.contains(c.kind) }, set: { if $0 { open.insert(c.kind) } else { open.remove(c.kind) } })) {
                 if open.contains(c.kind) { places(c) }
             } label: { Text(Self.count(c)).font(.callout) }

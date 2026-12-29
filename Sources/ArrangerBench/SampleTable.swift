@@ -132,8 +132,36 @@ struct MultisampleList: View {
                     }.tag(i).accessibilityElement(children: .ignore).accessibilityLabel("\(m.name), \(m.zones.count) sample\(m.zones.count == 1 ? "" : "s")")
                 }.onMove { model.moveMultisamples($0, to: $1) }
             }
+            if !model.own.entries.isEmpty {
+                Section("My Sounds") { ForEach(model.own.entries) { MySound(entry: $0) } }
+            }
         }
         .listStyle(.sidebar).onDeleteCommand { model.removeMultisample() }.accessibilityLabel("Multisamples")
+    }
+}
+
+/// A sound that is kept from one start to the next. It is read from the disk only when it is wanted.
+private struct MySound: View {
+    @EnvironmentObject var model: AppModel
+    let entry: SoundShelf.Entry
+    var body: some View {
+        let isOpen = model.banks.contains { $0.soundID == entry.id }
+        HStack(spacing: 4) {
+            Text(entry.name).lineLimit(1).foregroundStyle(isOpen ? .secondary : .primary)
+            Spacer(minLength: 0)
+            Menu { items(isOpen) } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).foregroundStyle(.secondary).fixedSize().accessibilityLabel("\(entry.name), actions")
+        }
+        .contentShape(Rectangle()).onTapGesture(count: 2) { model.openSound(entry.id) }
+        .contextMenu { items(isOpen) }
+        .help("\(entry.name): \(many(entry.samples, "sample")), \(seconds(entry.seconds)), \(bytes(entry.bytes)). Double-click to open it.")
+        .accessibilityElement(children: .contain)
+    }
+    @ViewBuilder private func items(_ isOpen: Bool) -> some View {
+        Button(isOpen ? "Show" : "Open") { model.openSound(entry.id) }
+        Menu("Use in Style") { ForEach(StyleTrack.allCases) { t in Button(t.title) { model.useSound(entry.id, on: t); model.workspace = .styles } } }
+        Divider()
+        Button("Delete from My Sounds…") { model.forgetSound(entry) }
     }
 }
 

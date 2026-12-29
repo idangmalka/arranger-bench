@@ -8,7 +8,7 @@ struct SamplesView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if model.banks.count > 1 {
+            if model.banks.count > 1 || !model.own.entries.isEmpty {
                 MultisampleList().frame(width: 180)
                 Divider()
             }
@@ -49,9 +49,16 @@ struct SamplesView: View {
                 Button("New Multisample") { model.addMultisample(copy: false) }
                 Button("Duplicate “\(model.current.name)”") { model.addMultisample(copy: true) }
                 Button("Delete “\(model.current.name)”") { model.removeMultisample() }
+                Divider()
+                Button("Import Samples as a New Sound…") { model.importSounds(for: nil) }
+                Button("Keep “\(model.current.name)” in My Sounds") { model.keepInMySounds() }.disabled(model.current.zones.isEmpty || model.isKept)
             } label: { Text("Multisample") }
                 .fixedSize()
             NameField(label: "Multisample name", value: model.current.name) { n in model.editSamples("Rename") { $0.name = n } }.frame(maxWidth: 200)
+            if !model.current.zones.isEmpty {
+                Menu("Use in Style") { ForEach(StyleTrack.allCases) { t in Button(t.title) { model.useCurrentSound(on: t) } } }
+                    .fixedSize().help("Play a track of the style with “\(model.current.name)”")
+            }
             Spacer()
             if !model.current.zones.isEmpty {
                 Button { finding.toggle() } label: { Image(systemName: "magnifyingglass") }.keyboardShortcut("f", modifiers: [.command, .option])
