@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// Turns a line of the library into sound: finds the decoder's numbers, joins the sides and settles the loop.
 ///
@@ -39,8 +40,13 @@ public actor LibraryAudio {
 
     private let asked = DiskQueue(width: 2), later = DiskQueue(width: 2)
     private var memory: Memory
-    private var hashes: [SampleRef: String] = [:], held: [(ref: SampleRef, codes: [UInt8])] = [], offered: [[SampleRef]: [[Coefficients?]]] = [:]
-    private var waiting = 0, wanted: [SampleRef] = [], measured: [SampleRef: Coefficients] = [:], strangers = Set<SampleRef>(), trial: Task<Trial, any Error>?, saving: Task<Void, Never>?
+    private var hashes: [SampleRef: String] = [:], held: [(ref: SampleRef, codes: [UInt8])] = [], inHand: [SampleRef: [UInt8]] = [:], offered: [[SampleRef]: [[Coefficients?]]] = [:]
+    /// How many requests of the person are being served. The search in the background holds still for them.
+    private var waiting = 0 { didSet { guests.set(waiting) } }
+    private let guests = Guests()
+    /// How many recordings the background still has in hand. None when it is done.
+    var inHandCount: Int { inHand.count }
+    private var wanted: [SampleRef] = [], measured: [SampleRef: Coefficients] = [:], strangers = Set<SampleRef>(), trial: Task<Trial, any Error>?, saving: Task<Void, Never>?
 
     /// `cache` is the file where found numbers are kept between visits. The choices by ear go into a file of their own beside it.
     public init(library: BankLibrary, store: SampleStore, keyMap: KorgKeyMap?, cache: URL?) {
@@ -155,15 +161,18 @@ public actor LibraryAudio {
         // Even the shortest one has to be read and searched.
         let sizes = work.map { r in Self.refs(r).reduce(0.0) { $0 + 10_000 + Double(library[$1].frames) } }, all = max(1, sizes.reduce(0, +))
         let places = Dictionary(work.indices.map { (work[$0].left, $0) }) { a, _ in a }
+        // A search needs about 20 bytes for every frame, so only so many frames are in hand at once, or one recording that is longer.
+        let width = max(2, ProcessInfo.processInfo.activeProcessorCount - 2)
+        var frames = 0.0, running = 0
         var now = Progress(done: rows.count - work.count), told = ContinuousClock.now, next = 0, size = 0.0, taken = [Bool](repeating: false, count: work.count)
         do {
             try await withThrowingTaskGroup(of: (Int, [Side]).self) { group in
-                func add() {
-                    var i: Int?
-                    while i == nil, let w = wanted.popLast() { if let p = places[w], !taken[p] { i = p } }
-                    while i == nil, next < work.count { if !taken[next] { i = next }; next += 1 }
-                    guard let i else { return }
-                    taken[i] = true
+                /// False when nothing is left, or when what comes next has to wait for room.
+                func add() -> Bool {
+                    while let w = wanted.last, places[w].map({ taken[$0] }) ?? true { wanted.removeLast() }
+                    while next < work.count, taken[next] { next += 1 }
+                    guard running < width, let i = wanted.last.map({ places[$0]! }) ?? (next < work.count ? next : nil), running == 0 || frames + sizes[i] <= Self.mostAtOnce else { return false }
+                    taken[i] = true; running += 1; frames += sizes[i]
                     let r = work[i]
                     group.addTask(priority: .utility) {
                         while await self.waiting > 0 { try await Task.sleep(for: .milliseconds(20)) }
@@ -172,14 +181,16 @@ public actor LibraryAudio {
                             return (i, [])
                         }
                     }
+                    return true
                 }
-                for _ in 0..<max(2, ProcessInfo.processInfo.activeProcessorCount) { add() }
+                while add() {}
                 while let (i, sides) = try await group.next() {
+                    running -= 1; frames -= sizes[i]
                     now.done += 1; size += sizes[i]; now.share = size / all
                     for s in sides { if let c = s.standing { now.found[s.ref] = c } }
                     if told.duration(to: .now) > .milliseconds(150) { progress(now); told = .now; saveSoon() }
                     try Task.checkCancellation()
-                    add()
+                    while add() {}
                 }
             }
         } catch {
@@ -190,6 +201,9 @@ public actor LibraryAudio {
         progress(now)
         await save()
     }
+
+    /// Frames, in both sides together.
+    private static let mostAtOnce = 8e6
 
     // MARK: Finding the numbers
 
@@ -225,20 +239,21 @@ public actor LibraryAudio {
     private func side(_ ref: SampleRef, _ hurry: DispatchQoS.QoSClass) async throws -> Side {
         let s = library[ref]
         guard s.encoding == .compressed8 else { return Side(ref: ref, isCompressed: false) }
+        defer { if hurry == .utility { inHand[ref] = nil } }
         let named = numbers[name(ref)] ?? [], trial = named.isEmpty ? .wrong : try await tryKeyMap()
         if trial == .right, named.count == 1, try await isAlone(ref, hurry) { return Side(ref: ref, solution: Solution(named[0], .exact)) }
 
         let h = try await hash(ref, hurry)
-        var side = Side(ref: ref, solution: memory.solution(h), codes: held.first { $0.ref == ref }?.codes)
+        var side = Side(ref: ref, solution: memory.solution(h), codes: hurry == .utility ? nil : held.first { $0.ref == ref }?.codes)
         if side.solution?.certainty ?? .check == .check || memory.choice(h)?.pick == .unheard, !memory.saved.silent.contains(h), let c = try await copied(ref, hurry) {
             side.solution = Solution(c, .proved)
             memory.saved.solutions[h] = side.solution; memory.changed = true
         }
         if side.solution == nil, !memory.saved.silent.contains(h) {
-            let codes = try await codes(ref, hurry)
-            side.codes = codes
+            let codes = try await codes(ref, hurry), guests = hurry == .utility ? guests : nil
+            if hurry != .utility { side.codes = codes }
             let found = try await Self.compute(hurry) { flag in
-                let s = codes.withUnsafeBufferPointer { KorgCompression.recover($0) { flag.isOn } }
+                let s = codes.withUnsafeBufferPointer { KorgCompression.recover($0) { guests?.wait(flag); return flag.isOn } }
                 try flag.check()
                 return s
             }
@@ -280,6 +295,8 @@ public actor LibraryAudio {
         if others.isEmpty { return true }
         let h = try await hash(ref, hurry)
         for o in others {
+            // It may have no line of its own in the list, and then nobody else lets go of what was read here.
+            defer { if hurry == .utility { inHand[o] = nil } }
             // One that can't be read could be any recording.
             guard library[o].frames == library[ref].frames else { return false }
             do { if try await hash(o, hurry) != h { return false } } catch is BankError { return false }
@@ -306,7 +323,7 @@ public actor LibraryAudio {
                             let named = numbers[name(ref)]![0]
                             group.addTask {
                                 let codes: [UInt8]
-                                do { codes = try await self.codes(ref, .userInitiated, keep: false) } catch let e as BankError { if case .unavailable = e { throw e }; return nil }
+                                do { codes = try await self.read(ref, .userInitiated) } catch let e as BankError { if case .unavailable = e { throw e }; return nil }
                                 return try await Self.compute(.userInitiated) { flag in
                                     let own = codes.withUnsafeBufferPointer { KorgCompression.recover($0) { flag.isOn } }
                                     try flag.check()
@@ -354,16 +371,22 @@ public actor LibraryAudio {
         return h
     }
 
-    /// The codes of a recording as the bank has them. The last few stay in memory, because listening needs them several times.
-    private func codes(_ ref: SampleRef, _ hurry: DispatchQoS.QoSClass, keep: Bool = true) async throws -> [UInt8] {
+    /// The codes of a recording as the bank has them. The last few stay in memory, because listening needs them several times. Those
+    /// read for the background stay only until it is done with that side.
+    private func codes(_ ref: SampleRef, _ hurry: DispatchQoS.QoSClass) async throws -> [UInt8] {
         if let i = held.firstIndex(where: { $0.ref == ref }) { let h = held.remove(at: i); held.append(h); return h.codes }
-        let s = library[ref], bank = library.banks[ref.bank], source = BankIndex(url: bank.url, stamp: bank.stamp, samples: [], missing: [])
-        let codes = try await (hurry == .utility ? later : asked).run { try source.codes(s, $0) }
-        guard keep, !held.contains(where: { $0.ref == ref }) else { return codes }
+        if let c = inHand[ref] { return c }
+        let codes = try await read(ref, hurry)
+        if hurry == .utility { inHand[ref] = codes; return codes }
+        guard !held.contains(where: { $0.ref == ref }) else { return codes }
         held.append((ref, codes))
-        var room = 64 << 20
+        var room = 16 << 20
         if let last = held.lastIndex(where: { room -= $0.codes.count; return room < 0 }) { held.removeFirst(min(last + 1, held.count - 1)) }
         return codes
+    }
+    private func read(_ ref: SampleRef, _ hurry: DispatchQoS.QoSClass) async throws -> [UInt8] {
+        let s = library[ref], bank = library.banks[ref.bank], source = BankIndex(url: bank.url, stamp: bank.stamp, samples: [], missing: [])
+        return try await (hurry == .utility ? later : asked).run { try source.codes(s, $0) }
     }
 
     /// The sound of each side with each of its pairs.
@@ -410,7 +433,7 @@ public actor LibraryAudio {
         /// Everything in here can be found again, so a file that can't be read or is from another version is simply replaced.
         struct Saved: Codable {
             /// Goes up when the search gets better, so that old answers are looked for again.
-            static let current = 3
+            static let current = 4
             var version = current
             /// All by a hash of the codes, so copies of a recording and copies of the folder share them.
             var solutions: [String: Solution] = [:], silent: Set<String> = []
@@ -514,6 +537,14 @@ public actor LibraryAudio {
         await work.value
         if saving == work { saving = nil }
     }
+}
+
+/// Lets the work in the background see that the person is waiting for something.
+private final class Guests: Sendable {
+    private let since = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+    func set(_ n: Int) { since.withLock { $0 = n == 0 ? nil : $0 ?? .now } }
+    /// Comes back when nobody waits any more, or after a moment: a long row of requests, as for the waveforms on screen, must not stop everything.
+    func wait(_ flag: CancelFlag) { while let s = since.withLock({ $0 }), s.duration(to: .now) < .milliseconds(150), !flag.isOn { usleep(3000) } }
 }
 
 private extension CancelFlag { var isOn: Bool { (try? check()) == nil } }

@@ -263,7 +263,7 @@ private final class SoundCache: @unchecked Sendable {
             if let k = kept.first(where: { $0.ref == r }) { return k.sound }
             let x = Self.read(library[r], library.banks[r.bank])
             kept.append((r, x))
-            while kept.count > 12 || kept.count > 1 && kept.reduce(0, { $0 + ($1.sound?.count ?? 0) }) > 16 << 20 { kept.removeFirst() }
+            while kept.count > 12 || kept.count > 1 && kept.reduce(0, { $0 + ($1.sound?.count ?? 0) }) > 4 << 20 { kept.removeFirst() }
             return x
         }
     }

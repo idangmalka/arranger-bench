@@ -1,3 +1,4 @@
+import Accelerate
 import XCTest
 @testable import BenchCore
 
@@ -250,22 +251,22 @@ final class KorgRecoveryTests: XCTestCase {
     }
 
     func testAnAnswerThatNothingHoldsIsNotTrusted() throws {
-        // The right answer is lost in the noise here, and both methods agree on the only one left. The last one is too short.
+        // The right answer is nearly lost in the noise here, and both methods once agreed on a wrong one. The last one is too short.
         for (seed, frames) in [(27, 3000), (656, 4000), (1272, 4000), (4, 1000)] {
             var g = FakeKorg.Random(seed)
             let r = try judge(FakeKorg.burst(&g, frames: frames, silence: false))
-            XCTAssertGreaterThan(r.possible, 30); XCTAssertLessThan(r.got, 20); XCTAssertEqual(r.certainty, .check, "\(seed)")
+            XCTAssertGreaterThan(r.possible, 30); XCTAssertTrue(r.got > 20 || r.certainty == .check, "\(seed): \(r)")
         }
     }
 
     func testAgreementAloneIsNotTrusted() throws {
-        // Both methods agree on a wrong answer: too few loud frames for a hold against the noise, a rival left standing, a near miss
+        // Clips for which both methods agree on a wrong answer: too few loud frames for a hold against the noise, a rival left standing, a near miss
         // of the first method, or a bass note.
         for (kind, seeds) in [(FakeKorg.Other.plucked, [88, 146, 264]), (.filteredHit, [209, 669, 811]), (.fadeIn, [613, 1185]), (.bell, [286, 780, 2389, 5172]), (.organ, [1434, 2016, 2532, 4458]), (.voice, [16, 250, 771]), (.clipped, [1221])] {
             for seed in seeds {
                 var g = FakeKorg.Random(seed)
                 let r = try judge(FakeKorg.other(kind, &g, frames: 4000))
-                XCTAssertGreaterThan(r.possible, 25); XCTAssertLessThan(r.got, 20); XCTAssertEqual(r.certainty, .check, "\(kind) \(seed)")
+                XCTAssertGreaterThan(r.possible, 25); XCTAssertTrue(r.got > 20 || r.certainty == .check, "\(kind) \(seed): \(r)")
             }
         }
     }
@@ -277,6 +278,96 @@ final class KorgRecoveryTests: XCTestCase {
             let r = try judge(FakeKorg.note(&g, frames: frames, peak: peak))
             XCTAssertEqual(r.certainty, .recovered, "\(seed)"); XCTAssertGreaterThan(r.got, 20, "\(seed)")
         }
+    }
+
+    func testTheTrees() throws {
+        let t = KorgJudge.Table.shared, none = [Double](repeating: 0, count: KorgJudge.Table.signs)
+        XCTAssertEqual(t.count, 300)
+        // Whatever the signs are, the answer is a number, and the same one every time.
+        for x in [none, none.map { _ in -99 }, none.map { _ in 1e9 }, none.map { _ in .nan }] { XCTAssertTrue(t.score(x).isFinite); XCTAssertEqual(t.score(x), t.score(x)) }
+        // One tree by hand: a question about the first sign, then only answers.
+        var b: [UInt8] = [1, 0, 0, 0, 0x3F] + [UInt8](repeating: 0, count: KorgJudge.Table.signs - 1) + [0, 0] + (1..<31).flatMap { _ in [UInt8(0), 255] }
+        for i in 0..<32 { b += i < 16 ? [0xFF, 0x7F] : [0x01, 0x80] }
+        let one = KorgJudge.Table(Data(b).base64EncodedString())
+        XCTAssertEqual(one.count, 1); XCTAssertEqual(one.score(none), 1); XCTAssertEqual(one.score([0.5] + none.dropFirst()), 1); XCTAssertEqual(one.score([0.6] + none.dropFirst()), -1)
+    }
+
+    func testTheOrderOfTheListFollowsTheChance() throws {
+        // The best guess stands first, its doubt is what is left of its chance, and what is offered beside it sounds different.
+        var seen = 0
+        for seed in 0..<12 {
+            var g = FakeKorg.Random(seed)
+            let codes = FakeKorg.encode(FakeKorg.other(.plucked, &g, frames: 4000)), s = try XCTUnwrap(recover(codes))
+            guard s.certainty == .check else { continue }
+            seen += 1
+            let best = try XCTUnwrap(s.rated.max { $0.share < $1.share })
+            XCTAssertEqual(best.pair, s.coefficients); XCTAssertEqual(s.doubt, 1 - best.share, accuracy: 1e-12); XCTAssertLessThanOrEqual(s.alternatives.count, 3)
+            for a in s.alternatives { XCTAssertLessThan(codes.withUnsafeBufferPointer { KorgSecondOpinion.likeness($0, s.coefficients, a) }, 25) }
+        }
+        XCTAssertGreaterThan(seen, 3)
+    }
+
+    /// BENCH_DECODER=1 BENCH_BANKS=<folder of PCM banks>, release: the folder's own uncompressed recordings, encoded and searched. The numbers are known, so this
+    /// is the rate of wrong sounds that are not on the list. Only the second half of the banks: the trees learned from the first.
+    /// Many recordings there have their other side, a copy or a namesake in the first half, so those without are counted by themselves. Only they are new to the trees.
+    /// With BENCH_SIGNS=<file> it writes what the trees learn from instead, from the first half and from made-up sounds. See scripts/judge. The 532
+    /// compressed recordings with an uncompressed copy that they learned from too are not in it.
+    func testAFoldersOwnRecordings() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["BENCH_DECODER"] != nil, let path = env["BENCH_BANKS"] else { throw XCTSkip("Set BENCH_DECODER and BENCH_BANKS, in a release build") }
+        let urls = try FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil).filter { $0.pathExtension.uppercased() == "PCM" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let library = try await BankLibrary.index(urls), half = library.banks.count / 2, prints = try await library.fingerprints { _ in }, learning = env["BENCH_SIGNS"]
+        var seen = Set<UInt64>()
+        let all = library.refs.filter { library[$0].encoding == .pcm16Little && seen.insert(prints[$0]!).inserted && ($0.bank < half) == (learning != nil) }, lock = NSLock()
+        func right(_ x: [Double], _ codes: [UInt8], _ c: Pair, _ most: Double, _ room: Double) -> Bool { FakeKorg.quality(x, self.decode(codes, c)) >= min(most, FakeKorg.quality(x, self.decode(codes, FakeKorg.numbers(x))) - room) }
+        if let learning {
+            // One line for every answer: the clip, its fifth, whether it is right with 2 dB to spare, and the signs.
+            var lines: [String] = []
+            DispatchQueue.concurrentPerform(iterations: all.count + 12_000) { i in autoreleasepool {
+                let x: [Double], fifth: Int
+                if i < all.count {
+                    guard let sound = try? library.banks[all[i].bank].decode(library[all[i]], coefficients: nil, nil)[0] else { return }
+                    x = sound.map { Double($0) * 32768 }; fifth = all[i].bank * 5 / half
+                } else {
+                    var g = FakeKorg.Random(5_000_000 + i)
+                    let k = i % 12, j = i / 12, peak = [300.0, 1000, 3000, 10000, 30000][j % 5]
+                    x = k < 8 ? FakeKorg.other(FakeKorg.Other.allCases[k], &g) : k < 10 ? FakeKorg.note(&g, peak: peak) : k == 10 ? FakeKorg.burst(&g, silence: false) : FakeKorg.signal(FakeKorg.Signal.allCases[j % 5], &g)
+                    fifth = j % 5
+                }
+                let codes = FakeKorg.encode(x)
+                guard let found = codes.withUnsafeBufferPointer({ p -> [(pair: Pair, signs: [Double], isAgreed: Bool)]? in
+                    let r = KorgRecovery(p)
+                    guard !KorgCompression.isSilent(p), let first = try? r.search(), first.confidence != .proved else { return nil }
+                    return try? KorgJudge(p, r, first, isCancelled: { false }).evidence()
+                }) else { return }
+                let text = found.map { a in "\(i) \(fifth) \(right(x, codes, a.pair, 22, 1.5) ? 1 : 0) 1 " + a.signs.map { String(format: "%.6g", $0) }.joined(separator: " ") }
+                lock.withLock { lines += text }
+            } }
+            return try (["\(lines.count) \(KorgJudge.Table.signs)"] + lines).joined(separator: "\n").appending("\n").write(toFile: learning, atomically: true, encoding: .utf8)
+        }
+        // Known to the trees: a name from the first half, whichever side it names, or a start that sounds like one there at any level.
+        func stem(_ r: SampleRef) -> String { library[r].name.trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: #"[\s(._-]*[lr]\)?$"#, with: "", options: .regularExpression) }
+        func start(_ r: SampleRef) -> [Float] {
+            guard let x = try? library.banks[r.bank].decode(library[r], coefficients: nil, nil)[0], let top = x.map(abs).max(), top > 0, let at = x.firstIndex(where: { abs($0) > top * 0.1 }) else { return [] }
+            let d = (at..<at + 1024).map { $0 + 1 < x.count ? x[$0 + 1] - x[$0] : 0 }, all = sqrt(vDSP.sumOfSquares(d))
+            return all > 0 ? vDSP.divide(d, all) : []
+        }
+        let names = Set(library.refs.filter { $0.bank < half }.map(stem)), learned = library.refs.filter { $0.bank < half && library[$0].encoding == .pcm16Little }
+        var starts = [[Float]](repeating: [], count: learned.count), prior = Set<UInt64>()
+        DispatchQueue.concurrentPerform(iterations: learned.count) { i in autoreleasepool { let s = start(learned[i]); lock.withLock { starts[i] = s } } }
+        for r in library.refs where names.contains(stem(r)) { prior.insert(prints[r]!) }
+        let known = starts.filter { !$0.isEmpty }, before = prior
+        var sure = 0, wrong = 0, listed = 0, guessed = 0, new = 0, newWrong = 0
+        DispatchQueue.concurrentPerform(iterations: all.count) { i in autoreleasepool {
+            guard let sound = try? library.banks[all[i].bank].decode(library[all[i]], coefficients: nil, nil)[0] else { return }
+            let x = sound.map { Double($0) * 32768 }, codes = FakeKorg.encode(x)
+            guard let r = self.recover(codes) else { return }
+            let ok = right(x, codes, r.coefficients, 20, 3), own = start(all[i])
+            let isNew = r.certainty != .check && !before.contains(prints[all[i]]!) && !own.isEmpty && !known.contains { vDSP.dot($0, own) > 0.95 }
+            lock.withLock { if r.certainty == .check { listed += 1; if ok { guessed += 1 } } else { sure += 1; if !ok { wrong += 1 }; if isNew { new += 1; if !ok { newWrong += 1 } } } }
+        } }
+        print("DECODER the folder's own recordings, second half: \(all.count), sure \(sure) of which wrong \(wrong), to check \(listed) of which right \(guessed). Without a side, copy or namesake in the first half: sure \(new) of which wrong \(newWrong)")
+        XCTAssertGreaterThan(sure, 0); XCTAssertLessThanOrEqual(Double(wrong), Double(sure) * 0.002); XCTAssertLessThanOrEqual(Double(newWrong), Double(new) * 0.005)
     }
 
     func testQuickSumsAreTheSlowOnes() {
@@ -319,8 +410,8 @@ final class KorgRecoveryTests: XCTestCase {
         }
     }
 
-    /// What the app says above the list to check: a best guess is right about 2 times in 3, 9 in 10 near its end and 4 in 10 at its top.
-    /// Asked for like the one below. On 10,318 of 14,000 clips that came on the list, 7,042 were right (68%): 89% of the least doubtful two fifths, 39% of the most doubtful fifth.
+    /// What the app says above the list to check: a best guess is right about 6 times in 7, nearly always near its end and half the time at its top.
+    /// Asked for like the one below. Of 14,000 clips 8,389 came on the list, and 86% of those were right: 99% of the least doubtful two fifths, 49% of the most doubtful fifth.
     func testWhatABestGuessIsWorth() throws {
         guard ProcessInfo.processInfo.environment["BENCH_DECODER"] != nil else { throw XCTSkip("Set BENCH_DECODER=1, in a release build") }
         let kinds = FakeKorg.Signal.allCases, others = FakeKorg.Other.allCases, lock = NSLock()
@@ -337,7 +428,7 @@ final class KorgRecoveryTests: XCTestCase {
         func share(_ s: ArraySlice<(doubt: Double, right: Bool)>) -> Double { Double(s.filter(\.right).count) / Double(s.count) }
         let n = seen.count, all = share(seen[...]), low = share(seen[..<(n * 2 / 5)]), high = share(seen[(n * 4 / 5)...])
         print("DECODER best guesses to check: \(n), right \(all), least doubtful \(low), most doubtful \(high)")
-        XCTAssertEqual(all, 0.68, accuracy: 0.03); XCTAssertEqual(low, 0.89, accuracy: 0.03); XCTAssertEqual(high, 0.39, accuracy: 0.04)
+        XCTAssertEqual(all, 0.86, accuracy: 0.02); XCTAssertGreaterThan(low, 0.97); XCTAssertEqual(high, 0.49, accuracy: 0.04)
     }
 
     /// Many clips. Too slow without the optimiser, so only on request: BENCH_DECODER=1 swift test -c release -Xswiftc -enable-testing
@@ -376,21 +467,21 @@ final class KorgRecoveryTests: XCTestCase {
             let s = run("notes, peak \(Int(peak))", 1000) { var g = FakeKorg.Random(20_000 + 1000 * j + $0); return FakeKorg.note(&g, peak: peak) }
             XCTAssertLessThanOrEqual(Double(s.sure - s.sureRight), Double(s.sure) * 0.01, "\(peak)"); XCTAssertEqual(s.proved, s.provedRight, "\(peak)")
         }
-        // The promise of the list to check: of all that is not on it, no more than 1 in 200 is wrong. And most right ones stay off it.
+        // The promise of the list to check: of all that is not on it, no more than 1 in 1,000 is wrong. And most right ones stay off it.
         let mixed = run("everything", 6500) { i in
             var g = FakeKorg.Random(700_000 + i)
             return i % 2 == 0 ? FakeKorg.note(&g, peak: [300.0, 1000, 3000, 10000, 30000][i / 2 % 5]) : i % 4 == 1 ? FakeKorg.burst(&g, silence: false) : FakeKorg.signal(kinds[i / 4 % 5], &g)
         }
-        XCTAssertLessThanOrEqual(Double(mixed.sure - mixed.sureRight), Double(mixed.sure) * 0.005); XCTAssertGreaterThan(mixed.sure, 2000)
-        // And with sounds of other kinds. The wrong ones may not be more than with the rule of version 66d268a, counted on the same clips.
-        let before = [FakeKorg.Other.plucked: 98, .filteredHit: 24, .bandLimited: 3, .fadeIn: 0, .bell: 14, .clipped: 2, .organ: 21, .voice: 0]
+        XCTAssertLessThanOrEqual(Double(mixed.sure - mixed.sureRight), Double(mixed.sure) * 0.001); XCTAssertGreaterThan(mixed.sure, 3000)
+        // And with sounds of other kinds. None of a kind may be wrong much more often than when this was written.
+        let before = [FakeKorg.Other.plucked: 3, .filteredHit: 3, .bandLimited: 3, .fadeIn: 0, .bell: 5, .clipped: 2, .organ: 10, .voice: 0]
         var others = Score()
         for (j, k) in FakeKorg.Other.allCases.enumerated() {
             let s = run("\(k)", 5000) { var g = FakeKorg.Random(300_000 + 10_000 * j + $0); return FakeKorg.other(k, &g) }
             XCTAssertLessThanOrEqual(s.sure - s.sureRight, before[k]!, "\(k)"); others.sure += s.sure; others.sureRight += s.sureRight
         }
         print("DECODER other kinds: recovered or better \(others.sure), wrong \(others.sure - others.sureRight)")
-        XCTAssertLessThanOrEqual(Double(others.sure - others.sureRight), Double(others.sure) * 0.005); XCTAssertGreaterThan(others.sure, 7000)
+        XCTAssertLessThanOrEqual(Double(others.sure - others.sureRight), Double(others.sure) * 0.001); XCTAssertGreaterThan(others.sure, 12_000)
         let tails = run("quiet notes with silence", 1000) { var g = FakeKorg.Random(30_000 + $0); return FakeKorg.note(&g, peak: $0 % 2 == 0 ? 300 : 1000) + [Double](repeating: 0, count: 2000) }
         XCTAssertGreaterThan(tails.proved, 500); XCTAssertEqual(tails.proved, tails.provedRight)
     }

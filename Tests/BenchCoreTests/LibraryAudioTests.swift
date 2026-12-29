@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import BenchCore
 
@@ -376,6 +377,60 @@ final class LibraryAudioTests: XCTestCase {
         let c = try await all.clip(recording(l, 0))
         XCTAssertEqual(c.certainty, .proved)
         do { _ = try await all.clip(recording(l, 0, bank: 1)); XCTFail("The bank has changed") } catch { XCTAssertEqual(error as? BankError, .changed("RAM02.PCM")) }
+    }
+
+    func testTheBackgroundLetsGoOfWhatItRead() async throws {
+        // Two recordings and a copy go by one id. The copy has no line of its own.
+        let codes = [Self.sure, Self.burst(42)].map { FakeKorg.encode($0) }, l = try await library([[S(name: "A", codes: codes[0], id: 9), S(name: "A again", codes: codes[0], id: 9), S(name: "B", codes: codes[1], id: 9)]])
+        var map = KorgKeyMap(layout: .pa4x); map.samples = [.init(id: 9, name: "", root: 60, rate: 44100, compressed: true, coefficients: FakeKorg.numbers(Self.sure))]
+        let all = audio(l, map)
+        try await all.prepare([recording(l, 0), recording(l, 2)]) { _, _ in }
+        let left = await all.inHandCount
+        XCTAssertEqual(left, 0)
+    }
+
+    func testTheBackgroundGoesOnAfterListening() async throws {
+        // Many requests at once, half of them given up, while the search runs. It has to finish, and a choice made meanwhile has to stay.
+        let s = [S(name: "Hit", codes: FakeKorg.encode(Self.unsure))] + (0..<80).map { S(name: "P\($0)", codes: FakeKorg.encode(Self.burst(500 + $0, 4000))) }
+        let l = try await library([s]), all = audio(l, cache: true), rows = s.indices.map { recording(l, $0) }, done = expectation(description: "done"), log = Log()
+        let offered = try await all.answers(rows[0])
+        let job = Task { try await all.prepare(rows) { log.add($0, $1) }; done.fulfill() }
+        await withTaskGroup(of: Void.self) { g in
+            for i in 0..<160 {
+                g.addTask {
+                    let t = Task { _ = try await all.clip(rows[i % rows.count]) }
+                    if i % 2 == 0 { try? await Task.sleep(for: .milliseconds(i % 7)); t.cancel() }
+                    _ = try? await t.value
+                }
+            }
+            g.addTask { await all.choose(1, for: rows[0]) }
+        }
+        await fulfillment(of: [done], timeout: 60)
+        try await job.value
+        XCTAssertEqual(log.state.done, rows.count)
+        let left = await all.inHandCount, kept = try await audio(l, cache: true).clip(rows[0])
+        XCTAssertEqual(left, 0); XCTAssertEqual(kept.zone.channels, offered[1].zone.channels); XCTAssertEqual(kept.certainty, .recovered)
+    }
+
+    func testAChoiceFromBeforeTheNewSearchStays() async throws {
+        // The numbers of the version before are looked for again. What the person chose then still counts, also over an answer that is now sure.
+        let l = try await library([[S(name: "Hit", codes: FakeKorg.encode(Self.unsure)), S(name: "Sure", codes: FakeKorg.encode(Self.sure))]]), cache = dir.appendingPathComponent("cache/numbers.plist")
+        let first = audio(l, cache: true), offered = try await first.answers(recording(l, 0)), sure = try await first.clip(recording(l, 1))
+        XCTAssertEqual(sure.certainty, .recovered)
+        await first.choose(1, for: recording(l, 0))
+        let file = dir.appendingPathComponent("cache/numbers.choices.plist")
+        var chosen = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any]), all = try XCTUnwrap(chosen["choices"] as? [String: Any])
+        let hash = SHA256.hash(data: FakeKorg.encode(Self.sure)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        all[hash] = try XCTUnwrap(all.values.first); chosen["choices"] = all
+        try PropertyListSerialization.data(fromPropertyList: chosen, format: .binary, options: 0).write(to: file)
+        var old = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: cache), format: nil) as? [String: Any])
+        old["version"] = 3
+        try PropertyListSerialization.data(fromPropertyList: old, format: .binary, options: 0).write(to: cache)
+        let next = audio(l, cache: true)
+        try await next.prepare([recording(l, 0), recording(l, 1)]) { _, _ in }
+        let hit = try await next.clip(recording(l, 0)), other = try await next.clip(recording(l, 1))
+        XCTAssertEqual(hit.zone.channels, offered[1].zone.channels); XCTAssertEqual(hit.certainty, .recovered)
+        XCTAssertNotEqual(other.zone.channels, sure.zone.channels, "the person's choice goes before the search")
     }
 
     func testStopsCleanly() async throws {

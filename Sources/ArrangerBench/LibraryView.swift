@@ -140,7 +140,7 @@ struct LibraryCheckIntro: View {
     @ObservedObject var library: LibraryModel
     @ObservedObject var side: LibrarySide
     /// The numbers are from made-up sounds, see `testWhatABestGuessIsWorth`.
-    static func worth(byDoubt: Bool) -> String { "Sound 1 is the best guess.\(byDoubt ? " The most doubtful come first." : "") With made-up sounds it was right about 2 times in 3: 4 in 10 of the most doubtful fifth, 9 in 10 of the least doubtful two fifths." }
+    static func worth(byDoubt: Bool) -> String { "Sound 1 is the best guess.\(byDoubt ? " The most doubtful come first." : "") With made-up sounds it was right about 6 times in 7: half of the most doubtful fifth, nearly all of the least doubtful two fifths." }
     static func lead(_ n: Int, more: Bool) -> String { "\(many(n, "recording"))\(more ? " so far" : "") \(n == 1 ? "plays" : "play") with a best guess, \(n == 1 ? "which can be wrong" : n < 10 ? "and any of them can be wrong" : "and some will be wrong")." }
     static func settling(_ s: LibraryModel.KeyMapState) -> String {
         switch s {

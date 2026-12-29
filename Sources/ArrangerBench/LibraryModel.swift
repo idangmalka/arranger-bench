@@ -100,7 +100,7 @@ struct AddRequest {
     var keyMapState: KeyMapState { folder.keyMap == nil ? .missing : keyMap != nil ? .read : wasRead ? .broken : .waiting }
 
     /// Decoded audio stays in memory up to this much. Whatever is on screen fits many times.
-    static let cacheBytes = 64 << 20
+    static let cacheBytes = 32 << 20
     static let mostToAdd = 500_000_000
     private var store = SampleStore(limit: LibraryModel.cacheBytes, width: 4)
     private var made: LibraryAudio?, folder = KorgFolder(), generation = 0
@@ -355,6 +355,9 @@ struct AddRequest {
                             return Dictionary(uniqueKeysWithValues: all.flatMap { g in g.map { ($0, g) } })
                         }
                         guard let c = await self?.keepingCorrections(better, library, .utility), let self, mine == self.generation else { return }
+                        // Reading every bank leaves much freed memory behind, which counts as used until it is given back.
+                        await Self.away(.utility) { _ = malloc_zone_pressure_relief(nil, 0) }
+                        guard mine == self.generation else { return }
                         self.twins = same
                         self.install(c, library)
                     }
@@ -608,9 +611,10 @@ struct AddRequest {
                 self.show(clip)
                 if play { self.start(clip.zone); self.lastStart = .now; self.lastDelay = self.lastStart - asked - wait }
                 self.readAhead(from: i)
-                let peaks = await Self.away { clip.zone.channels.map(WaveformPeaks.init) }
+                let (peaks, small) = await Self.away { let p = clip.zone.channels.map(WaveformPeaks.init); return (p, Self.outline(clip.zone, p)) }
                 guard !Task.isCancelled else { return }
                 self.focus?.peaks = peaks; self.focus?.version += 1
+                if self.outlines[r.left] == nil { self.outlines[r.left] = small; self.list.refreshWave(r.left) }
                 if let l = self.library { self.focus?.isRateMended = [r.left, r.right].contains { $0.map { l[$0].storedRate != nil } ?? false } }
                 if clip.certainty == nil {
                     let odd = await Self.away(.utility) { clip.zone.channels.contains { SampleDamage.suspiciousFrames($0) >= SampleDamage.limit } }
@@ -636,9 +640,7 @@ struct AddRequest {
     }
     private func show(_ clip: LibraryAudio.Clip) {
         focus?.zone = clip.zone; focus?.standing = clip.standing
-        guard let id = focus?.recording.left else { return }
-        if let c = clip.standing { learn([id: c]) }
-        if outlines[id] == nil { outlines[id] = Self.outline(clip.zone); list.refreshWave(id) }
+        if let id = focus?.recording.left, let c = clip.standing { learn([id: c]) }
     }
     private func start(_ z: Zone, from frame: Int = 0) {
         focus?.played = z.id
@@ -745,10 +747,10 @@ struct AddRequest {
     // MARK: Small waveforms
 
     /// 48 pairs of lowest and highest value, one byte each.
-    nonisolated static func outline(_ z: Zone) -> [Int8] {
+    nonisolated static func outline(_ z: Zone, _ peaks: [WaveformPeaks]? = nil) -> [Int8] {
         let n = z.frames
         guard n > 0 else { return [] }
-        let p = z.channels.map(WaveformPeaks.init)
+        let p = peaks ?? z.channels.map(WaveformPeaks.init)
         return (0..<48).flatMap { k -> [Int8] in
             let a = min(n * k / 48, n - 1), r = a..<max(a + 1, n * (k + 1) / 48), v = zip(p, z.channels).map { $0.range(r, of: $1) }
             return [Int8(max(-1, min(0, v.map(\.low).min()!)) * 127), Int8(min(1, max(0, v.map(\.high).max()!)) * 127)]
