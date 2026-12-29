@@ -3,86 +3,183 @@ import SwiftUI
 
 enum SampleFormat: String, CaseIterable, Identifiable {
     case korg = "Korg multisamples (KMP)", soundFont = "SoundFont (SF2)", wav = "WAV files", kit = "Drum kit samples"
+    case sound = "Pa5X Sound (TX16Wx), experimental"
     var id: Self { self }
     var about: String {
         switch self {
         case .korg: "The most dependable way into any Pa, KRONOS or Triton."
         case .soundFont: "One file. Works in most software, and on every Pa except the Pa3X."
         case .wav: "Plain samples with root key and loop stored inside."
-        case .kit: "One WAV per key, named by key, for building a Drum Kit on the keyboard."
+        case .kit: "One WAV per key and velocity layer, named by both, for building a Drum Kit on the keyboard."
+        case .sound: "Arrives as a finished Sound, with key map and velocity layers. For system 1.3 or later. Not yet tried on a keyboard."
         }
     }
+    static func offered(for m: KeyboardModel) -> [SampleFormat] { allCases.filter { $0 != .sound || m.readsTXPrograms } }
 }
 
 /// Everything a sample export will write, worked out before a folder is chosen.
 struct SamplePlan: Sendable {
     var files: [(path: String, data: Data)] = []
+    /// What will be missing, changed or refused.
     var notes: [String] = []
+    /// Facts about how the export is arranged.
+    var info: [String] = []
     var steps: [String] = []
     var items: [String] = []
 
     static func make(_ list: [Multisample], _ format: SampleFormat, _ model: KeyboardModel, name: String) throws -> SamplePlan {
-        var p = SamplePlan(), list = list
+        var p = SamplePlan(), list = list.filter { !$0.zones.isEmpty }
+        guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
         // Every file meant for a Korg must respect its limits, whatever the format.
         if format == .kit || format == .soundFont && model.isPa {
             list = try list.map { m in Multisample(name: m.name, zones: try m.zones.map { try Korg.prepare($0, &p.notes) }) }
         } else if format == .wav, list.contains(where: { $0.zones.contains { !KeyboardModel.sampleRates.contains($0.sampleRate) || $0.frames > KeyboardModel.maxSampleFrames } }) {
             p.notes.append("Some files are outside what Korg keyboards load: 11,025–48,000 Hz and about a million frames. They are exported unchanged.")
         }
-        if format != .korg, list.contains(where: { $0.zones.contains { $0.korgLevel != 0 } }) {
+        if format != .korg, format != .sound, list.contains(where: { $0.zones.contains { $0.korgLevel != 0 } }) {
             p.notes.append("Korg's level offsets are not included in this format, so the balance between samples may differ.")
         }
-        if format == .korg || format == .soundFont, list.contains(where: { $0.name == Multisample.unnamed && !$0.zones.isEmpty }) {
+        if format == .wav || format == .soundFont && !model.isPa {
+            for z in list.flatMap(\.zones) where z.peak > 1 { p.notes.append("“\(z.name)” is louder than full scale and will distort. Use Process > Normalize.") }
+        }
+        if format != .wav, format != .kit, list.contains(where: { $0.name == Multisample.unnamed }) {
             p.notes.append("The multisample still has no name of its own. Give it one first, because the keyboard lists it by name.")
         }
+        let stereo = list.contains { $0.zones.contains(where: \.isStereo) }, layered = list.contains { $0.layers().count > 1 }
         switch format {
         case .korg:
             let e = try Korg.export(list, named: name, for: model)
-            p.files = e.files; p.notes += e.notes; p.steps = model.sampleSteps(stereo: list.contains { $0.zones.contains(where: \.isStereo) }, layered: list.contains { $0.layers().count > 1 })
+            p.files = e.files; p.notes += e.notes; p.info = e.info; p.steps = model.sampleSteps(stereo: stereo, layered: layered)
             p.items = e.items.map { "\($0.file)  (\($0.about))" }
-        case .soundFont:
-            var out: [Multisample] = []
-            for m in list where !m.zones.isEmpty {
-                let layers = m.layers()
-                // Korg warns that instruments with overlapping zones may not import.
-                if layers.count > 1, model.isPa {
-                    for (i, l) in layers.enumerated() { out.append(Multisample(name: "\(m.name.prefix(16)) v\(i + 1)", zones: l.indices.map { m.zones[$0] })) }
-                    p.notes.append("“\(m.name)” was split into \(layers.count) instruments, one per velocity layer. Korg keyboards may refuse overlapping zones.")
-                } else { out.append(m) }
+        case .sound:
+            // Each Sound is imported on its own, so each has its own folder.
+            let top = clean(name)
+            var used = Set<String>()
+            for m in list {
+                let e = try TXProgram.export(m), own = e.files[0].path.split(separator: "/").first.map(String.init) ?? "Sound"
+                var folder = own, n = 2
+                while !used.insert(folder.lowercased()).inserted { folder = "\(own) \(n)"; n += 1 }
+                func place(_ path: String) -> String { (list.count > 1 ? top + "/" : "") + folder + path.dropFirst(own.count) }
+                p.files += e.files.map { (place($0.path), $0.data) }
+                p.items += e.items.map { "\(place($0.file))  (\($0.about))" }
+                p.notes += e.notes; p.info += e.info.map { list.count > 1 ? "“\(m.name)”: \($0)" : $0 }
             }
-            if model.isPa, out.contains(where: { $0.zones.contains(where: \.isStereo) }) {
+            p.steps = model.txSoundSteps()
+        case .soundFont:
+            var out: [Multisample] = [], names = Set<String>()
+            for m in list {
+                let layers = m.layers(), faults = m.velocityFaults()
+                p.notes += faults.silent.map { [$0] } ?? []; p.info += faults.doubled.map { [$0] } ?? []
+                if model.isPa, layers.contains(where: { l in
+                    var taken = Set<Int>()
+                    return l.indices.contains { i in let z = m.zones[i], keys = z.low...max(z.low, z.high); defer { taken.formUnion(keys) }; return !taken.isDisjoint(with: keys) }
+                }) { p.notes.append("In “\(m.name)”, some samples share keys. Korg says that the keyboard may refuse such a SoundFont. Use Map > Auto Map, or export Korg multisamples.") }
+                p.notes += Korg.oscillatorNote(m.name, layers: layers.count, sides: 1, for: model).map { [$0] } ?? []
+                // Velocity layers overlap on the same keys too.
+                let split = layers.count > 1 && model.isPa
+                // The names are cut short, and the keyboard lists instruments by them, so each must stay different.
+                var tag = "", again = 2
+                func titles() -> [String] {
+                    let marks: [String] = split ? layers.indices.map { tag + " v\($0 + 1)" } : [tag]
+                    return marks.map { SoundFont.instrumentName(m.name, $0) }
+                }
+                while !names.isDisjoint(with: titles().map { $0.lowercased() }) { tag = " \(again)"; again += 1 }
+                let own = titles(), full = own[0].hasPrefix(m.name) && tag.isEmpty ? "" : "“\(m.name)”"
+                names.formUnion(own.map { $0.lowercased() })
+                if split {
+                    for (title, l) in zip(own, layers) {
+                        out.append(Multisample(name: title, zones: l.indices.map { m.zones[$0] }))
+                        p.items.append("\(title)  (\(full.isEmpty ? "" : full + ", ")velocity \(l.range.lowerBound)–\(l.range.upperBound))")
+                    }
+                    p.info.append("“\(m.name)” was split into \(layers.count) instruments, one per velocity layer, because Korg keyboards may refuse overlapping zones.")
+                } else { out.append(Multisample(name: own[0], zones: m.zones)); p.items.append(own[0] + (full.isEmpty ? "" : "  (\(full))")) }
+            }
+            // Korg's Pa5X manual lists SoundFonts as mono or stereo. The older ones do not say.
+            if model.isPa, model != .pa5x, stereo {
                 p.notes.append("Stereo samples overlap inside a SoundFont. If the keyboard refuses the file, export Korg multisamples instead.")
             }
             if !model.readsSoundFonts { p.notes.append("The \(model.rawValue) manual does not list SoundFont import. Choose Korg multisamples.") }
             p.files = [("\(clean(name)).sf2", try SoundFont.write(out, name: name))]
-            p.items = out.map(\.name)
-            p.steps = model.isPa ? ["Copy the file to a USB stick and plug it into the keyboard.", "Open the Import page as for a KMP file, and select the SF2 file."] : []
+            p.steps = model.soundFontSteps(stereo: stereo, layered: layered)
         case .wav, .kit:
-            var used = Set<String>()
+            // Two kits can use the same keys, so each has its own folder and is built on its own.
+            let apart = format == .kit && list.count > 1
+            var used = Set<String>(), folders = Set<String>(), unknown = 0
             for m in list {
-                for z in format == .kit ? m.zones.sorted(by: { $0.low < $1.low }) : m.zones {
-                    let base = format == .kit ? String(format: "%03d ", z.low) + "\(noteName(z.low)) \(clean(z.name))" : clean(z.name)
+                var kit = clean(m.name), n = 2
+                while !folders.insert(kit.lowercased()).inserted { kit = "\(clean(m.name)) \(n)"; n += 1 }
+                let folder = clean(name) + (apart ? "/" + kit : "")
+                if apart { used = [] }
+                for z in format == .kit ? m.zones.sorted(by: { ($0.low, $0.velLow, $0.velHigh) < ($1.low, $1.velLow, $1.velHigh) }) : m.zones {
+                    var base = clean(z.name)
+                    if format == .kit {
+                        // Key and velocity come before the name, because the keyboard may cut long names at the end.
+                        let family = DrumFamily.named(in: z.name)
+                        if model == .pa5x {
+                            if family == nil { unknown += 1 }
+                            if let family, base.uppercased().hasPrefix(family.rawValue), base.count > 2 { base.removeFirst(2) }
+                        }
+                        let wide = z.high > z.low
+                        base = (model == .pa5x ? (family ?? .effect).rawValue : "") + String(format: wide ? "%03d-%03d " : "%03d ", z.low, z.high) + noteName(z.low) + (wide ? "-" + noteName(z.high) : "")
+                            + String(format: " v%03d-%03d ", z.velLow, max(z.velLow, z.velHigh)) + base
+                    }
                     var file = base, n = 2
                     while !used.insert(file.lowercased()).inserted { file = "\(base) \(n)"; n += 1 }
-                    p.files.append(("\(clean(name))/\(file).wav", AudioFiles.wav(z)))
-                    if format == .kit { p.items.append("\(noteName(z.low))\(z.high > z.low ? "–" + noteName(z.high) : ""): \(file).wav") }
+                    p.files.append(("\(folder)/\(file).wav", AudioFiles.wav(z)))
+                    if format == .kit { p.items.append("\(apart ? "Folder “\(kit)”, " : "")\(noteName(z.low))\(z.high > z.low ? "–" + noteName(z.high) : ""), velocity \(z.velLow)–\(max(z.velLow, z.velHigh)): \(file).wav") }
                 }
             }
-            if p.files.isEmpty { throw FormatError("There are no samples to export.") }
-            p.steps = format == .kit ? ["Copy the folder to a USB stick and load the WAV files in Sampling mode.", "Create a Drum Kit, and give each key below its sample."] : []
+            guard format == .kit else { break }
+            p.steps = model.drumKitSteps(layered: layered, wide: list.contains { $0.zones.contains { $0.high > $0.low } }, several: apart)
+            if model == .pa5x {
+                p.info.append("The first letter of each file name files the sample under a drum family: B_ bass drum, S_ snare, H_ hi-hat, T_ tom, C_ cymbal, L_ Latin, E_ ethnic, X_ special effects.")
+                if unknown > 0 { p.info.append("\(unknown) name\(unknown == 1 ? " does" : "s do") not say which kind of drum it is, so \(unknown == 1 ? "it goes" : "they go") under special effects. To change that, put a word such as Kick, Snare or Conga in the sample's name.") }
+            }
+            if let most = model.maxDrumLayers { for m in list {
+                var on = [Int](repeating: 0, count: 128)
+                for z in m.zones { for k in z.low...max(z.low, z.high) { on[k] += 1 } }
+                let full = (0..<128).filter { on[$0] > most }
+                if let k = full.first { p.notes.append("\(apart ? "In “\(m.name)”, " : "")\(noteName(k))\(full.count > 1 ? " and \(full.count - 1) more keys have" : " has") more than \(most) samples, the most velocity layers a Drum Kit key of the \(model.rawValue) can hold.") }
+            } }
         }
+        if format == .kit || format == .soundFont, model.isPa {
+            let zones = list.flatMap(\.zones)
+            p.notes += Korg.limitNotes(samples: format == .kit ? zones.count : zones.reduce(0) { $0 + $1.channels.count },
+                                       bytes: list.reduce(0) { $0 + $1.sampleBytes }, shortLoops: zones.filter(\.hasShortLoop).map(\.name), for: model)
+        }
+        var seen = Set<String>()
+        p.notes = p.notes.filter { seen.insert($0).inserted }
         return p
+    }
+    /// One line that says what will be written.
+    func summary(_ multisamples: Int) -> String {
+        let bytes = files.reduce(0) { $0 + $1.data.count }
+        return "\(files.count.formatted()) file\(files.count == 1 ? "" : "s"), \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)), \(multisamples) multisample\(multisamples == 1 ? "" : "s")"
     }
     static func clean(_ s: String) -> String {
         let t = s.components(separatedBy: CharacterSet(charactersIn: "/:\\*?\"<>|").union(.controlCharacters)).joined(separator: "-").trimmingCharacters(in: CharacterSet(charactersIn: " ."))
-        return t.isEmpty ? "Untitled" : String(t.prefix(80))
+        var cut = String(t.prefix(80))
+        // A file name holds 255 bytes, and some letters take many. The rest is room for a number and an ending.
+        while cut.utf8.count > 200 { cut.removeLast() }
+        cut = cut.trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        return cut.isEmpty ? "Untitled" : cut
     }
     func sheet(_ name: String, _ model: KeyboardModel) -> String {
-        var s = ["\(name): keyboard notes for \(model.rawValue)", "Written by Arranger Bench", "", "IMPORT"]
-        s += steps.enumerated().map { "\($0 + 1). \($1)" }
+        var s = ["\(name): keyboard notes for \(model.rawValue)", "Written by Arranger Bench"]
+        if !notes.isEmpty { s += ["", "CHECK FIRST"] + notes.map { "- " + $0 } }
+        s += ["", "IMPORT"] + steps.enumerated().map { "\($0 + 1). \($1)" }
         s += ["", "CONTENTS"] + items.map { "- " + $0 }
-        if !notes.isEmpty { s += ["", "CHECK"] + notes.map { "- " + $0 } }
+        if !info.isEmpty { s += ["", "GOOD TO KNOW"] + info.map { "- " + $0 } }
         return s.joined(separator: "\n") + "\n"
+    }
+}
+
+extension Style {
+    /// The sections an export will hold, in the words used on screen: "Variation 1 (3 chord variations), Break".
+    var exportedSections: [String] {
+        var out: [(String, Int)] = []
+        for p in exportedParts { if out.last?.0 == p.title { out[out.count - 1].1 += 1 } else { out.append((p.title, 1)) } }
+        return out.map { $1 > 1 ? "\($0) (\($1) chord variations)" : $0 }
     }
 }
 
@@ -92,8 +189,12 @@ struct ExportSheet: View {
     @AppStorage("sampleFormat") private var format = SampleFormat.korg
     @State private var everything = true
     @State private var plan: Result<SamplePlan, Error>?
+    @State private var showsContents = false
+    @State private var showsSteps = false
 
-    private var target: KeyboardModel { kind == .style && !model.keyboard.isPa ? .pa4x : model.keyboard }
+    private var target: KeyboardModel { kind == .style && !model.keyboard.isPa ? .pa5x : model.keyboard }
+    /// The chosen format, or the usual one where this keyboard cannot read it. The choice itself is kept.
+    private var active: SampleFormat { SampleFormat.offered(for: target).contains(format) ? format : .korg }
     private var list: [Multisample] { everything ? model.banks : [model.current] }
     private var name: String { everything && model.banks.count > 1 ? model.projectURL?.deletingPathExtension().lastPathComponent ?? model.current.name : model.current.name }
 
@@ -105,7 +206,7 @@ struct ExportSheet: View {
                     ForEach(KeyboardModel.allCases.filter { kind == .samples || $0.isPa }) { Text($0.rawValue).tag($0) }
                 }
                 if kind == .samples {
-                    Picker("Format", selection: $format) { ForEach(SampleFormat.allCases) { Text($0.rawValue).tag($0) } }
+                    Picker("Format", selection: Binding(get: { active }, set: { format = $0 })) { ForEach(SampleFormat.offered(for: target)) { Text($0.rawValue).tag($0) } }
                     if model.banks.count > 1 {
                         Picker("Export", selection: $everything) {
                             Text("All \(model.banks.count) multisamples").tag(true)
@@ -114,17 +215,17 @@ struct ExportSheet: View {
                     }
                 }
             }
-            if kind == .samples { Text(format.about).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            if kind == .samples { Text(active.about).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             Divider()
-            ScrollView { VStack(alignment: .leading, spacing: 10) { details }.frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 230)
+            ScrollView { VStack(alignment: .leading, spacing: 10) { details }.frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 250)
             HStack {
                 Spacer()
                 Button("Cancel") { model.export = nil }.keyboardShortcut(.cancelAction)
                 Button("Export…") { go() }.keyboardShortcut(.defaultAction).disabled(!ready)
             }
         }
-        .padding(20).frame(width: 540)
-        .task(id: "\(target.rawValue)\(format.rawValue)\(everything)") { await prepare() }
+        .padding(20).frame(width: 560)
+        .task(id: "\(target.rawValue)\(active.rawValue)\(everything)") { await prepare() }
     }
 
     private var ready: Bool {
@@ -138,45 +239,53 @@ struct ExportSheet: View {
         return []
     }
 
+    /// Problems first, then one line on what is written. The rest opens on request.
     @ViewBuilder private var details: some View {
         if kind == .samples, plan == nil {
             ProgressView("Preparing…").controlSize(.small)
         } else if case .failure(let e) = plan, kind == .samples {
-            Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red)
+            Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
         } else {
-            if kind == .style {
-                let parts = model.style.exportedParts
-                if !parts.isEmpty { Text("Sections: \(parts.map(\.marker).joined(separator: ", ")). Any other section already in the style on the keyboard stays as it is.").fixedSize(horizontal: false, vertical: true) }
-            } else if case .success(let p) = plan {
-                let bytes = p.files.reduce(0) { $0 + $1.data.count }
-                Text("\(p.files.count) file\(p.files.count == 1 ? "" : "s"), \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
+            let done = try? plan?.get()
+            ForEach(checks.prefix(most), id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+            if checks.count > most { Text("and \(checks.count - most) more, listed in the text file").foregroundStyle(.secondary) }
+            if checks.isEmpty { Label("No problems found for the \(target.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
+            if let done { Text(done.summary(list.filter { !$0.zones.isEmpty }.count)) }
+            if kind == .style, !model.style.exportedParts.isEmpty {
+                Text("1 MIDI file and a text file: \(model.style.exportedSections.joined(separator: ", ")). Any other section already in the style on the keyboard stays as it is.").fixedSize(horizontal: false, vertical: true)
             }
-            ForEach(checks, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true) }
+            ForEach(done?.info ?? [], id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
             let fileNotes = kind == .style ? model.style.fileNotes ?? [] : []
             if !fileNotes.isEmpty {
                 Text("From the original file").font(.headline).padding(.top, 4)
                 ForEach(fileNotes, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
             }
-            if checks.isEmpty, fileNotes.isEmpty { Label("Ready for the \(target.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
-            let steps = kind == .style ? model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? []
-            let items = kind == .style ? [] : (try? plan?.get())?.items ?? []
+            let items = done?.items ?? []
             if !items.isEmpty {
-                Text("Contents").font(.headline).padding(.top, 4)
-                ForEach(Array(items.prefix(40).enumerated()), id: \.offset) { Text($0.element).font(.callout).textSelection(.enabled) }
-                if items.count > 40 { Text("and \(items.count - 40) more, listed in the text file").font(.caption).foregroundStyle(.secondary) }
+                DisclosureGroup("Contents", isExpanded: $showsContents) {
+                    lines(items.prefix(40).map { $0 })
+                    if items.count > 40 { Text("and \(items.count - 40) more, listed in the text file").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
+                }
             }
             if !steps.isEmpty {
-                Text("On the keyboard").font(.headline).padding(.top, 4)
-                ForEach(Array(steps.enumerated()), id: \.offset) { Text("\($0.offset + 1). \($0.element)").fixedSize(horizontal: false, vertical: true) }
-                Text("These steps are also saved as a text file beside the export.").font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup("On the keyboard", isExpanded: $showsSteps) { lines(steps.enumerated().map { "\($0 + 1). \($1)" }) }
+                Text("The steps appear again after the export, and are saved as a text file beside it.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+    /// Without steps there is no text file, so nothing may be left out here.
+    private var most: Int { steps.isEmpty ? .max : 12 }
+    private var steps: [String] { kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
+    private func lines(_ text: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(text.enumerated()), id: \.offset) { Text($0.element).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
     }
 
     private func prepare() async {
         guard kind == .samples else { return }
         plan = nil
-        let list = list, format = format, keyboard = target, name = name
+        let list = list, format = active, keyboard = target, name = name
         let r = await Task.detached(priority: .userInitiated) { Result { try SamplePlan.make(list, format, keyboard, name: name) } }.value
         if !Task.isCancelled { plan = r }
     }
@@ -195,11 +304,11 @@ struct ExportSheet: View {
                 let plan = try self.plan!.get()
                 written = try Exporter.write(plan.files, sheet: plan.steps.isEmpty ? nil : plan.sheet(name, target), into: folder)
             }
+            let steps = steps
             model.export = nil
-            let steps = kind == .style ? model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? []
             // The sheet must close before another can open.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                model.notice = .init(title: "Exported “\(written.lastPathComponent)”", lines: steps.enumerated().map { "\($0 + 1). \($1)" }, reveal: written)
+                model.announce("Exported “\(written.lastPathComponent)”", steps.enumerated().map { "\($0 + 1). \($1)" }, reveal: written)
             }
         } catch { model.export = nil; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.fail("Export failed", error) } }
     }
@@ -219,10 +328,14 @@ enum Exporter {
             return (isKorg && !mark.isEmpty ? String(stem(t).prefix(8 - mark.count)) + mark : stem(t) + (mark.isEmpty ? "" : " " + mark)) + ext(t)
         }
         while tops.contains(where: { fm.fileExists(atPath: folder.appendingPathComponent(renamed($0)).path) }) { mark = "\(n)"; n += 1 }
-        var main = folder
+        var main = folder, made: [URL] = []
+        // These names were free, so everything under them is ours. Half an export must not pass for a whole one.
+        do {
         for f in files {
             var parts = f.path.split(separator: "/").map(String.init)
             parts[0] = renamed(parts[0])
+            let top = folder.appendingPathComponent(parts[0])
+            if !made.contains(top) { made.append(top) }
             let u = folder.appendingPathComponent(parts.joined(separator: "/"))
             try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
             try f.data.write(to: u, options: .atomic)
@@ -231,8 +344,12 @@ enum Exporter {
         if let sheet {
             var u = folder.appendingPathComponent("\(stem(main.lastPathComponent)) - keyboard notes.txt"), k = 2
             while fm.fileExists(atPath: u.path) { u = folder.appendingPathComponent("\(stem(main.lastPathComponent)) - keyboard notes \(k).txt"); k += 1 }
-            try Data(sheet.utf8).write(to: u, options: .atomic)
+                        // A changed folder name has to be right in the notes too.
+            let text = tops.reduce(sheet) { $0.replacingOccurrences(of: "- \($1)/", with: "- \(renamed($1))/") }
+            made.append(u)
+            try Data(text.utf8).write(to: u, options: .atomic)
         }
+        } catch { for u in made { try? fm.removeItem(at: u) }; throw error }
         return main
     }
 }

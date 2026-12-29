@@ -4,17 +4,65 @@ import Foundation
 /// Envelopes, filters and modulators are not carried over.
 public enum SoundFont {
     private enum Gen {
-        static let start = 0, end = 1, loopStart = 2, loopEnd = 3, startC = 4, endC = 12, pan = 17
+        static let start = 0, end = 1, loopStart = 2, loopEnd = 3, startC = 4, endC = 12, pan = 17, release = 38
         static let instrument = 41, keyRange = 43, velRange = 44, loopStartC = 45, attenuation = 48, loopEndC = 50
         static let coarse = 51, fine = 52, sampleID = 53, sampleModes = 54, scaleTuning = 56, rootKey = 58
     }
 
     // MARK: Write
 
+    /// An instrument name as the file holds it: 19 plain letters, with a mark that is never cut off.
+    public static func instrumentName(_ name: String, _ mark: String = "") -> String { asciiFold(name).prefix(19 - mark.count) + mark }
+
     public static func write(_ ms: Multisample) throws -> Data { try write([ms], name: ms.name) }
 
     /// Each multisample becomes one instrument with its own preset.
-    public static func write(_ list: [Multisample], name title: String) throws -> Data {
+    public static func write(_ list: [Multisample], name title: String) throws -> Data { try write(list, title, keys: nil) }
+
+    /// Apple's sampler plays the first 256 key ranges of a bank and silently leaves out the rest.
+    static let previewLimit = 256
+    /// It also goes no higher than the pitch of this key. Keys above it borrow the difference from the root.
+    private static let previewTop = 120
+    /// Whether a key needs a range of its own in the preview.
+    private static func alone(_ z: Zone, _ k: Int) -> Bool { z.fixedPitch || k > previewTop }
+    struct PreviewBlock { var keys: ClosedRange<Int>, ranges: Int, bytes: Int }
+
+    /// Splits the keyboard into stretches that the sampler can hold whole. `sounds` tells which keys have a sample at all.
+    static func previewBlocks(_ ms: Multisample) -> (blocks: [PreviewBlock], sounds: [Bool]) {
+        let owners = ms.layers().map { ms.keyOwners($0.indices) }
+        var blocks: [PreviewBlock] = [], here = Set<Int>()
+        for k in 0...127 {
+            let on = owners.compactMap { $0[k] }
+            let more = owners.reduce(0) { n, o in o[k].map { alone(ms.zones[$0], k) || k == 0 || o[k - 1] != $0 ? n + 1 : n } ?? n }
+            if blocks.isEmpty || blocks[blocks.count - 1].ranges + more > previewLimit {
+                here = []
+                blocks.append(PreviewBlock(keys: k...k, ranges: on.count, bytes: 0))
+            } else {
+                blocks[blocks.count - 1].keys = blocks[blocks.count - 1].keys.lowerBound...k
+                blocks[blocks.count - 1].ranges += more
+            }
+            for i in on where here.insert(i).inserted { blocks[blocks.count - 1].bytes += ms.zones[i].frames * ms.zones[i].channels.count * 2 }
+        }
+        return (blocks, (0...127).map { k in owners.contains { $0[k] != nil } })
+    }
+
+    /// What `SamplePlayer` hands to Apple's sampler for some of the keys. It differs from the exported file in two ways:
+    /// where zones overlap only the one a Korg would play is there, and each key of a fixed-pitch zone has a root of its own,
+    /// because the sampler ignores scale tuning. So does each of the highest keys.
+    static func preview(_ ms: Multisample, keys part: ClosedRange<Int> = 0...127) throws -> Data {
+        var keys: [UUID: [ClosedRange<Int>]] = [:]
+        for l in ms.layers() {
+            let owners = ms.keyOwners(l.indices)
+            for k in part {
+                guard let i = owners[k] else { continue }
+                let z = ms.zones[i]
+                if !alone(z, k), let last = keys[z.id]?.last, last.upperBound == k - 1 { keys[z.id]![keys[z.id]!.count - 1] = last.lowerBound...k } else { keys[z.id, default: []].append(k...k) }
+            }
+        }
+        return try write([Multisample(name: ms.name, zones: ms.zones.filter { keys[$0.id] != nil })], ms.name, keys: keys)
+    }
+
+    private static func write(_ list: [Multisample], _ title: String, keys: [UUID: [ClosedRange<Int>]]?) throws -> Data {
         let list = list.filter { !$0.zones.isEmpty }
         guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
         guard list.count <= 128 else { throw FormatError("A SoundFont bank holds 128 instruments; this would need \(list.count).") }
@@ -37,17 +85,22 @@ public enum SoundFont {
                 shdr.le16(z.isStereo ? (side == 0 ? sampleCount + 1 : sampleCount - 1) : 0)
                 shdr.le16(z.isStereo ? (side == 0 ? 4 : 2) : 1)
 
-                ibag.le16(genCount); ibag.le16(0)
-                // Key range must come first, velocity second and sample last.
-                igen.le16(Gen.keyRange); igen.u8(z.low); igen.u8(z.high)
-                igen.le16(Gen.velRange); igen.u8(z.velLow); igen.u8(z.velHigh)
-                var gens = [(Gen.rootKey, z.root), (Gen.coarse, z.tune / 100), (Gen.fine, z.tune % 100),
-                            (Gen.sampleModes, z.validLoop == nil ? 0 : 1)]
-                if z.fixedPitch { gens.append((Gen.scaleTuning, 0)) }
-                if z.isStereo { gens.append((Gen.pan, side == 0 ? -500 : 500)) }
-                gens.append((Gen.sampleID, sampleCount))
-                for (g, v) in gens { igen.le16(g); igen.le16(v) }
-                genCount += 2 + gens.count
+                for r in keys.map({ $0[z.id] ?? [] }) ?? [z.low...max(z.low, z.high)] {
+                    ibag.le16(genCount); ibag.le16(0)
+                    let own = keys != nil && alone(z, r.lowerBound), k = r.lowerBound
+                    let root = !own ? z.root : z.fixedPitch ? min(k, previewTop) : max(0, z.root - max(0, k - previewTop))
+                    // Key range must come first, velocity second and sample last.
+                    igen.le16(Gen.keyRange); igen.u8(r.lowerBound); igen.u8(r.upperBound)
+                    igen.le16(Gen.velRange); igen.u8(z.velLow); igen.u8(z.velHigh)
+                    // The default release of 1 ms cuts a low note off with a click. This one takes 0.1 s to fall by 100 dB.
+                    var gens = [(Gen.release, -3986), (Gen.rootKey, root), (Gen.coarse, z.tune / 100), (Gen.fine, z.tune % 100),
+                                (Gen.sampleModes, z.validLoop == nil ? 0 : 1)]
+                    if z.fixedPitch, !own { gens.append((Gen.scaleTuning, 0)) }
+                    if z.isStereo { gens.append((Gen.pan, side == 0 ? -500 : 500)) }
+                    gens.append((Gen.sampleID, sampleCount))
+                    for (g, v) in gens { igen.le16(g); igen.le16(v) }
+                    genCount += 2 + gens.count
+                }
                 sampleCount += 1
             }
           }
@@ -58,7 +111,7 @@ public enum SoundFont {
         let lastBag = ibag.data.count / 4
         ibag.le16(genCount); ibag.le16(0)
         igen.le32(0)
-        let names = list.map { String(asciiFold($0.name).prefix(19)) }
+        let names = list.map { instrumentName($0.name) }
 
         var body = ByteWriter()
         body.tag("sfbk")

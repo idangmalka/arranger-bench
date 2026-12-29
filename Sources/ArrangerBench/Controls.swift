@@ -65,7 +65,7 @@ struct ValueField: View {
                 set(min(max(v, range.lowerBound), range.upperBound))
             }.monospacedDigit().frame(width: width)
             Stepper(label) { step(1) } onDecrement: { step(-1) }.labelsHidden()
-                .accessibilityLabel(label).accessibilityValue(mixed ? "Mixed" : isKey ? noteName(value) : String(value))
+                .accessibilityValue(mixed ? "Mixed" : isKey ? noteName(value) : String(value))
         }
     }
 }
@@ -86,8 +86,25 @@ struct TogglePad: View {
         Button(action: action) {
             Text(text).font(.caption.bold()).frame(width: 20, height: 18)
                 .background(on ? color : Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
-                .foregroundStyle(on ? Color.black : Color.primary)
+                .foregroundStyle(!on ? Color.primary : color == .accentColor ? .white : .black)
         }.buttonStyle(.plain).help(label).accessibilityLabel(label).accessibilityValue(on ? "On" : "Off").accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// Marks something that needs a look. The colour is only an addition: the shape says it too, and the text beside it stays readable.
+struct WarningMark: View {
+    var body: some View { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).imageScale(.small).accessibilityHidden(true) }
+}
+
+/// Shows which pointer belongs here, for places that react differently to a drag. Give nil for the plain arrow.
+extension View {
+    func pointer(_ at: @escaping (CGPoint) -> NSCursor?) -> some View {
+        onContinuousHover { phase in
+            switch phase {
+            case .active(let p): (at(p) ?? .arrow).set()
+            case .ended: NSCursor.arrow.set()
+            }
+        }
     }
 }
 

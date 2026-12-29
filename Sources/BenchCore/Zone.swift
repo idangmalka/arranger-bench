@@ -1,5 +1,4 @@
 import Accelerate
-import AVFoundation
 import Foundation
 
 /// Half-open frame range: `end` is the first frame after the loop.
@@ -89,7 +88,8 @@ public extension Zone {
 
     mutating func normalize(toDb target: Double = -0.3) {
         let p = peak
-        guard p > 0 else { return }
+        // Nothing audible is there, and the gain it would take does not fit in a number.
+        guard p > 1e-7 else { return }
         gain(db: target - 20 * log10(Double(p)))
     }
 
@@ -115,6 +115,18 @@ public extension Zone {
         }
     }
 
+    /// Cuts to the range as a person asks for it. A cut in the middle of a sound would click, so it is faded over 2 ms,
+    /// but never inside the loop, which would then pulse.
+    mutating func trim(to range: Range<Int>) {
+        let r = range.clamped(to: 0..<frames)
+        guard r.count > 1 else { return }
+        let cut = (start: r.lowerBound > 0, end: r.upperBound < frames), n = max(1, sampleRate / 500)
+        trim(r)
+        let l = validLoop
+        if cut.start { fade(frames: min(n, l?.start ?? frames / 2), atStart: true) }
+        if cut.end { fade(frames: min(n, frames - (l?.end ?? frames / 2)), atStart: false) }
+    }
+
     /// Removes leading silence. A 1 ms pre-roll keeps the transient intact.
     mutating func trimAttack(thresholdDb: Double = -48) {
         let limit = peak * Float(pow(10, thresholdDb / 20))
@@ -123,10 +135,17 @@ public extension Zone {
         trim(max(0, first - sampleRate / 1000)..<frames)
     }
 
-    mutating func fadeIn(ms: Double) { fade(ms, atStart: true) }
-    mutating func fadeOut(ms: Double) { fade(ms, atStart: false) }
-    private mutating func fade(_ ms: Double, atStart: Bool) {
+    mutating func fadeIn(ms: Double) { fade(frames: Int(ms / 1000 * Double(sampleRate)), atStart: true) }
+    /// False, changing nothing, if the fade would reach into the loop: the sound would then dip each time round.
+    @discardableResult
+    mutating func fadeOut(ms: Double) -> Bool {
         let n = min(frames, Int(ms / 1000 * Double(sampleRate)))
+        if let l = validLoop, frames - n < l.end { return false }
+        fade(frames: n, atStart: false)
+        return true
+    }
+    private mutating func fade(frames n: Int, atStart: Bool) {
+        let n = min(frames, n)
         guard n > 0 else { return }
         for c in channels.indices {
             for i in 0..<n { channels[c][atStart ? i : frames - 1 - i] *= Float(i) / Float(n) }
@@ -134,7 +153,7 @@ public extension Zone {
     }
 
     /// Finds a sustain loop whose two ends match best, and returns the match (1 is perfect), or nil if nothing fits.
-    /// Imperfect joins are crossfaded, so the result does not click.
+    /// The join is crossfaded, so the result does not click.
     @discardableResult
     mutating func autoLoop() -> Double? {
         let x = forAnalysis, w = clamp(sampleRate / 100, 64, 1024), hop = max(1, sampleRate / 100)
@@ -204,23 +223,33 @@ public extension Zone {
             return best.raw > 0.75 ? (best.s, best.e, Double(best.raw)) : nil
         }.map { s, e, score in
             loop = SampleLoop(start: s, end: e)
-            if score < 0.985 { crossfadeLoop(ms: 30) }
+            // Even a very good match can leave a small step, and blending two near-equal sounds costs nothing.
+            crossfadeLoop(ms: score < 0.985 ? 30 : 5)
             return score
         }
     }
 
     /// Blends the audio before the loop start into the loop end, hiding the seam.
-    mutating func crossfadeLoop(ms: Double = 20) {
-        guard let l = validLoop else { return }
+    /// False if there is no loop, or no audio before it to blend in.
+    @discardableResult
+    mutating func crossfadeLoop(ms: Double = 20) -> Bool {
+        guard let l = validLoop else { return false }
         let n = min(Int(ms / 1000 * Double(sampleRate)), l.length / 2, l.start)
-        guard n > 1 else { return }
+        guard n > 1 else { return false }
+        // Two unrelated sounds lose up to 3 dB halfway through a plain blend, which is heard as a pulse. The less alike they are, the more is given back.
+        var xy = 0.0, xx = 0.0, yy = 0.0
+        for c in channels { for i in 0..<n { let a = Double(c[l.end - n + i]), b = Double(c[l.start - n + i]); xy += a * b; xx += a * a; yy += b * b } }
+        let alike = xx > 0 && yy > 0 ? Float(clamp(xy / (xx * yy).squareRoot(), 0, 1)) : 1
+        let limit = max(1, peak)
         for c in channels.indices {
             let src = channels[c]
             for i in 0..<n {
                 let t = Float(i + 1) / Float(n)
-                channels[c][l.end - n + i] = src[l.end - n + i] * (1 - t) + src[l.start - n + i] * t
+                let lift = 1 / (t * t + (1 - t) * (1 - t) + 2 * alike * t * (1 - t)).squareRoot()
+                channels[c][l.end - n + i] = clamp((src[l.end - n + i] * (1 - t) + src[l.start - n + i] * t) * lift, -limit, limit)
             }
         }
+        return true
     }
 }
 
@@ -310,6 +339,42 @@ public extension Multisample {
             .map { (range: $0.0, indices: $0.1) }
     }
 
+    /// Which zone plays on each key of one layer. A Korg multisample has one sample per key. Where zones overlap, the narrower one
+    /// is the special case, so it wins.
+    func keyOwners(_ layer: [Int]) -> [Int?] {
+        var owner = [Int?](repeating: nil, count: 128)
+        for i in layer.sorted(by: { (zones[$0].high, zones[$0].low, $0) < (zones[$1].high, zones[$1].low, $1) }) {
+            let z = zones[i]
+            for k in max(0, z.low)...min(127, max(z.low, z.high)) {
+                if let o = owner[k], zones[o].high - zones[o].low <= z.high - z.low { continue }
+                owner[k] = i
+            }
+        }
+        return owner
+    }
+
+    /// Where a key with samples stays silent at some velocities, or plays two velocity ranges at once.
+    /// Samples that share one range are not counted twice; `Korg.owners` settles those.
+    func velocityFaults() -> (silent: String?, doubled: String?) {
+        /// Neighbouring numbers with the same non-empty text, as one span each.
+        func spans(_ all: ClosedRange<Int>, _ text: (Int) -> String) -> [(ClosedRange<Int>, String)] {
+            var out: [(ClosedRange<Int>, String)] = []
+            for n in all { let t = text(n); if let l = out.last, l.1 == t { out[out.count - 1].0 = l.0.lowerBound...n } else { out.append((n...n, t)) } }
+            return out.filter { !$0.1.isEmpty }
+        }
+        func name(_ r: ClosedRange<Int>, _ f: (Int) -> String) -> String { f(r.lowerBound) + (r.count > 1 ? "–" + f(r.upperBound) : "") }
+        let ranges = (0...127).map { k in Set(zones.filter { $0.low...max($0.low, $0.high) ~= k }.map { $0.velLow...max($0.velLow, $0.velHigh) }) }
+        func report(_ wrong: (Int) -> Bool) -> String? {
+            let keys = spans(0...127) { k in
+                ranges[k].isEmpty ? "" : spans(1...127) { v in wrong(ranges[k].filter { $0 ~= v }.count) ? "x" : "" }.map { name($0.0, String.init) }.joined(separator: ", ")
+            }
+            guard !keys.isEmpty else { return nil }
+            return keys.prefix(3).map { "\($1) on \(name($0, noteName))" }.joined(separator: "; ") + (keys.count > 3 ? "; and on other keys" : "")
+        }
+        return (report { $0 == 0 }.map { "“\(self.name)” plays nothing at velocity \($0). Widen the velocity range of a sample there." },
+                report { $0 > 1 }.map { "“\(self.name)” plays more than one velocity layer at once at velocity \($0). Leave it so only if you want them to sound together." })
+    }
+
     /// Turns samples that share a root key into velocity layers, ordered quietest to loudest.
     mutating func layerByLoudness() throws {
         let groups = Dictionary(grouping: zones.indices, by: { zones[$0].root })
@@ -338,46 +403,38 @@ public extension Zone {
         guard sampleRate > 0, rate > 0, Double(frames) * Double(rate) / Double(sampleRate) < 4e9, frames < 1 << 31 else {
             throw FormatError("“\(name)” has an unusable sample rate of \(sampleRate) Hz.")
         }
-        guard let from = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
-              let to = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1) else {
-            throw FormatError("“\(name)” has an unusable sample rate of \(sampleRate) Hz.")
-        }
         let ratio = Double(rate) / Double(sampleRate)
-        var out = self
-        // A loop of a few cycles goes out of tune when its length is rounded, so it is written out several times first.
+        var out = self, exact = ratio
+        // A loop has to be a whole number of frames, or its two ends no longer meet. So the speed is adjusted until it is.
+        // A loop of a few cycles is written out several times first, which keeps that adjustment under a cent.
         if let l = validLoop {
             func off(_ n: Int) -> Double { let x = Double(l.length * n) * ratio; return abs(1200 * log2(max(1, x.rounded()) / x)) }
             let n = (1...32).first { off($0) < 1 } ?? (1...32).min { off($0) < off($1) }!
-            if off(1) > 3, n > 1 {
+            if n > 1 {
                 out.channels = channels.map { x in Array(x[..<l.end]) + (1..<n).flatMap { _ in x[l.start..<l.end] } + x[l.end...] }
                 out.loop = SampleLoop(start: l.start, end: l.start + l.length * n)
             }
+            let length = Double(l.length * n)
+            exact = max(1, (length * ratio).rounded()) / length
         }
-        let frames = out.frames, channels = out.channels, loop = out.loop, count = Int((Double(frames) * ratio).rounded())
-        out.channels = try channels.map { x in
-            guard let c = AVAudioConverter(from: from, to: to),
-                  let src = AVAudioPCMBuffer(pcmFormat: from, frameCapacity: AVAudioFrameCount(x.count)),
-                  let dst = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: AVAudioFrameCount(count + 4096)) else {
-                throw FormatError("“\(name)” could not be converted to \(rate) Hz.")
-            }
-            c.sampleRateConverterQuality = AVAudioQuality.max.rawValue
-            src.frameLength = AVAudioFrameCount(x.count)
-            x.withUnsafeBufferPointer { src.floatChannelData![0].update(from: $0.baseAddress!, count: x.count) }
-            var fed = false, err: NSError?
-            c.convert(to: dst, error: &err) { _, status in
-                if fed { status.pointee = .endOfStream; return nil }
-                fed = true; status.pointee = .haveData; return src
-            }
-            if let err { throw err }
-            var y = Array(UnsafeBufferPointer(start: dst.floatChannelData![0], count: Int(dst.frameLength)).prefix(count))
-            y += [Float](repeating: 0, count: count - y.count)
+        // The speed of a loop is its own, so its filter is not worth keeping.
+        let filter = exact == ratio ? Resampler.shared(ratio: ratio) : Resampler(ratio: exact), loop = validLoop == nil ? nil : out.loop
+        let start = Int((Double(loop?.start ?? 0) * exact).rounded()), end = start + Int((Double(loop?.length ?? 0) * exact).rounded())
+        // Room for the whole loop, even where rounding would leave its last frame out.
+        let count = max(Int((Double(out.frames) * exact).rounded()), end)
+        out.channels = out.channels.map { x in
+            guard let l = loop else { return filter(x, 0..<count) }
+            // The filter looks ahead. Before the loop end it must see the loop start, which plays next, not what the file has there.
+            // What follows the loop starts out as its next round and turns into the file's own audio, so there is no step.
+            let blend = min(256, count - end), ahead = filter.reach + Int((Double(blend) / exact).rounded(.up)) + 1
+            var y = filter(Array(x[..<l.end]) + (0..<ahead).map { x[l.start + $0 % l.length] }, 0..<end + blend)
+            let rest = filter(x, end..<count)
+            for i in 0..<blend { let t = Float(i) / Float(blend); y[end + i] = y[end + i] * (1 - t) + rest[i] * t }
+            y += rest[blend...]
             return y
         }
         out.sampleRate = rate
-        if let l = loop {
-            let start = Int((Double(l.start) * ratio).rounded())
-            out.loop = SampleLoop(start: start, end: min(count, start + Int((Double(l.length) * ratio).rounded())))
-        }
+        if loop != nil { out.loop = SampleLoop(start: start, end: end) }
         return out
     }
 }

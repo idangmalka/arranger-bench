@@ -64,12 +64,17 @@ Before an event there may be a delta time: bytes that all have the top bit set, 
 | `05 value` | channel pressure (inferred) |
 | `06 lsb msb` | pitch bend, centre `00 40` |
 | `09 type len(2) data` | `2F` is the end, `7E` is an arrangement message |
-| `0D key vel`, `0C key vel` | a second kind of note on and off; see below |
+| `0D key vel`, `0C key vel` | RX noise on and off; see below |
 
 The last byte of each two-value event also has its top bit set. Event code bit `40` means one more byte follows
 the code. On the first event of a phrase (379 times) it is the MIDI channel: 8 for Bass, 9 for Drum, 10 for Perc and 11 to 15 for
 the accompaniment tracks. 17 times it sits on an event one tick before the end and holds 113 to 120: always 128
 minus the track's channel. Why it is turned around there is unknown. The byte is skipped either way.
+
+**RX noises.** `0D`/`0C` pairs are what Korg calls RX Noise: sounds such as string squeaks and breath, played by key like notes. 8,279 of the 8,289
+in these styles use key 96 or higher, 214 are inside guitar phrases, and every one has its end in the same phrase. The Pa5X manual lists RX Noise as an event type of its own,
+and `aczwink/KORG-Tools` names the two codes the same way. When the keyboard exports a style as MIDI, it writes them as normal notes, so the
+importer keeps them as notes with a mark. They are exported like any note, and the preview leaves them out, because other instruments would play a wrong pitch.
 
 All 23,532 phrases and 20,513 arrangements in the 505 intact styles parse to the last byte, and the deltas add up to
 the stated length in every one. All 743,795 note-ons have a note-off in the same phrase.
@@ -182,7 +187,7 @@ before is 1 in 22 styles; it is a flag, not a high byte, as a ballad would other
 ## Not imported
 
 - **Guitar phrases.** Their keys are strum and string commands (inferred), not pitches. The track is left empty.
-- **`0D`/`0C` notes** (8,289 of them). Mostly keys 96 to 127, probably RX noises.
+- RX noises inside guitar phrases (214 of the 8,289), because the whole track is left out.
 - Tempo changes inside a part, NTT, key ranges and the unknown track lists. These are reported in the import notes.
 - Effects, STS and pads. These are not reported.
 
@@ -203,5 +208,13 @@ its checksum is right, so it was damaged before it was saved. The importer retur
 A separately written Python decoder gave the same notes, controllers, sounds, bars and signatures for all 505. It follows
 the reading of the format given here, so it checks the code and not the interpretation.
 
-The 505 styles hold 938,962 notes. Exported to MIDI and read back, 795,358 remain (85%): a MIDI file cannot hold two
+Without the RX noises, the 505 styles hold 938,962 notes. Exported to MIDI and read back, 795,358 remain (85%): a MIDI file cannot hold two
 notes of one key that start together. Just over half of the merged ones are on Drum and Perc. No other notes are lost.
+
+## Later evidence
+
+Controlled Pa600 and Pa700 files in `aczwink/KORG-Tools` settle three points above.
+
+- **Element order: confirmed.** In a style with one drum note per section, positions 0 to 14 hold 60, 61, 62, 63, 64, 65, 67, 68, 72, 73, 71, 66, 74, 69, 70. The notes rise in the order Variation 1 to 4, Intro 1 to 3, Fill 1 to 4, Break, Ending 1 to 3, which is this document's order put back into panel order. The file does not say which note its author gave to which section, but files named after the sections that share a track agree for the Variations, Intro 1 and 3, and Fill 1 and 4.
+- **`0D`/`0C` are RX noises, and the keyboard exports them as notes.** In the one sample that uses them and comes with the keyboard's own MIDI export, all 3 are plain note-ons there, on keys 0, 127 and 96. The importer keeps them.
+- **LSB 66 to 69 are user banks** (USER03 to USER06): proved with a public set, where 1,537 of 1,583 such references find a sound.

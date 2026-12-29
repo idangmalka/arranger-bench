@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 
@@ -5,40 +6,125 @@ import Foundation
 // leave it untouched until the first note, and do all audio work on a private queue, never on the caller's thread.
 
 /// Plays a multisample by handing Apple's sampler the same SoundFont the app exports.
+/// A map too big for one sampler is cut into stretches of keys, and several samplers hold the ones played last.
 public final class SamplePlayer: @unchecked Sendable {
+    private final class Slot {
+        let sampler = AVAudioUnitSampler()
+        /// The keys it holds, or nil if that belongs to an older version of the samples.
+        var keys: ClosedRange<Int>?
+        var used = 0
+    }
     private let queue = DispatchQueue(label: "bench.sample-player", qos: .userInteractive)
-    private let engine = AVAudioEngine(), sampler = AVAudioUnitSampler()
-    private var connected = false
-    private var loaded: Multisample?
-    private let file = FileManager.default.temporaryDirectory.appendingPathComponent("bench-\(UUID().uuidString).sf2")
+    let engine = AVAudioEngine()
+    private let mix = AVAudioMixerNode()
+    /// Three loud notes already pass full scale, and the sound device would clip them.
+    private let limiter = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
+        componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
+    private var connected = false, rate = 0.0, format: AVAudioFormat?
+    private var loaded: Multisample?, blocks: [SoundFont.PreviewBlock] = [], sounds: [Bool] = []
+    private var slots: [Slot] = [], limit = 1, uses = 0
+    /// Where each key that is down is playing.
+    private var held: [Int: Slot] = [:]
+    /// Rounds of sound finished so far, counted by the sound thread. Never freed, because that thread may outlive the player.
+    private let rounds: UnsafeMutablePointer<Int> = { let p = UnsafeMutablePointer<Int>.allocate(capacity: 1); p.initialize(to: 0); return p }()
+    private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bench-preview-\(UUID().uuidString)")
 
-    public init() { engine.attach(sampler) }
+    public init() { engine.attach(mix); engine.attach(limiter) }
     deinit { cleanUp() }
     /// Call before quitting; the preview copy can be large.
-    public func cleanUp() { try? FileManager.default.removeItem(at: file) }
+    public func cleanUp() { try? FileManager.default.removeItem(at: folder) }
 
     /// `done` is called on the player's queue once the note has started, or with the error that stopped it.
     public func on(_ key: Int, velocity: Int = 100, in ms: Multisample, done: @escaping @Sendable (Error?) -> Void) {
         queue.async { [self] in
             do {
                 guard !ms.zones.isEmpty else { return done(nil) }
-                if !connected { engine.connect(sampler, to: engine.mainMixerNode, format: nil); connected = true }
+                connect()
                 if !engine.isRunning { try engine.start() }
                 // Names do not affect the sound, so renaming must not reload a large bank.
                 var ms = ms
                 ms.name = "Preview"
                 for i in ms.zones.indices { ms.zones[i].name = "S\(i)"; ms.zones[i].detected = nil }
-                if loaded != ms {
-                    try SoundFont.write(ms).write(to: file)
-                    try sampler.loadSoundBankInstrument(at: file, program: 0, bankMSB: 0x79, bankLSB: 0)
-                    loaded = ms
-                }
-                sampler.startNote(UInt8(clamp(key, 0, 127)), withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: 0)
+                if loaded != ms { take(ms) }
+                let key = clamp(key, 0, 127)
+                // A key without samples is silent, not an error.
+                guard sounds[key], let block = blocks.first(where: { $0.keys.contains(key) }) else { return done(nil) }
+                let slot = try slots.first { $0.keys == block.keys } ?? load(block, of: ms)
+                if let old = held[key], old !== slot { old.sampler.stopNote(UInt8(key), onChannel: 0) }
+                uses += 1; slot.used = uses; held[key] = slot
+                slot.sampler.startNote(UInt8(key), withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: 0)
                 done(nil)
             } catch { done(error) }
         }
     }
-    public func off(_ key: Int) { queue.async { [self] in if connected { sampler.stopNote(UInt8(clamp(key, 0, 127)), onChannel: 0) } } }
+    private func take(_ ms: Multisample) {
+        (blocks, sounds) = SoundFont.previewBlocks(ms)
+        loaded = ms
+        // Stretches can share recordings, and each sampler has its own copy, so long ones get fewer samplers.
+        limit = min(blocks.count, max(2, min(8, 400_000_000 / max(1, blocks.map(\.bytes).max() ?? 1))))
+        for s in slots { s.keys = nil }
+        while slots.count > limit { let s = slots.removeLast(); held = held.filter { $0.value !== s }; engine.detach(s.sampler) }
+    }
+    private func load(_ block: SoundFont.PreviewBlock, of ms: Multisample) throws -> Slot {
+        guard block.ranges <= SoundFont.previewLimit else {
+            throw FormatError("\(block.ranges) velocity layers meet on \(noteName(block.keys.lowerBound)). The preview can play at most \(SoundFont.previewLimit) on one key.")
+        }
+        let data = try SoundFont.preview(ms, keys: block.keys)
+        // A sampler with no key down is used first, so that a second key does not cut off the first.
+        let busy = { (s: Slot) in self.held.values.contains { $0 === s } }
+        var slot = slots.min { (busy($0) ? 1 : 0, $0.keys == nil ? 0 : 1, $0.used) < (busy($1) ? 1 : 0, $1.keys == nil ? 0 : 1, $1.used) }
+        if slots.count < limit, slot.map({ busy($0) || $0.keys != nil }) ?? true {
+            let s = Slot()
+            engine.attach(s.sampler)
+            engine.connect(s.sampler, to: mix, fromBus: 0, toBus: mix.nextAvailableInputBus, format: format)
+            slots.append(s); slot = s
+        }
+        let s = slot!
+        s.keys = nil; held = held.filter { $0.value !== s }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("\(slots.firstIndex { $0 === s }!).sf2")
+        try data.write(to: file)
+        try s.sampler.loadSoundBankInstrument(at: file, program: 0, bankMSB: 0x79, bankLSB: 0)
+        // The sampler drops a note that comes before it has made sound with the new bank once. The first round may have begun too early.
+        let from = rounds.pointee, until = Date() + 0.3
+        while rounds.pointee < from + 2, Date() < until { usleep(500) }
+        s.keys = block.keys
+        return s
+    }
+    /// Runs at the rate of the sound device: converting after the limiter would let peaks grow again.
+    private func connect() {
+        let now = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        guard !connected || now != rate && now > 0 else { return }
+        if connected { engine.stop() }
+        format = now > 0 ? AVAudioFormat(standardFormatWithSampleRate: now, channels: 2) : nil
+        for (i, s) in slots.enumerated() { engine.connect(s.sampler, to: mix, fromBus: 0, toBus: i, format: format) }
+        engine.connect(mix, to: limiter, format: format)
+        engine.connect(limiter, to: engine.mainMixerNode, format: format)
+        rate = now; loaded = nil
+        guard !connected else { return }
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_DecayTime, kAudioUnitScope_Global, 0, 0.05, 0)
+        // The limiter lets the first steep edge through, so whatever is still too loud is cut off here.
+        AudioUnitAddRenderNotify(limiter.audioUnit, { rounds, flags, _, _, frames, io in
+            guard flags.pointee.contains(.unitRenderAction_PostRender) else { return noErr }
+            rounds.assumingMemoryBound(to: Int.self).pointee += 1
+            guard let io else { return noErr }
+            var low: Float = -1, high: Float = 1
+            for b in UnsafeMutableAudioBufferListPointer(io) {
+                guard let x = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                vDSP_vclip(x, 1, &low, &high, x, 1, vDSP_Length(min(Int(frames), Int(b.mDataByteSize) / 4)))
+            }
+            return noErr
+        }, rounds)
+        connected = true
+    }
+    public func off(_ key: Int) {
+        queue.async { [self] in
+            let key = clamp(key, 0, 127)
+            held.removeValue(forKey: key)?.sampler.stopNote(UInt8(key), onChannel: 0)
+        }
+    }
 }
 
 /// Loops one chord variation on the General MIDI synth built into macOS.
@@ -76,6 +162,9 @@ public final class StylePlayer: @unchecked Sendable {
     }
 
     private func start(_ style: Style, _ part: PartID, _ muted: Set<Int>, _ click: Bool) throws {
+        // RX noises would be wrong notes on the Mac's instruments. Without them here, no later step can play one.
+        var style = style
+        for t in StyleTrack.allCases { style.parts[part]?.tracks[t.rawValue].notes.removeAll(where: \.isNoise) }
         guard let cv = style.parts[part] else { return }
         try prepare()
         let resume = progress ?? 0

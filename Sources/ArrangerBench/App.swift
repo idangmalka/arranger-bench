@@ -7,12 +7,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.activate(ignoringOtherApps: true)
-        // Space plays the style, unless someone is typing.
+        // Space plays the style, unless someone is typing or has moved to a button. The Library and Samples have their own.
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             MainActor.assumeIsolated {
                 guard let m = self?.model, e.keyCode == 49, e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                      m.workspace == .styles, m.export == nil, m.notice == nil, m.styleChoice == nil, let w = e.window, w.sheetParent == nil, !(w is NSPanel),
-                      !(w.firstResponder is NSText) else { return e }
+                      m.workspace == .styles, !m.welcoming, !m.busy, m.export == nil, m.styleChoice == nil, let w = e.window, w.identifier?.rawValue == "main", w.sheetParent == nil,
+                      !(w.firstResponder is NSText), !(w.firstResponder is NSButton) else { return e }
                 if !e.isARepeat { m.togglePlay() }
                 return nil
             }
@@ -22,8 +22,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let m = model else { return .terminateNow }
+            // A second question on top of the first would be about work that is still being decided on.
+            if m.isAsking { a.requestUserAttention(.criticalRequest); return .terminateCancel }
+            guard m.mayEndExport() else { return .terminateCancel }
+            // Nothing that only reads is worth waiting for, and nobody can answer a sheet while the app waits to quit.
+            m.progress?.cancel?(); m.styleChoice = nil; m.export = nil
             m.commitEdits()
-            guard m.busy != nil || m.isDirty else { m.finish(); return .terminateNow }
+            guard m.busy || m.isDirty else { m.finish(); return .terminateNow }
             // The answer may come at once, or later if something still has to be written.
             var answer: Bool?, late = false
             m.afterWork {
@@ -43,7 +48,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor func attach(_ m: AppModel) {
         model = m
         // Closing the only window ends the app, so it must ask first, while the window is still there.
-        if let b = NSApp.windows.first(where: { $0.isVisible && !($0 is NSPanel) })?.standardWindowButton(.closeButton) {
+        let w = NSApp.windows.first { $0.isVisible && !($0 is NSPanel) }
+        w?.identifier = .init("main")
+        if let b = w?.standardWindowButton(.closeButton) {
             b.target = NSApp; b.action = #selector(NSApplication.terminate(_:))
         }
         m.launch()
@@ -55,6 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct ArrangerBenchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel()
+    // Read by the views of the Styles workspace.
+    @AppStorage("showMixer") private var showMixer = true
+    @AppStorage("showVelocity") private var showVelocity = true
 
     var body: some Scene {
         Window("Arranger Bench", id: "main") {
@@ -68,9 +78,11 @@ struct ArrangerBenchApp: App {
         }
         .defaultSize(width: 1280, height: 840)
         .commands { commands }
+        Settings { SettingsView().environmentObject(model) }
     }
 
-    private var isBusy: Bool { model.busy != nil || model.export != nil || model.styleChoice != nil }
+    private var isBusy: Bool { model.busy || model.export != nil || model.styleChoice != nil }
+    private var inStyle: Bool { !isBusy && !model.welcoming && model.workspace == .styles && model.cv != nil }
 
     @CommandsBuilder private var commands: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -85,26 +97,40 @@ struct ArrangerBenchApp: App {
             }
         }
         CommandGroup(replacing: .saveItem) {
-            Button("Close") { NSApp.keyWindow?.sheetParent == nil ? NSApp.terminate(nil) : () }.keyboardShortcut("w")
+            // Closing the only window ends the app. Settings and other small windows just close.
+            Button("Close") {
+                guard let w = NSApp.keyWindow, w.sheetParent == nil else { return }
+                if w.identifier?.rawValue == "main" { NSApp.terminate(nil) } else { w.performClose(nil) }
+            }.keyboardShortcut("w")
             Button("Save") { model.save() }.keyboardShortcut("s").disabled(isBusy)
             Button("Save As…") { model.save(as: true) }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(isBusy)
             Divider()
             Button("Export…") { model.showExport() }.keyboardShortcut("e")
-                .disabled(isBusy || model.workspace == .samples ? isBusy || !model.hasSamples : model.style.exportedParts.isEmpty)
-            Button("Export This Chord Variation…") { exportPart() }.disabled(isBusy || model.workspace == .samples || model.cv?.isEmpty != false)
+                .disabled(isBusy || !model.canExport)
+            Button("Export This Chord Variation…") { model.exportPart() }.disabled(!inStyle || model.cv?.isEmpty != false)
         }
         CommandGroup(replacing: .undoRedo) {
             Button(model.undoTitle) { model.undo() }.keyboardShortcut("z").disabled(isBusy || !model.canUndo && model.pendingEdit == nil)
             Button(model.redoTitle) { model.redo() }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(isBusy || !model.canRedo)
         }
+        CommandGroup(after: .pasteboard) {
+            // The list with the keyboard focus answers, in the Library as in Samples.
+            Button("Deselect All") { NSApp.sendAction(#selector(NSTableView.deselectAll(_:)), to: nil, from: nil) }.keyboardShortcut("a", modifiers: [.command, .shift]).disabled(isBusy || model.workspace == .styles)
+        }
         CommandGroup(after: .toolbar) {
-            Button("Samples") { model.workspace = .samples }.keyboardShortcut("1")
-            Button("Styles") { model.workspace = .styles }.keyboardShortcut("2")
+            Button("Library") { model.workspace = .library }.keyboardShortcut("1")
+            Button("Samples") { model.workspace = .samples }.keyboardShortcut("2")
+            Button("Styles") { model.workspace = .styles }.keyboardShortcut("3")
+            Divider()
+            Toggle("Show Mixer", isOn: $showMixer).disabled(model.workspace != .styles)
+            Toggle("Show Velocity", isOn: $showVelocity).disabled(model.workspace != .styles)
             Divider()
         }
         CommandMenu("Sample") {
             Group {
-                Button("Detect Pitch") { model.detect() }.keyboardShortcut("d")
+                Button("Play or Stop") { model.playChosenSample() }.disabled(model.selectedZones.isEmpty)
+                Divider()
+                Button("Detect Pitch") { model.detect() }.keyboardShortcut("d").disabled(model.targetIDs.isEmpty)
                 Button("Auto Map") { model.editSamples("Auto Map") { $0.autoMap() } }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Drum Map") { model.drumMap() }
                 Button("Velocity Layers") { model.layerByLoudness() }
@@ -112,36 +138,43 @@ struct ArrangerBenchApp: App {
                 ProcessItems(model: model)
             }.disabled(isBusy || model.workspace != .samples || model.current.zones.isEmpty)
         }
+        CommandMenu("Style") {
+            Group {
+                Button(model.playing ? "Stop" : "Play") { model.togglePlay() }
+                Button(model.recording ? "Stop Recording" : "Record") { model.toggleRecord() }.keyboardShortcut("r").disabled(model.devices.isEmpty || !model.midiOn)
+                Toggle("Metronome", isOn: $model.click).keyboardShortcut("k")
+                Divider()
+                Button("Transpose Track Up") { model.transposeTrack(1) }.keyboardShortcut(.upArrow, modifiers: .option)
+                Button("Transpose Track Down") { model.transposeTrack(-1) }.keyboardShortcut(.downArrow, modifiers: .option)
+            }.disabled(!inStyle)
+            Divider()
+            Group {
+                Button("Next Section") { model.stepSection(1) }.keyboardShortcut("]")
+                Button("Previous Section") { model.stepSection(-1) }.keyboardShortcut("[")
+            }.disabled(isBusy || model.welcoming || model.workspace != .styles)
+        }
         CommandGroup(replacing: .help) {
+            Button("Welcome to Arranger Bench") { model.showWelcome() }.disabled(isBusy)
             Link("Arranger Bench Help", destination: URL(string: "https://github.com/idangmalka/arranger-bench#readme")!)
             Link("Report a Problem", destination: URL(string: "https://github.com/idangmalka/arranger-bench/issues")!)
         }
-    }
-
-    private func exportPart() {
-        model.commitEdits()
-        let p = NSSavePanel()
-        p.nameFieldStringValue = "\(SamplePlan.clean(model.style.name)) \(model.part.marker).mid"
-        guard p.runModal() == .OK, let u = p.url else { return }
-        do { try model.style.midi(only: model.part, for: model.keyboard).data().write(to: u, options: .atomic)
-            model.notice = .init(title: "Exported “\(u.lastPathComponent)”", lines: model.keyboard.singleSteps(model.part).enumerated().map { "\($0 + 1). \($1)" }, reveal: u)
-        } catch { model.fail("Export failed", error) }
     }
 }
 
 struct ProcessItems: View {
     let model: AppModel
-    var body: some View {
+    var body: some View { Group { items }.disabled(model.targetIDs.isEmpty) }
+    @ViewBuilder private var items: some View {
         Button("Normalize") { model.process("Normalize", "Normalizing…") { $0.normalize(); return nil } }
         Button("Match Loudness") { model.matchLoudness() }
         Divider()
         Button("Trim Silence Before Attack") { model.process("Trim Attack", "Trimming…") { $0.trimAttack(); return nil } }
         Button("Soften Attack (5 ms)") { model.process("Soften Attack", "Working…") { $0.fadeIn(ms: 5); return nil } }
-        Button("Fade Out (50 ms)") { model.process("Fade Out", "Working…") { $0.fadeOut(ms: 50); return nil } }
+        Button("Fade Out (50 ms)") { model.fadeOut() }
         Divider()
         Button("Find Loop") { model.autoLoop() }
         Button("Crossfade Loop (20 ms)") {
-            model.process("Crossfade Loop", "Working…") { z in guard z.validLoop != nil else { return "“\(z.name)” has no loop." }; z.crossfadeLoop(); return nil }
+            model.process("Crossfade Loop", "Working…") { z in guard z.validLoop != nil else { return "“\(z.name)” has no loop." }; return z.crossfadeLoop() ? nil : "“\(z.name)” loops from its very start, so there is no audio before the loop to blend in." }
         }
         Button("Remove Loop") { model.process("Remove Loop", "Working…") { $0.loop = nil; return nil } }
     }
@@ -149,16 +182,22 @@ struct ProcessItems: View {
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
-    @State private var dropping = false
+    @State private var drop: String?
 
     private var title: String { model.projectURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
 
     var body: some View {
-        Group {
-            switch model.workspace {
-            case .samples: SamplesView()
-            case .styles: StylesView()
-            }
+        VStack(spacing: 0) {
+            if let n = model.notice { MessageBar(notice: n); Divider() }
+            Group {
+                if model.welcoming { WelcomeView() } else {
+                    switch model.workspace {
+                    case .library: LibraryView(library: model.library)
+                    case .samples: SamplesView()
+                    case .styles: StylesView(soundName: { model.style.soundName($0) })
+                    }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle(title)
         .navigationSubtitle(model.isDirty ? "Edited" : "")
@@ -168,23 +207,66 @@ struct ContentView: View {
                 Picker("Workspace", selection: $model.workspace) { ForEach(Workspace.allCases, id: \.self) { Text($0.rawValue) } }.pickerStyle(.segmented)
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                if !model.devices.isEmpty {
+                if model.midiOn, !model.devices.isEmpty {
                     Image(systemName: "pianokeys").foregroundStyle(model.heldKeys.isEmpty ? .secondary : Color.accentColor)
                         .help("Listening to \(model.devices.joined(separator: ", "))").accessibilityLabel("MIDI connected")
                 }
                 Button { model.openPanel() } label: { Label("Open", systemImage: "folder") }.help("Open samples, banks, styles or a project")
                 Button { model.showExport() } label: { Label("Export", systemImage: "square.and.arrow.up") }
-                    .help("Export for your keyboard")
-                    .disabled(model.workspace == .samples ? !model.hasSamples : model.style.exportedParts.isEmpty)
+                    .help("Export for your keyboard").disabled(!model.canExport || model.welcoming)
             }
         }
-        .dropDestination(for: URL.self) { urls, _ in model.open(urls); return true } isTargeted: { dropping = $0 }
-        .overlay { if dropping { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 3).padding(4).allowsHitTesting(false) } }
-        .disabled(model.busy != nil)
-        .overlay { if let b = model.busy { ProgressView(b).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10)) } }
+        .onDrop(of: [.fileURL], delegate: FileDrop(model: model, text: $drop))
+        .overlay {
+            if let drop {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 3).padding(4)
+                    .overlay { Text(drop).font(.title2.weight(.semibold)).padding(.horizontal, 20).padding(.vertical, 12).background(.regularMaterial, in: Capsule()) }
+                    .allowsHitTesting(false)
+            }
+        }
+        .disabled(model.busy)
+        .overlay { if let p = model.progress { ProgressCard(progress: p) } }
         .sheet(item: $model.export) { ExportSheet(kind: $0).environmentObject(model) }
         .sheet(item: $model.styleChoice) { StyleChooser(choice: $0).environmentObject(model) }
-        .sheet(item: $model.notice) { NoticeView(notice: $0).environmentObject(model) }
+    }
+}
+
+/// Says what a drop would do, and refuses files the app cannot open.
+struct FileDrop: DropDelegate {
+    let model: AppModel
+    @Binding var text: String?
+
+    /// Nil if none of the files can be opened. Looks at names only, because it runs while the pointer moves.
+    static func promise(_ urls: [URL]) -> String? {
+        // These only name sounds, or cannot be read yet, so alone they open nothing.
+        let types = Set(urls.map { $0.pathExtension.lowercased() }).subtracting(["pcg", "pdc"])
+        func has(_ l: [String]) -> Bool { !types.isDisjoint(with: l) }
+        func holdsBanks(_ u: URL) -> Bool { (try? FileManager.default.contentsOfDirectory(atPath: u.path))?.contains { $0.uppercased() == "PCM" || $0.lowercased().hasSuffix(".pcm") } ?? false }
+        if has([Project.fileExtension]) { return "Drop to open the project" }
+        if has(["pcm"]) { return "Drop to show in Library" }
+        if has(AppModel.styleTypes) { return "Drop to open the style" }
+        if has(AppModel.audioTypes + AppModel.bankTypes) { return "Drop to open in Samples" }
+        let folders = urls.filter { $0.hasDirectoryPath || (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+        return folders.isEmpty ? nil : folders.contains(where: holdsBanks) && !types.contains("set") && !types.contains("kst") ? "Drop to show in Library" : "Drop to open the folder"
+    }
+    private var dragged: [URL] { NSPasteboard(name: .drag).readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [] }
+
+    func validateDrop(info: DropInfo) -> Bool { let u = dragged; return !model.busy && info.hasItemsConforming(to: [.fileURL]) && (u.isEmpty || Self.promise(u) != nil) }
+    func dropEntered(info: DropInfo) { text = Self.promise(dragged) ?? "Drop to open" }
+    func dropExited(info: DropInfo) { text = nil }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
+    func performDrop(info: DropInfo) -> Bool {
+        text = nil
+        let urls = dragged
+        if !urls.isEmpty { model.open(urls); return true }
+        // Some apps hand over their files only after the drop.
+        let items = info.itemProviders(for: [.fileURL])
+        Task { @MainActor in
+            var got: [URL] = []
+            for i in items { if let u = await withCheckedContinuation({ c in _ = i.loadObject(ofClass: URL.self) { u, _ in c.resume(returning: u) } }) { got.append(u) } }
+            model.open(got)
+        }
+        return !items.isEmpty
     }
 }
 
@@ -198,49 +280,37 @@ struct StyleChooser: View {
     private var shown: [AppModel.StyleChoice.Entry] { search.isEmpty ? choice.entries : choice.entries.filter { $0.name.localizedCaseInsensitiveContains(search) } }
     private func open(_ e: AppModel.StyleChoice.Entry?) {
         guard let e else { return }
-        // Busy until then, so that nothing else starts in between. The sheet must close before a notice can open.
-        model.busy = "Opening “\(e.name)”…"
+        // Busy until then, so that nothing else starts in between. The sheet must close before a question can open.
+        model.progress = .init(text: "Opening “\(e.name)”…")
         model.styleChoice = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.busy = nil; model.openStyle(e, choice.skipped) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.progress = nil; model.openStyle(e, choice.skipped, set: choice.set) }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a Style").font(.title2.bold())
-            TextField("Search \(choice.entries.count) styles", text: $search).textFieldStyle(.roundedBorder)
+            let pads = choice.entries.filter(\.isPad).count, styles = choice.entries.count - pads
+            Text(styles == 0 ? "Choose a Pad" : "Choose a Style").font(.title2.bold())
+            TextField("Search \(styles == 0 ? "" : "\(styles) style\(styles == 1 ? "" : "s")")\(styles > 0 && pads > 0 ? " and " : "")\(pads == 0 ? "" : "\(pads) pad\(pads == 1 ? "" : "s")")", text: $search).textFieldStyle(.roundedBorder)
             List(selection: $picked) {
-                ForEach(Array(Set(choice.entries.map(\.url))).sorted { $0.path < $1.path }, id: \.self) { u in
+                ForEach(choice.files, id: \.self) { u in
                     let here = shown.filter { $0.url == u }
-                    if !here.isEmpty { Section(u.lastPathComponent) { ForEach(here) { Text($0.name).tag($0) } } }
+                    if !here.isEmpty { Section(here[0].isPad ? "\(u.lastPathComponent), pads" : u.lastPathComponent) { ForEach(here) { Text($0.name).tag($0) } } }
                 }
             }
             .contextMenu(forSelectionType: AppModel.StyleChoice.Entry.self) { _ in } primaryAction: { open($0.first) }
-            if !choice.skipped.isEmpty { Text("\(choice.skipped.count) file\(choice.skipped.count == 1 ? "" : "s") could not be read.").font(.caption).foregroundStyle(.secondary).help(choice.skipped.joined(separator: "\n")) }
+            if let s = choice.set {
+                HStack {
+                    Text("This set also holds \(s.bankCount).")
+                    Spacer()
+                    Button("Show in Library") { model.styleChoice = nil; model.showInLibrary(s) }
+                }
+            }
+            if !choice.skipped.isEmpty { Text("\(choice.skipped.count) file\(choice.skipped.count == 1 ? "" : "s") could not be opened.").font(.callout).foregroundStyle(.secondary).help(choice.skipped.joined(separator: "\n")) }
             HStack {
                 Spacer()
                 Button("Cancel") { model.styleChoice = nil }.keyboardShortcut(.cancelAction)
                 Button("Open") { open(picked) }.keyboardShortcut(.defaultAction).disabled(picked == nil)
             }
         }.padding(20).frame(width: 420, height: 520)
-    }
-}
-
-struct NoticeView: View {
-    @EnvironmentObject var model: AppModel
-    let notice: AppModel.Notice
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(notice.title).font(.headline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(notice.lines.enumerated()), id: \.offset) { Text($0.element).fixedSize(horizontal: false, vertical: true) }
-                }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-            }.frame(maxHeight: 300).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                if let u = notice.reveal { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u]); model.notice = nil } }
-                Spacer()
-                Button("OK") { model.notice = nil }.keyboardShortcut(.defaultAction)
-            }
-        }.padding(20).frame(width: 480)
     }
 }
 

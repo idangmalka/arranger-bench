@@ -1,0 +1,544 @@
+@testable import ArrangerBench
+@testable import BenchCore
+import SwiftUI
+import XCTest
+
+/// Sample banks made up on the spot.
+enum MadeUp {
+    struct S { var name: String, codes = false, frames = 4000, rate = 44100, loop = 0, lanes = 1, hz = 220.0, seed = 0 }
+    static func be16(_ v: Int) -> [UInt8] { [UInt8(v >> 8 & 255), UInt8(v & 255)] }
+    static func be32(_ v: Int) -> [UInt8] { be16(v >> 16 & 0xFFFF) + be16(v & 0xFFFF) }
+    static func chunk(_ t: Int, _ b: [UInt8]) -> [UInt8] { be32(t) + be32(b.count) + b }
+    static func value(_ s: S, _ i: Int, _ lane: Int = 0) -> Int { Int(12000 * sin(Double(i) * 2 * .pi * s.hz / Double(s.rate) + Double(lane)) * exp(-Double(i) / Double(s.frames) * 2)) }
+    static func bank(_ all: [S], seed: Int = 1) -> Data {
+        var toc: [UInt8] = [], body: [UInt8] = []
+        for (i, x) in all.enumerated() {
+            let name = Array((Array(x.name.data(using: .isoLatin1)!) + [UInt8](repeating: 0, count: 28)).prefix(28)), id = be32(seed) + be32(i + 1)
+            let r = be16(3) + be16(2) + be16(28) + name + be16(0) + be16(3) + [6, 0, UInt8(i & 255)] + be16(4) + be16(8) + id
+            toc += be16(r.count) + r
+            let head = id + [UInt8(x.lanes), x.codes ? 0x80 : 16] + be32(x.rate) + be32(x.frames) + [UInt8](repeating: 0, count: 32) + be32(x.loop) + be32(x.frames - 1) + [UInt8](repeating: 0, count: 8)
+            let audio = x.codes ? codes(x) : (0..<x.frames).flatMap { f in (0..<x.lanes).flatMap { l -> [UInt8] in let v = UInt16(bitPattern: Int16(value(x, f, l))); return [UInt8(v & 255), UInt8(v >> 8)] } }
+            body += chunk(0x1202_0010, chunk(8, head) + chunk(0x0100_0008, audio))
+        }
+        return Data(chunk(0x0100_0114, chunk(0x0200_0018, [11, 0, 0, 0, 0, 0, 0] + Array("KORF".utf8) + [0]) + chunk(0x0501_0018, toc) + body + chunk(0xFE00_0018, [0, 0, 0, 0])))
+    }
+    /// What an encoder of Korg's kind would write: the nearest step at every frame.
+    static func codes(_ s: S) -> [UInt8] {
+        let t = (0..<256).map { let c = Double(Int8(bitPattern: UInt8($0))); return (c < 0 ? -1 : 1) * (pow(256, abs(c) / 128) - 1) / 255 }
+        var a = 0.0, b = 0.0, g = Noise(s.seed)
+        return (0..<s.frames).map { i in
+            let want = Double(value(s, i)) / 32768 + g.next() * 0.02 - (1.5 * a - 0.7 * b)
+            let near = Int((128 * log(1 + 255 * min(1, abs(want))) / log(256)).rounded(.down)) * (want < 0 ? -1 : 1)
+            let k = (near - 1...near + 1).map { Int(UInt8(bitPattern: Int8(clamping: $0))) }.min { abs(t[$0] - want) < abs(t[$1] - want) }!, y = 1.5 * a - 0.7 * b + t[k]
+            b = a; a = y
+            return UInt8(k)
+        }
+    }
+    struct Noise { var s: UInt64; init(_ n: Int) { s = UInt64(n) &* 977 &+ 5 }; mutating func next() -> Double { s = s &* 6364136223846793005 &+ 1442695040888963407; return Double(s >> 33) / Double(1 << 31) * 2 - 1 } }
+
+    /// A folder of banks, and the recordings in it.
+    static func folder(_ dir: URL, _ banks: [[S]]) throws -> KorgFolder {
+        var f = KorgFolder()
+        let pcm = dir.appendingPathComponent("PCM")
+        try FileManager.default.createDirectory(at: pcm, withIntermediateDirectories: true)
+        for (i, b) in banks.enumerated() { let u = pcm.appendingPathComponent(String(format: "RAM%02d.PCM", i + 1)); try bank(b, seed: i + 1).write(to: u); f.banks.append(u) }
+        return f
+    }
+    static let sounds = ["Kick", "Snare", "Clap", "Shaker", "Strings", "Piano", "Accordion", "Bass", "Choir", "Brass", "Guitar", "Pad"], kinds = ["Soft", "Hard", "Room", "Dry", "Wide", "Short", "Long"]
+    /// A big library that exists only as a list.
+    static func rows(_ n: Int, perBank: Int = 174) -> (LibraryRows, BankLibrary) {
+        var g = Noise(7), c = Catalog(), banks: [BankIndex] = []
+        func pick<T>(_ a: [T]) -> T { a[min(a.count - 1, Int((g.next() + 1) / 2 * Double(a.count)))] }
+        for i in 0..<n {
+            if i % perBank == 0 { banks.append(BankIndex(url: URL(fileURLWithPath: String(format: "/nowhere/RAM%02d.PCM", i / perBank + 1)), stamp: FileStamp(size: 1, modified: 1), samples: [], missing: [])) }
+            let frames = Int(2000 + pow((g.next() + 1) / 2, 5) * 600_000), loop = g.next() > 0.6, stereo = g.next() > 0, packed = g.next() > 0.2, name = "\(pick(sounds)) \(pick(kinds)) \(Int((g.next() + 1) * 500))"
+            banks[i / perBank].samples.append(BankSample(name: name, id: UInt64(i), encoding: .pcm16Little, rate: 44100, frames: frames, loopStart: 0, loopEnd: 0, chunk: 0, audio: 0, audioBytes: frames * 2))
+            var r = Recording(left: SampleRef(bank: i / perBank, sample: i % perBank), pairing: stereo ? .twoChannel : .mono, name: name, rate: i % 8 == 0 ? 48000 : 44100, frames: frames, hasLoop: loop, isCompressed: packed)
+            if i % 97 == 0 { r.pairing = .otherSideMissing }
+            c.recordings.append(r)
+        }
+        for k in 0..<300 { c.groups.append(RecordingGroup(id: "g\(k)", kind: k % 3 == 0 ? .instrument : k % 3 == 1 ? .slices : .folder, name: "\(sounds[k % 12]) \(kinds[k % 7]) \(k)", members: Array(k * 20..<k * 20 + 13).filter { $0 < n })) }
+        let l = BankLibrary.holding(banks)
+        return (LibraryRows(c, l), l)
+    }
+}
+
+/// Runs the main loop until it has nothing left to do, then draws.
+@MainActor func settle(_ w: NSWindow) {
+    var quiet = 0
+    while quiet < 3 { if CFRunLoopRunInMode(.defaultMode, 0, true) == .handledSource { quiet = 0 } else { quiet += 1 } }
+    w.contentView!.layoutSubtreeIfNeeded(); w.displayIfNeeded(); CATransaction.flush()
+}
+/// Draws like the front window, without taking the keyboard from anyone.
+final class FrontWindow: NSWindow { override var isKeyWindow: Bool { true }; override var isMainWindow: Bool { true } }
+@MainActor func offscreen(_ size: NSSize, _ v: some View) -> NSWindow {
+    let w = FrontWindow(contentRect: NSRect(origin: NSPoint(x: -6000, y: -6000), size: size), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    w.isReleasedWhenClosed = false; w.contentView = NSHostingView(rootView: v.environment(\.controlActiveState, .key)); w.orderFrontRegardless()
+    return w
+}
+func milliseconds(_ d: Duration) -> Double { Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15 }
+func footprint() -> Int {
+    var i = task_vm_info_data_t(), c = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / 4)
+    _ = withUnsafeMutablePointer(to: &i) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(c)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &c) } }
+    return Int(i.phys_footprint)
+}
+
+final class Switch: @unchecked Sendable { private let lock = NSLock(); private var on = false; func turnOn() { lock.withLock { on = true } }; var isOn: Bool { lock.withLock { on } } }
+
+@MainActor final class LibraryTests: XCTestCase {
+    private var dir: URL!, library: LibraryModel!, heard: [(title: String, lines: [String], reveal: URL?)] = [], added: [(zones: [Zone], request: AddRequest)] = []
+    /// Test groups run side by side and share the standard settings.
+    private let settings = UserDefaults(suiteName: FileManager.default.temporaryDirectory.appendingPathComponent("library-settings-\(UUID().uuidString)").path)!
+    override func setUp() async throws {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("library-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for k in ["NSTableView Columns v3 library", "NSTableView Sort Ordering v2 library"] { UserDefaults.standard.removeObject(forKey: k) }
+        library = LibraryModel(auditioner: Auditioner(silent: true), defaults: settings); library.cacheFile = nil
+        heard = []; added = []
+        library.onMessage = { [unowned self] in heard.append(($0, $1, $2)) }
+        library.onAdd = { [unowned self] in added.append(($0, $1)) }
+    }
+    override func tearDown() async throws { library.close(); try? FileManager.default.removeItem(at: dir) }
+
+    /// A text with a free height made the window as high as the screen allows.
+    func testTheWindowKeepsItsSize() async throws {
+        let w = offscreen(NSSize(width: 1000, height: 648), LibraryView(library: library)); defer { w.close() }
+        settle(w); let before = w.frame.size
+        library.open(try MadeUp.folder(dir, [(0..<60).map { .init(name: "S\($0)", frames: 900) }]), title: "Set")
+        await until("open") { library.state == .ready }
+        XCTAssertTrue(library.asksForSet)
+        try await Task.sleep(for: .milliseconds(300)); settle(w)
+        XCTAssertEqual(w.frame.size, before)
+    }
+
+    private func until(_ what: String, _ s: Double = 10, line: UInt = #line, _ ok: () -> Bool) async {
+        let end = Date().addingTimeInterval(s)
+        while !ok() { guard Date() < end else { return XCTFail("still waiting: \(what)", line: line) }; try? await Task.sleep(for: .milliseconds(5)) }
+    }
+    private func open(_ banks: [[MadeUp.S]]) async throws -> KorgFolder {
+        let f = try MadeUp.folder(dir, banks)
+        library.open(f, title: "Set")
+        await until("reading") { library.state == .ready }
+        return f
+    }
+    private var names: [String] { library.shown.map { library.rows.catalog.recordings[Int($0)].name } }
+    private func select(_ rows: IndexSet) { library.list.table.selectRowIndexes(rows, byExtendingSelection: false) }
+
+    func testOpensListsFiltersAndSorts() async throws {
+        _ = try await open([[.init(name: "Bass 10"), .init(name: "Bass 2", frames: 60_000, loop: 100), .init(name: "Élan")], [.init(name: "Pad soft bass", rate: 48000)]])
+        XCTAssertEqual(names, ["Bass 10", "Bass 2", "Élan", "Pad soft bass"]); XCTAssertEqual(library.countText, "4 recordings")
+        XCTAssertEqual(library.side.banks.map(\.name), ["RAM01", "RAM02"]); XCTAssertEqual(library.side.banks.map(\.count), [3, 1])
+        XCTAssertTrue(library.asksForSet, "no RAM.KMP in sight"); XCTAssertTrue(heard.isEmpty, "a clean folder needs no message")
+        library.search = "BASS"; XCTAssertEqual(names.count, 3); XCTAssertEqual(library.countText, "3 of 4")
+        library.search = "bass soft"; XCTAssertEqual(names, ["Pad soft bass"])
+        library.search = "elan"; XCTAssertEqual(names, ["Élan"])
+        library.search = "zither"; XCTAssertEqual(names, []); library.clearFilters(); XCTAssertEqual(names.count, 4)
+        library.sort = (.name, true); XCTAssertEqual(names.prefix(2), ["Bass 2", "Bass 10"], "numbers in order")
+        library.sort = (.length, false); XCTAssertEqual(names.first, "Bass 2")
+        library.sort = nil
+        library.filter.loop = .yes; XCTAssertEqual(names, ["Bass 2"]); library.filter.loop = .no; XCTAssertEqual(names.count, 3)
+        library.filter = LibraryFilter(); library.filter.lengths = [.short]; XCTAssertEqual(names, ["Bass 2"]); library.filter = LibraryFilter()
+        library.side.places = [.bank(1)]; XCTAssertEqual(names, ["Pad soft bass"])
+        library.side.places = [.bank(1), .bank(0)]; XCTAssertEqual(names.count, 4)
+        library.stopAsking(); XCTAssertFalse(library.asksForSet)
+    }
+
+    func testChoosingPlaysAndTheLastOneWins() async throws {
+        _ = try await open([(0..<40).map { .init(name: "S\($0)", frames: 20_000) }])
+        library.playOnSelect = true
+        select([3]); await until("sound") { library.isPlaying }
+        XCTAssertEqual(library.focus?.recording.name, "S3"); XCTAssertEqual(library.chosenCount, 1)
+        for i in 4..<30 { select([i]) }
+        await until("the last one") { library.isPlaying }
+        XCTAssertEqual(library.focus?.recording.name, "S29"); XCTAssertEqual(library.auditioner.playing, library.focus?.zone?.id)
+        library.togglePlay(); XCTAssertFalse(library.isPlaying); library.togglePlay(); XCTAssertTrue(library.isPlaying)
+        library.list.table.selectAll(nil)
+        XCTAssertEqual(library.chosenCount, 40); XCTAssertEqual(library.focus?.recording.name, "S29", "Select All plays nothing new")
+        select([]); XCTAssertNil(library.focus); XCTAssertNil(library.auditioner.playing)
+        library.playOnSelect = false
+        select([5]); await until("the waveform") { library.focus?.peaks.isEmpty == false }
+        XCTAssertFalse(library.isPlaying)
+    }
+    /// Holding an arrow key: not every row is started, the last one always is.
+    func testAHeldKeyDoesNotStutter() async throws {
+        _ = try await open([(0..<60).map { .init(name: "S\($0)", frames: 20_000) }])
+        var starts = Set<UUID>()
+        let watch = library.auditioner.$playing.sink { if let p = $0 { starts.insert(p) } }
+        for i in 0..<30 { library.listen(to: Int32(i), play: true, repeated: i > 0); try await Task.sleep(for: .milliseconds(20)) }
+        await until("the last one") { library.isPlaying }
+        XCTAssertEqual(library.focus?.recording.name, "S29"); XCTAssertGreaterThan(starts.count, 3); XCTAssertLessThan(starts.count, 13)
+        watch.cancel()
+    }
+
+    func testRowsKeepTheirPlaceWhenTheListIsMadeAgain() async throws {
+        let (r, l) = MadeUp.rows(3000)
+        library.install(r, l)
+        let w = offscreen(NSSize(width: 1000, height: 600), LibraryListHost(list: library.list)); defer { w.close() }
+        settle(w)
+        library.list.table.scroll(NSPoint(x: 0, y: 24 * 1000 + 7)); select([1003, 1005, 1010])
+        let chosen = library.chosenRecordings.map(\.id), top = library.list.top
+        XCTAssertEqual(top?.offset ?? 0, 7, accuracy: 0.5)
+        // The same recordings in another order, with 500 gone and one now on another's copies.
+        var c = r.catalog
+        let lost = c.recordings[1010].id
+        c.recordings.removeFirst(500); c.recordings.removeAll { $0.id == lost }
+        c.recordings[0].copies = [lost]; c.recordings.reverse(); c.groups = []
+        library.install(LibraryRows(c, l), l); settle(w)
+        XCTAssertEqual(Set(library.chosenRecordings.map(\.id)), Set(chosen.prefix(2) + [c.recordings.last!.id]))
+        XCTAssertEqual(library.rows.catalog.recordings[Int(library.list.top!.row)].id, r.catalog.recordings[Int(top!.row)].id)
+        XCTAssertEqual(library.list.top!.offset, 7, accuracy: 0.5)
+    }
+
+    func testWhatCannotBeHeardSaysSo() async throws {
+        _ = try await open([[.init(name: "Tiny", codes: true, frames: 40), .init(name: "Plain")]])
+        library.listen(to: 0, play: true)
+        await until("an answer") { library.focus?.problem != nil || library.focus?.zone != nil }
+        if let p = library.focus?.problem { XCTAssertFalse(p.isEmpty); XCTAssertFalse(library.isPlaying) }
+    }
+
+    func testDamagedAndMissingBanksAreReportedOnce() async throws {
+        let f = try MadeUp.folder(dir, [[.init(name: "A"), .init(name: "B")], [.init(name: "C")], [.init(name: "D")]])
+        try Data("nothing".utf8).write(to: f.banks[1])
+        let d = try Data(contentsOf: f.banks[0]); try d.dropLast(2000).write(to: f.banks[0])
+        library.open(f, title: "Set"); await until("reading") { library.state == .ready }
+        XCTAssertEqual(names, ["A", "D"]); XCTAssertEqual(heard.count, 1); XCTAssertEqual(heard.first?.title, "Opened 2 of 3 banks"); XCTAssertEqual(heard.first?.lines.count, 2)
+        XCTAssertEqual(library.side.banks.map { $0.problem != nil }, [true, true, false])
+        // The bank that failed still has its number, so the others keep theirs.
+        XCTAssertEqual(library.rows.catalog.recordings[1].left, SampleRef(bank: 2, sample: 0))
+    }
+    func testOpeningAnotherFolderReplacesTheFirst() async throws {
+        let a = try MadeUp.folder(dir.appendingPathComponent("a"), (0..<30).map { b in (0..<50).map { .init(name: "A\(b) \($0)", frames: 300) } })
+        let b = try MadeUp.folder(dir.appendingPathComponent("b"), [[.init(name: "Only")]])
+        library.open(a, title: "a"); library.open(b, title: "b")
+        await until("reading") { library.state == .ready }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(names, ["Only"]); XCTAssertEqual(library.title, "b")
+        library.open(KorgFolder(), title: "Nothing"); XCTAssertEqual(names, ["Only"]); XCTAssertEqual(heard.last?.title, "No sample banks here")
+    }
+
+    func testMakesAMultisampleAfterShowingIt() async throws {
+        _ = try await open([[.init(name: "Harp C3", frames: 30_000, hz: 130.8), .init(name: "Harp G3", frames: 30_000, hz: 196), .init(name: "Harp E4", frames: 30_000, hz: 329.6)]])
+        select([0, 1, 2]); library.make(.newMultisample)
+        await until("the proposal") { library.proposal != nil }
+        var p = library.proposal!
+        XCTAssertEqual(p.name, "Harp"); XCTAssertTrue(added.isEmpty, "nothing changes before the person agrees")
+        XCTAssertEqual(p.lines.compactMap { $0.zones.first?.root }, [48, 55, 64]); XCTAssertEqual(p.multisamples[0].zones.map(\.name), ["Harp C3", "Harp G3", "Harp E4"])
+        XCTAssertEqual(p.multisamples[0].zones[0].low, 0); XCTAssertEqual(p.multisamples[0].zones[2].high, 127)
+        p.include(p.lines[1].id, false)
+        XCTAssertEqual(p.lines[1].zones.count, 0); XCTAssertEqual(p.multisamples[0].zones.map(\.high), [56, 127])
+        p.name = "My Harp"; p.finish(); library.add(p)
+        XCTAssertEqual(added.count, 1); XCTAssertEqual(added[0].request.name, "My Harp"); XCTAssertEqual(added[0].zones.map(\.root), [48, 64]); XCTAssertNil(library.proposal)
+    }
+    func testDrumKitTakesOneKeyEach() async throws {
+        _ = try await open([(0..<150).map { .init(name: "Hit \($0)", frames: 400) }])
+        library.list.table.selectAll(nil); library.make(.newDrumKit)
+        await until("the proposal") { library.proposal != nil }
+        let p = library.proposal!
+        XCTAssertEqual(p.zoneCount, 150); XCTAssertEqual(p.lines[0].zones[0].low, 36); XCTAssertEqual(p.lines[128].zones[0].low, 36, "the next kit starts again")
+        XCTAssertTrue(p.lines[0..<128].allSatisfy { $0.zones[0].low == $0.zones[0].high })
+    }
+    func testDoubtsAreMarkedAndTooMuchIsRefused() async throws {
+        _ = try await open([[.init(name: "Bell A3", frames: 30_000, hz: 261.6), .init(name: "Bell C4", frames: 30_000, hz: 261.6)], [.init(name: "Huge")]])
+        await until("the second look") { library.side.work == nil }
+        var c = library.rows.catalog
+        c.recordings[0].note = 57; c.recordings[1].note = 60; c.groups = []
+        library.install(LibraryRows(c, library.library!), library.library!)
+        select([0, 1]); library.make(.newMultisample); await until("the proposal") { library.proposal != nil }
+        XCTAssertEqual(library.proposal!.lines.map { $0.doubts.isEmpty }, [false, true]); XCTAssertEqual(library.proposal!.lines[0].doubts, ["Named A3, but sounds like C4"])
+        library.proposal = nil
+        let (r, l) = MadeUp.rows(3000); library.install(r, l)
+        library.list.table.selectAll(nil); library.make(.newMultisample)
+        XCTAssertNil(library.work); XCTAssertEqual(heard.last?.title, "That is too much audio for a multisample")
+    }
+    func testExportFromTheScreen() async throws {
+        _ = try await open([(0..<20).map { .init(name: "Hit \($0)") }])
+        library.askExport(); XCTAssertEqual(library.export?.recordings.count, 20, "nothing chosen means all that is shown")
+        library.search = "Hit 1"; select([0, 1]); library.askExport(); XCTAssertEqual(library.export?.recordings.map(\.name), ["Hit 1", "Hit 10"])
+        library.run(LibraryExport.plan(library.export!.recordings, in: library.library!), into: dir)
+        await until("the export") { heard.count == 1 }
+        XCTAssertEqual(heard[0].title, "Exported 2 files"); XCTAssertEqual(heard[0].lines, [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: heard[0].reveal!.path).sorted(), ["Hit 1.wav", "Hit 10.wav", "index.csv"])
+    }
+
+    func testDragsToTheFinder() async throws {
+        _ = try await open([(0..<120).map { .init(name: "Same", frames: 500 + $0) }])
+        let t = library.list.table
+        func providers() -> [NSFilePromiseProvider] { t.selectedRowIndexes.compactMap { library.list.tableView(t, pasteboardWriterForRow: $0) as? NSFilePromiseProvider } }
+        func drop(_ p: NSFilePromiseProvider, _ u: URL) async throws {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in library.list.filePromiseProvider(p, writePromiseTo: u) { e in if let e { c.resume(throwing: e) } else { c.resume() } } }
+        }
+        select(IndexSet(0..<40))
+        let some = providers(), files = some.map { library.list.filePromiseProvider($0, fileNameForType: "") }
+        XCTAssertEqual(some.count, 40); XCTAssertEqual(Set(files.map { $0.lowercased() }).count, 40, "equal names must not collide")
+        for (p, f) in zip(some, files) { try await drop(p, dir.appendingPathComponent(f)) }
+        for (i, f) in files.enumerated() { XCTAssertEqual(try AudioFiles.read(dir.appendingPathComponent(f)).frames, 500 + i) }
+        t.selectAll(nil)
+        let all = providers(); XCTAssertEqual(all.count, 1, "many rows come as one folder")
+        let u = dir.appendingPathComponent(library.list.filePromiseProvider(all[0], fileNameForType: ""))
+        try await drop(all[0], u)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: u.path).filter { $0.hasSuffix(".wav") }.count, 120)
+    }
+
+    func testAPulledStickKeepsItsRows() async throws {
+        _ = try await open([(0..<50).map { .init(name: "S\($0)", frames: 3000) }, [.init(name: "Other")]])
+        await until("the second look") { library.side.work == nil }
+        let pcm = dir.appendingPathComponent("PCM"), away = dir.appendingPathComponent("away")
+        try FileManager.default.moveItem(at: pcm, to: away)
+        library.listen(to: 50, play: true)
+        await until("the message") { library.state == .unavailable("Set") }
+        XCTAssertEqual(names.count, 51); XCTAssertNotNil(library.focus?.problem); XCTAssertFalse(library.isPlaying)
+        library.search = "S4"; XCTAssertEqual(names.count, 11, "names can still be searched"); library.search = ""
+        library.make(.newMultisample); library.askExport(); XCTAssertNil(library.work); XCTAssertNil(library.export)
+        library.reconnect(); await until("still gone") { !heard.isEmpty }; XCTAssertEqual(library.state, .unavailable("Set"))
+        try FileManager.default.moveItem(at: away, to: pcm)
+        library.reconnect(); await until("back") { library.state == .ready }
+        library.listen(to: 50, play: true); await until("sound") { library.isPlaying }
+    }
+    /// The same with a real disk that is torn out, also in the middle of an export. Needs LIBRARY_DISKS=1.
+    func testATornOutDiskImage() async throws {
+        guard ProcessInfo.processInfo.environment["LIBRARY_DISKS"] != nil else { throw XCTSkip("needs LIBRARY_DISKS") }
+        func run(_ a: [String]) throws { let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil"); p.arguments = a; try p.run(); p.waitUntilExit(); guard p.terminationStatus == 0 else { throw FormatError("hdiutil \(a[0])") } }
+        let image = dir.appendingPathComponent("d.dmg"), at = dir.appendingPathComponent("disk")
+        try FileManager.default.createDirectory(at: at, withIntermediateDirectories: true)
+        try run(["create", "-quiet", "-size", "90m", "-fs", "ExFAT", "-volname", "TEST", image.path]); try run(["attach", "-quiet", "-nobrowse", "-mountpoint", at.path, image.path])
+        let f = try MadeUp.folder(at, (0..<4).map { b in (0..<100).map { .init(name: "S\(b) \($0)", frames: 90_000) } })
+        library.playOnSelect = true
+        let w = offscreen(NSSize(width: 1240, height: 748), LibraryView(library: library)); defer { w.close() }
+        library.open(f, title: "Stick"); await until("open") { library.state == .ready }
+        library.askExport(); let e = try XCTUnwrap(library.export); library.export = nil
+        let to = try LibraryExport.newFolder("Out", in: dir), plan = LibraryExport.plan(e.recordings, in: library.library!), audio = try XCTUnwrap(library.audio)
+        let export = Task { await LibraryExport.run(plan, audio: audio, into: to) }
+        try await Task.sleep(for: .milliseconds(30))
+        try run(["detach", "-quiet", "-force", at.path])
+        let r = await export.value, files = (FileManager.default.enumerator(at: to, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
+        print("CANCEL torn out: written \(r.written), errors \(r.failures.count)")
+        XCTAssertEqual(r.written + r.failures.count, 400); XCTAssertEqual(files.filter { $0.pathExtension == "wav" }.count, r.written); XCTAssertFalse(files.contains { $0.path.contains(".part") })
+        for i in stride(from: 0, to: 400, by: 37) { library.list.table.selectRowIndexes([i], byExtendingSelection: false); settle(w) }
+        await until("the message") { !library.isConnected }
+        XCTAssertEqual(library.shownCount, 400)
+        library.search = "S2"; XCTAssertEqual(library.shownCount, 100)
+        try run(["attach", "-quiet", "-nobrowse", "-mountpoint", at.path, image.path])
+        library.reconnect(); await until("back") { library.isConnected }
+        library.close(); try run(["detach", "-quiet", "-force", at.path])
+    }
+    func testAFolderThatIsNotThere() async throws {
+        let f = try MadeUp.folder(dir, [[.init(name: "A")]])
+        try FileManager.default.removeItem(at: f.banks[0].deletingLastPathComponent())
+        library.open(f, title: "Set"); await until("the message") { library.state == .unavailable("Set") }
+        XCTAssertEqual(library.shownCount, 0)
+    }
+
+    func testCorrectingAPair() async throws {
+        _ = try await open([[.init(name: "Room", hz: 200)], [.init(name: "Room", hz: 300)]])
+        await until("the second look") { library.side.work == nil }
+        let l = SampleRef(bank: 0, sample: 0), r = SampleRef(bank: 1, sample: 0)
+        var c = library.rows.catalog
+        c.recordings = [Recording(left: l, right: r, pairing: .probablePair, name: "Room", rate: 44100, frames: 4000)]; c.groups = []
+        library.install(LibraryRows(c, library.library!), library.library!)
+        select([0]); await until("focus") { library.focus != nil }
+        library.swapSides(); await until("swapped") { library.rows.catalog.recordings[0].left == r }
+        XCTAssertEqual(library.focus?.recording.left, r); XCTAssertEqual(library.chosenCount, 1)
+        library.separateSides(); await until("separate") { library.rows.count == 2 }
+        XCTAssertTrue(library.rows.catalog.recordings.allSatisfy { !$0.isStereo })
+    }
+
+    /// A slow stick: one bank has given its names, but not its headers yet.
+    func testNamesComeBeforeTheHeaders() async throws {
+        let f = try MadeUp.folder(dir, [[.init(name: "First"), .init(name: "Second")], [.init(name: "Late", frames: 5000), .init(name: "Later")]]), go = Switch()
+        library.readBanks = { urls, _, onBank in
+            let l = try await BankLibrary.index(urls) { i, b in if i == 0 { onBank(i, b) } }
+            while !go.isOn { try await Task.sleep(for: .milliseconds(5)) }
+            onBank(1, l.banks[1]); return l
+        }
+        library.open(f, title: "Set")
+        await until("the names") { names.count == 4 }
+        XCTAssertEqual(names, ["First", "Second", "Late", "Later"]); XCTAssertEqual(library.state, .reading(done: 1, total: 2))
+        select([2]); XCTAssertEqual(library.focus?.problem, "The details of this recording are still being read.")
+        library.search = "late"; XCTAssertEqual(names, ["Late", "Later"]); library.askExport(); XCTAssertNil(library.export, "nothing to export yet"); library.search = ""
+        library.make(.newMultisample); XCTAssertNil(library.work)
+        library.separateSides(); library.swapSides(); library.side.places = [.copies]; library.side.places = [.bank(1)]; XCTAssertEqual(names.count, 2); library.side.places = [.all]
+        library.sort = (.length, true); library.sort = nil
+        select([2]) // Another place in the sidebar dropped it.
+        try await Task.sleep(for: .milliseconds(400))
+        go.turnOn(); await until("the rest") { library.state == .ready }
+        XCTAssertEqual(library.chosenRecordings.map(\.name), ["Late"]); XCTAssertEqual(library.focus?.recording.frames, 5000)
+        await until("its sound") { library.focus?.zone != nil }; XCTAssertNil(library.focus?.problem)
+    }
+    func testAWaitingRowHasNoCopies() {
+        let l = BankLibrary.holding([.empty(dir)])
+        var c = Catalog.build(l); c.recordings.append(Recording(left: SampleRef(bank: 0, sample: 0), name: "A", rate: 0, frames: 0))
+        XCTAssertEqual(LibraryRows(c, l).copyRows, [])
+        c.recordings[0].copies = [SampleRef(bank: 0, sample: 1)]; XCTAssertEqual(LibraryRows(c, l).spare.bytes, 0)
+    }
+    /// One file that can't be read is not a missing disk.
+    func testOneMissingBankLeavesTheOthers() async throws {
+        let f = try await open((0..<4).map { b in (0..<50).map { .init(name: "B\(b) \($0)", frames: 900) } })
+        await until("the second look") { library.side.work == nil }
+        try FileManager.default.removeItem(at: f.banks[0])
+        // Their order in the list depends on their names.
+        func rows(_ b: Int) -> [Int] { library.shown.indices.filter { library.rows.catalog.recordings[Int(library.shown[$0])].left.bank == b } }
+        library.listen(to: library.shown[rows(0).last!], play: true); await until("the reason") { library.focus?.problem != nil }
+        XCTAssertEqual(library.focus?.problem, LibraryExport.bankUnreadable)
+        select([rows(0)[9], rows(1)[9]]); library.make(.newMultisample); await until("the proposal") { library.proposal != nil }
+        XCTAssertEqual(library.proposal?.failures.map(\.reason), [LibraryExport.bankUnreadable]); library.proposal = nil
+        select([]); library.askExport(); library.run(LibraryExport.plan(library.export!.recordings, in: library.library!), into: dir)
+        await until("the export") { !heard.isEmpty }
+        XCTAssertEqual(heard[0].title, "Exported 150 of 200 files"); XCTAssertTrue(heard[0].lines[0].hasPrefix("50 recordings left out: \(LibraryExport.bankUnreadable)"), heard[0].lines[0])
+        XCTAssertEqual(library.state, .ready)
+        // A folder opened with such a file says the same.
+        library.open(f, title: "Set"); await until("reading") { library.state == .ready }
+        XCTAssertEqual(heard.last?.title, "Opened 3 of 4 banks"); XCTAssertTrue(heard.last!.lines[0].hasSuffix(LibraryExport.bankUnreadable))
+    }
+    /// The background check goes on with the other banks, instead of offering Continue Checking for ever.
+    func testTheSecondLookPassesOverAMissingBank() async throws {
+        let f = try MadeUp.folder(dir, (0..<3).map { b in (0..<4).map { .init(name: "S\(b) \($0)", codes: $0 > 1, frames: 1500, seed: b * 4 + $0) } })
+        library.readBanks = { urls, _, onBank in
+            let l = try await BankLibrary.index(urls, onBank: onBank)
+            try FileManager.default.removeItem(at: urls[1]); return l
+        }
+        library.open(f, title: "Set"); await until("reading") { library.state == .ready }
+        await until("the second look", 60) { library.side.work == nil }
+        XCTAssertFalse(library.side.paused); XCTAssertEqual(library.state, .ready); XCTAssertEqual(Set(library.rows.catalog.recordings.map(\.left.bank)), [0, 1, 2])
+        // Nor does one that was never a bank.
+        try Data("nothing".utf8).write(to: f.banks[1]); library.readBanks = { try await BankLibrary.index($0, onBank: $2) }
+        library.open(f, title: "Set"); await until("reading") { library.state == .ready }
+        await until("the second look", 60) { library.side.work == nil }
+        XCTAssertFalse(library.side.paused); XCTAssertEqual(Set(library.rows.catalog.recordings.map(\.left.bank)), [0, 2])
+    }
+    func testAnExportOutlivesItsFolder() async throws {
+        let a = try MadeUp.folder(dir.appendingPathComponent("a"), (0..<4).map { b in (0..<50).map { .init(name: "A\(b) \($0)", frames: 15_000) } }), b = try MadeUp.folder(dir.appendingPathComponent("b"), [[.init(name: "Only")]])
+        library.open(a, title: "a"); await until("reading") { library.state == .ready }
+        library.askExport(); library.run(LibraryExport.plan(library.export!.recordings, in: library.library!), into: dir)
+        await until("the first files") { (library.work?.done ?? 0) > 0 }
+        library.open(b, title: "b"); XCTAssertEqual(library.work?.text, "Exporting")
+        await until("the export") { !heard.isEmpty }
+        XCTAssertEqual(heard.map(\.title), ["Exported 200 files"]); XCTAssertNil(library.work); XCTAssertEqual(names, ["Only"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: heard[0].reveal!.path).count, 201)
+    }
+    func testStopTwiceStillWaitsForTheExport() async throws {
+        _ = try await open((0..<4).map { b in (0..<50).map { .init(name: "S\(b) \($0)", frames: 15_000) } })
+        library.askExport(); library.run(LibraryExport.plan(library.export!.recordings, in: library.library!), into: dir)
+        await until("the first files") { (library.work?.done ?? 0) > 0 }
+        library.stopWork(); library.stopWork()
+        XCTAssertEqual(library.work?.isStopping, true); XCTAssertEqual(library.work?.text, "Stopping")
+        select([0]); library.make(.newMultisample); XCTAssertEqual(library.work?.kind, .exporting, "one thing at a time")
+        await until("the report") { !heard.isEmpty }
+        XCTAssertNil(library.work); XCTAssertTrue(heard[0].lines[0].hasPrefix("Stopped before the other"), "\(heard[0])")
+        // A stopped read goes away at once, and does not touch what comes after it.
+        library.make(.newMultisample); library.stopWork(); XCTAssertNil(library.work)
+        library.make(.newDrumKit); await until("the proposal") { library.proposal != nil }; XCTAssertEqual(library.proposal?.place, .newDrumKit)
+    }
+    func testReconnectingKeepsTheSearch() async throws {
+        let f = try MadeUp.folder(dir, [[.init(name: "Ash"), .init(name: "Birch")], [.init(name: "Gone")]])
+        try Data("nothing".utf8).write(to: f.banks[1])
+        library.open(f, title: "Set"); await until("reading") { library.state == .ready }
+        library.search = "B"; select([0]); XCTAssertEqual(heard.count, 1)
+        let pcm = dir.appendingPathComponent("PCM"), away = dir.appendingPathComponent("away")
+        await until("the second look") { library.side.work == nil }
+        try FileManager.default.moveItem(at: pcm, to: away); library.listen(to: 0, play: false); await until("gone") { !library.isConnected }
+        XCTAssertEqual(library.focus?.problem, LibraryExport.sourceGone)
+        try FileManager.default.moveItem(at: away, to: pcm); library.reconnect(); await until("back") { library.isConnected }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(library.search, "B"); XCTAssertEqual(library.chosenCount, 1); XCTAssertEqual(heard.count, 1); XCTAssertEqual(library.state, .ready)
+    }
+    func testTheChoiceByEarHasAFileOfItsOwn() async throws {
+        library.cacheFile = LibraryModel.cacheFile(in: dir)
+        _ = try await open([(0..<6).map { .init(name: "S\($0)", codes: true, frames: 300 + $0 * 40, seed: $0) }])
+        await until("the second look", 60) { library.side.work == nil }
+        guard let i = library.rows.catalog.recordings.indices.first(where: { library.needsCheck(library.rows.catalog.recordings[$0]) }) else { return XCTFail("nothing to check") }
+        library.listen(to: Int32(i), play: false); await until("the answers") { (library.focus?.answers.count ?? 0) > 1 }
+        library.hear(answer: 1); let kept = library.focus?.zone?.channels; library.keepAnswer()
+        try await Task.sleep(for: .milliseconds(500)); library.close()
+        let again = LibraryModel(auditioner: Auditioner(silent: true), defaults: settings); again.cacheFile = library.cacheFile
+        let f: KorgFolder = { var f = KorgFolder(); f.banks = library.library!.banks.map(\.url); return f }()
+        again.open(f, title: "Set"); await until("reading") { again.state == .ready }
+        again.listen(to: Int32(i), play: false); await until("its sound") { again.focus?.zone != nil }
+        XCTAssertEqual(again.focus?.zone?.channels, kept); XCTAssertEqual(again.focus?.certainty, .recovered); again.close()
+    }
+    func testCopiesDoNotHideHowSureTheSoundIs() {
+        XCTAssertEqual(LibraryPreview.sound(.check, settled: false, copies: ["RAM02"])?.text, "Check by ear · Also in RAM02")
+        XCTAssertEqual(LibraryPreview.sound(nil, settled: false, copies: ["A", "B", "C"])?.text, "Also in A, B and 1 more"); XCTAssertEqual(LibraryPreview.sound(.recovered, settled: true, copies: [])?.text, "Chosen by ear")
+        XCTAssertNil(LibraryPreview.sound(nil, settled: false, copies: []))
+    }
+    func testRecordingsForOneKeyAreMarked() throws {
+        func proposal(_ notes: [Int]) -> LibraryProposal {
+            let r = notes.indices.map { Recording(left: SampleRef(bank: 0, sample: $0), name: "S\($0)", rate: 44100, frames: 10) }
+            let clips = Dictionary(uniqueKeysWithValues: r.indices.map { i -> (SampleRef, LibraryProposal.Clip) in
+                let z = Zone(name: "S", sampleRate: 44100, channels: [[Float](repeating: 0, count: 10)])
+                var g = RootGuess(z, note: notes[i]); g.doubt = nil
+                return (r[i].id, .init(zone: z, certainty: nil, root: g))
+            })
+            return LibraryProposal(place: .newMultisample, catalog: Catalog(), group: nil, clips: clips, failures: [], bankNames: ["A"], marked: { _ in false }, order: r)
+        }
+        XCTAssertTrue(proposal([36, 48, 60, 72]).lines.allSatisfy(\.doubts.isEmpty))
+        // A hundred on the same key, and one whose keys they take.
+        var p = proposal([Int](repeating: 60, count: 100) + [64])
+        XCTAssertEqual(p.lines.prefix(100).filter { $0.doubts == ["Same root key as another recording"] }.count, 99); XCTAssertEqual(p.lines[0].doubts, []); XCTAssertEqual(p.lines[100].doubts, ["Far from its root key"])
+        p.includeDoubtful(false)
+        XCTAssertEqual(p.lines.filter(\.included).map(\.id.sample), [0, 100]); XCTAssertEqual(p.multisamples[0].zones.map(\.high), [62, 127]); XCTAssertTrue(p.lines[100].doubts.isEmpty)
+        p.includeDoubtful(true); XCTAssertEqual(p.includedCount, 101)
+        // Who stays decides who is marked.
+        var q = proposal([60, 60]); q.include(q.lines[0].id, false); XCTAssertEqual(q.lines[1].doubts, [])
+    }
+    func testAnInstrumentWithoutNotesStillGetsKeys() {
+        let r = (0..<3).map { Recording(left: SampleRef(bank: 0, sample: $0), name: "S\($0)", rate: 44100, frames: 10) }
+        var c = Catalog(); c.recordings = r
+        let g = RecordingGroup(id: "g", kind: .instrument, name: "S", members: [0, 1, 2]), z = Zone(name: "S", sampleRate: 44100, channels: [[Float](repeating: 0, count: 10)])
+        let p = LibraryProposal(place: .newMultisample, catalog: c, group: g, clips: Dictionary(uniqueKeysWithValues: r.map { ($0.id, .init(zone: z, certainty: nil, root: RootGuess(z, note: nil))) }), failures: [], bankNames: ["A"], marked: { _ in false }, order: r)
+        XCTAssertEqual(p.zoneCount, 3); XCTAssertTrue(p.lines.allSatisfy { !$0.zones.isEmpty })
+    }
+    private func twoPairs() async throws -> [SampleRef] {
+        _ = try await open([(0..<2).map { .init(name: "Room \($0)", hz: 200) }, (0..<2).map { .init(name: "Room \($0)", hz: 300) }])
+        await until("the second look") { library.side.work == nil }
+        var c = library.rows.catalog
+        c.recordings = (0..<2).map { Recording(left: SampleRef(bank: 0, sample: $0), right: SampleRef(bank: 1, sample: $0), pairing: .probablePair, name: "Room \($0)", rate: 44100, frames: 4000) }; c.groups = []
+        library.install(LibraryRows(c, library.library!), library.library!)
+        return c.recordings.map(\.left)
+    }
+    private var leftBanks: [Int] { library.rows.catalog.recordings.map(\.left.bank) }
+    func testQuickCorrectionsAllCount() async throws {
+        _ = try await twoPairs()
+        select([0]); library.swapSides(); select([1]); library.swapSides()
+        await until("both") { leftBanks == [1, 1] }
+        // Twice is back where it was.
+        library.swapSides(); library.swapSides(); library.swapSides(); await until("once more") { leftBanks == [1, 0] }
+        try await Task.sleep(for: .milliseconds(100)); XCTAssertEqual(leftBanks, [1, 0])
+    }
+    func testACorrectionKeepsAListThatCameMeanwhile() async throws {
+        _ = try await twoPairs()
+        // The correction is being worked out when the new list comes.
+        select([0]); library.swapSides(); await Task.yield()
+        var better = library.rows.catalog; better.groups = [RecordingGroup(id: "g", kind: .folder, name: "Rooms", members: [0, 1])]
+        library.install(LibraryRows(better, library.library!), library.library!)
+        await until("the correction") { leftBanks == [1, 0] }; XCTAssertEqual(library.rows.catalog.groups.count, 1)
+    }
+
+    func testCopiesThatAreTheOtherSideAreNotWaste() throws {
+        func s(_ n: String) -> BankSample { BankSample(name: n, id: 0, encoding: .pcm16Little, rate: 44100, frames: 100, loopStart: 0, loopEnd: 0, chunk: 0, audio: 0, audioBytes: 200) }
+        func ref(_ i: Int) -> SampleRef { SampleRef(bank: 0, sample: i) }
+        let l = BankLibrary.holding([BankIndex(url: dir, stamp: FileStamp(size: 0, modified: 0), samples: [s("Pad L"), s("Pad R"), s("Pad L"), s("Hit"), s("Hit"), s("Oh L"), s("Oh R")], missing: [])])
+        var c = Catalog(), a = Recording(left: ref(0), right: ref(1), pairing: .pair, name: "Pad", rate: 44100, frames: 100), b = Recording(left: ref(3), name: "Hit", rate: 44100, frames: 100), o = Recording(left: ref(5), pairing: .otherSideMissing, name: "Oh", rate: 44100, frames: 100)
+        a.copies = [ref(1), ref(2)]; b.copies = [ref(4)]; o.copies = [ref(6)]
+        c.recordings = [a, b, o]
+        let r = LibraryRows(c, l)
+        XCTAssertEqual(r.spare.count, 2); XCTAssertEqual(r.spare.bytes, 400); XCTAssertEqual(r.copyRows, [0, 1]); XCTAssertEqual(r.rowOf[ref(2)], 0); XCTAssertEqual(r.bankCounts, [3])
+    }
+
+    func testSecondaryTextCanBeRead() {
+        func light(_ c: NSColor) -> Double {
+            func f(_ v: CGFloat) -> Double { let v = Double(v); return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            return 0.2126 * f(c.redComponent) + 0.7152 * f(c.greenComponent) + 0.0722 * f(c.blueComponent)
+        }
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            NSAppearance(named: name)!.performAsCurrentDrawingAppearance {
+                let base = NSColor.windowBackgroundColor.usingColorSpace(.sRGB)!, text = NSColor.quiet.usingColorSpace(.sRGB)!
+                for (what, b) in [("list", NSColor.textBackgroundColor), ("stripe", NSColor.alternatingContentBackgroundColors[1]), ("window", .windowBackgroundColor), ("chosen", .unemphasizedSelectedContentBackgroundColor)] {
+                    let raw = b.usingColorSpace(.sRGB)!, under = base.blended(withFraction: raw.alphaComponent, of: raw.withAlphaComponent(1))!
+                    let over = under.blended(withFraction: text.alphaComponent, of: text.withAlphaComponent(1))!, x = [light(over), light(under)].sorted(), ratio = (x[1] + 0.05) / (x[0] + 0.05)
+                    print("CONTRAST \(name.rawValue) \(what): \(String(format: "%.2f", ratio))")
+                    XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name.rawValue) \(what)")
+                }
+            }
+        }
+    }
+}

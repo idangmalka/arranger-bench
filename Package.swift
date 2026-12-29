@@ -8,6 +8,7 @@ let package = Package(
     targets: [
         .target(name: "BenchCore"),
         .executableTarget(name: "ArrangerBench", dependencies: ["BenchCore"]),
+        .testTarget(name: "AppTests", dependencies: ["ArrangerBench", "BenchCore"]),
         .testTarget(name: "BenchCoreTests", dependencies: ["BenchCore"]),
     ]
 )

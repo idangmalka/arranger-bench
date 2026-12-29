@@ -3,27 +3,40 @@ import BenchCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum Workspace: String, CaseIterable { case samples = "Samples", styles = "Styles" }
+enum Workspace: String, CaseIterable { case library = "Library", samples = "Samples", styles = "Styles" }
 
 @MainActor
 final class AppModel: ObservableObject {
-    struct Notice: Identifiable { var id = UUID(); var title: String; var lines: [String]; var reveal: URL? = nil }
     /// Styles found in the opened files, for the person to pick from. `index` is the place inside a Korg bank.
     struct StyleChoice: Identifiable {
-        struct Entry: Identifiable, Hashable { let url: URL; let index: Int?; let name: String; var id: Self { self } }
+        struct Entry: Identifiable, Hashable { let url: URL; let index: Int?; let name: String; var isPad = false; var id: Self { self }
+            /// The Sound banks of the same set, for the names of its sounds.
+            var sounds: [URL] = []
+        }
         let id = UUID(); let entries: [Entry]; let skipped: [String]
+        /// The rest of the set, if it holds sample banks.
+        var set: Found? = nil
+        /// In the order they were found: styles by name, then pads.
+        var files: [URL] { var seen = Set<URL>(); return entries.map(\.url).filter { seen.insert($0).inserted } }
     }
+    /// Something only the person can decide. The first button is the default.
+    struct Question { var title: String, text: String, buttons: [String]; var destructive: Int? = nil }
     enum ExportKind: Identifiable { case samples, style; var id: Self { self } }
     private struct Snapshot {
         var banks: [Multisample], bank: Int, selection: Set<UUID>, style: Style, part: PartID, track: StyleTrack
         var workspace: Workspace, revision: Int, name: String
     }
 
-    @Published var workspace = Workspace.samples { willSet { if newValue != workspace { commitEdits() } } }
+    @Published var workspace = Workspace.samples {
+        willSet { if newValue != workspace { commitEdits(); library.auditioner.stop() } }
+        didSet { if welcoming { endWelcome() } }
+    }
     @Published var banks = [Multisample(name: Multisample.unnamed)]
     // Text still being typed belongs to what is on screen now, so it is applied before anything else is shown.
     @Published var bank = 0 { willSet { if newValue != bank { commitEdits() } } }
-    @Published var selection = Set<UUID>() { willSet { if newValue != selection { commitEdits() } } }
+    @Published var selection = Set<UUID>() { willSet { if newValue != selection { commitEdits(); if workspace == .samples { library.auditioner.stop() } } } }
+    /// Words that hide the samples without them. Empty shows all.
+    @Published var sampleFilter = ""
     @Published var style = Style.template()
     @Published var part = PartID(.variation, 1) { willSet { if newValue != part { commitEdits() } } }
     @Published var track = StyleTrack.drum
@@ -37,10 +50,16 @@ final class AppModel: ObservableObject {
     @Published var chordType = Style.previewChords[0] { didSet { refreshPlayback() } }
     @Published private(set) var keyboard: KeyboardModel
     /// One job at a time. While it runs the window and the editing commands are off, and files to open wait.
-    @Published var busy: String? { didSet { if busy == nil, oldValue != nil { DispatchQueue.main.async { self.becameIdle() } } } }
-    @Published var notice: Notice?
-    @Published var export: ExportKind?
-    @Published var styleChoice: StyleChoice? { didSet { if styleChoice == nil, oldValue != nil { DispatchQueue.main.async { self.becameIdle() } } } }
+    @Published var progress: Progress? { didSet { if progress == nil, oldValue != nil { idleSoon() } } }
+    var busy: Bool { progress != nil }
+    /// What the message bar shows. Use `announce` for news.
+    @Published var notice: Notice? { didSet { if notice?.id != oldValue?.id { showsDetails = false }; if let n = notice, n.id != oldValue?.id { speak(n) } } }
+    @Published var showsDetails = false
+    /// True from the first start until the person begins something.
+    @Published private(set) var welcoming: Bool
+    @Published var midiOn: Bool { didSet { defaults.set(!midiOn, forKey: "midiOff"); if !midiOn { for k in Array(pressed.keys) { midiNote(k, 0) } } } }
+    @Published var export: ExportKind? { didSet { if export == nil, oldValue != nil { idleSoon() } } }
+    @Published var styleChoice: StyleChoice? { didSet { if styleChoice == nil, oldValue != nil { idleSoon() } } }
     /// Counts the styles shown, so the piano roll can go to the first notes of each.
     @Published private(set) var opened = 0
     @Published var devices: [String] = []
@@ -64,16 +83,44 @@ final class AppModel: ObservableObject {
     private var recordingNotes: [Int: (tick: Int, velocity: Int, at: Date, track: StyleTrack, part: PartID)] = [:]
     /// Where each held MIDI key was pressed, so that its release goes to the same place.
     private var pressed: [Int: (workspace: Workspace, track: StyleTrack)] = [:]
+    private(set) var autosaving = false, asking = 0, failedCopies = 0, deviceWarned = false
+    /// `clears` counts how often the safety copy was dropped on purpose.
+    private var clears = 0, saidUnsafe = false
+    private var projectID: UUID?
     private var wantsRefresh = false, lastProgress = 0.0
     private var ticker: Timer?, autosave: Timer?, midi: MIDIInput?
 
     let samplePlayer = SamplePlayer(), stylePlayer = StylePlayer()
+    let library: LibraryModel
+    static let playOnSelectKey = "playOnSelect"
+    /// Test runs keep their settings beside their pictures and make no sound.
+    private let defaults: UserDefaults, isTest: Bool, isSilent: Bool, supportFolder: URL?
+    /// Shows a question and returns the place of the button. Tests put their answers here.
+    var ask: @MainActor (Question) -> Int = { q in
+        let a = NSAlert()
+        a.messageText = q.title; a.informativeText = q.text
+        for (i, b) in q.buttons.enumerated() { a.addButton(withTitle: b).hasDestructiveAction = i == q.destructive }
+        return a.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+    }
 
     init() {
-        let k = UserDefaults.standard.string(forKey: "keyboard").flatMap(KeyboardModel.init) ?? .pa4x
-        keyboard = k; savedKeyboard = k; keptStyle = style
+        let test = Self.testFolder
+        defaults = test.flatMap { UserDefaults(suiteName: "\($0)/settings") } ?? .standard
+        supportFolder = Self.supportFolder(test); isTest = test != nil; isSilent = isTest && ProcessInfo.processInfo.environment["BENCH_PLAY"] == nil
+        library = LibraryModel(auditioner: Auditioner(silent: isSilent), defaults: defaults)
+        let known = defaults.string(forKey: "keyboard").flatMap(KeyboardModel.init), k = known ?? .pa5x
+        keyboard = k; savedKeyboard = k; welcoming = known == nil; midiOn = !defaults.bool(forKey: "midiOff"); keptStyle = style
+        library.cacheFile = supportFolder.map(LibraryModel.cacheFile(in:))
+        library.onOpen = { [weak self] in self?.open($0, toLibrary: true) }
+        library.onAdd = { [weak self] in self?.addFromLibrary($0, $1) }
+        library.onMessage = { [weak self] in self?.announce($0, $1, reveal: $2) }
     }
-    func choose(_ k: KeyboardModel) { keyboard = k; UserDefaults.standard.set(k.rawValue, forKey: "keyboard") }
+    func choose(_ k: KeyboardModel) { keyboard = k; defaults.set(k.rawValue, forKey: "keyboard") }
+    /// Keeps the keyboard on show, so the question is not asked again.
+    func endWelcome() { guard welcoming else { return }; welcoming = false; choose(keyboard) }
+    func showWelcome() { welcoming = true }
+    /// Something is open, so the first screen leads back to it and never calls it empty.
+    var hasWork: Bool { projectURL != nil || hasSamples || style.hasNotes || isDirty || canUndo }
     /// True if there was text to apply, whether or not it made sense.
     @discardableResult func commitEdits() -> Bool { 
         let e = pendingEdit; pendingEdit = nil
@@ -82,13 +129,44 @@ final class AppModel: ObservableObject {
         fieldReset += 1
         return true
     }
+    private func idleSoon() { DispatchQueue.main.async { self.becameIdle() } }
     private func becameIdle() {
         guard isIdle else { return }
         if !whenIdle.isEmpty { whenIdle.removeFirst()(); return becameIdle() }
         if !waitingFiles.isEmpty { let u = waitingFiles; waitingFiles = []; open(u) }
     }
     /// Nothing is running, and nobody is choosing from the list of styles.
-    private var isIdle: Bool { busy == nil && styleChoice == nil }
+    private var isIdle: Bool { !busy && styleChoice == nil && export == nil && !isAsking }
+    var isAsking: Bool { asking > 0 }
+    /// Files that Finder sends while a question or a file panel is up must not change what it is about.
+    private func whileAsking<T>(_ act: () -> T) -> T {
+        asking += 1
+        defer { asking -= 1; idleSoon() }
+        return act()
+    }
+    private func question(_ q: Question) -> Int { whileAsking { ask(q) } }
+
+    /// Runs work on another thread with the window off. After Cancel nothing more happens, and a late result is thrown away.
+    private func run<T>(_ text: String, total: Int? = nil, canStop: Bool = false, _ work: @escaping @Sendable (Job) -> T, then: @escaping @MainActor (T) -> Void) {
+        let job = Job()
+        var ended = false
+        progress = Progress(text: text, done: total.map { _ in 0 }, total: total, cancel: canStop ? { [weak self] in
+            guard !ended else { return }
+            ended = true; job.stop(); self?.progress = nil
+        } : nil)
+        Task {
+            while !ended {
+                try? await Task.sleep(for: .seconds(0.1))
+                if !ended, total != nil, progress?.done != job.done { progress?.done = job.done }
+            }
+        }
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { work(job) }.value
+            guard !ended else { return }
+            ended = true; progress = nil
+            then(r)
+        }
+    }
     func afterWork(_ act: @escaping () -> Void) { if isIdle { act() } else { whenIdle.append(act) } }
 
     /// Starts everything that touches the system, once the window is up.
@@ -98,15 +176,21 @@ final class AppModel: ObservableObject {
         midi?.start()
         autosave = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.autosaveNow() } }
         offerRecovery()
+        checkSafety()
     }
+    /// Says at once if this copy of the app has no folder for its safety copies.
+    func checkSafety() { if hasNoSafetyFolder { warnAboutSafety() } }
+    private var hasNoSafetyFolder: Bool { recovery.map { !FileManager.default.fileExists(atPath: $0.url.deletingLastPathComponent().path) } ?? true }
 
     var current: Multisample { banks.indices.contains(bank) ? banks[bank] : Multisample(name: "") }
     var cv: ChordVariation? { style.parts[part] }
     var selectedZones: [Zone] { current.zones.filter { selection.contains($0.id) } }
-    /// Process commands act on the selection, or on everything when nothing is selected.
-    var targetIDs: Set<UUID> { let s = Set(selectedZones.map(\.id)); return s.isEmpty ? Set(current.zones.map(\.id)) : s }
+    /// Process commands act on the selection, or on every sample the name filter shows when nothing is selected.
+    var targetIDs: Set<UUID> { let s = Set(selectedZones.map(\.id)); return s.isEmpty ? Set(SampleTable.rows(current.zones, find: sampleFilter, order: []).map(\.id)) : s }
     var scope: String {
         let n = targetIDs.count
+        if n == 0 { return "no samples" }
+        if selectedZones.isEmpty, n < current.zones.count { return "the \(n) shown" }
         return n == current.zones.count ? (n == 1 ? "1 sample" : "all \(n) samples") : "\(n) selected"
     }
     var hasSamples: Bool { banks.contains { !$0.zones.isEmpty } }
@@ -124,18 +208,48 @@ final class AppModel: ObservableObject {
         lastMerge = (merge ?? "", now)
         redoStack = []
         lastRevision += 1; revision = lastRevision
-        while undoStack.count > 200 || (undoStack.count > 1 && undoBytes > 1_500_000_000) { undoStack.removeFirst() }
+        while undoStack.count > 200 { undoStack.removeFirst() }
+        // Adding up every snapshot takes long with thousands of samples, and only new audio can make the total grow.
+        if Self.audioDiffers(before.banks, banks) { trimHistory() }
     }
-    /// Audio held only by undo. Snapshots share unchanged samples, so each buffer counts once.
-    private var undoBytes: Int {
-        func buffers(_ b: [Multisample]) -> [UnsafeRawPointer: Int] {
-            var d: [UnsafeRawPointer: Int] = [:]
-            for m in b { for z in m.zones { for c in z.channels { c.withUnsafeBytes { p in if let a = p.baseAddress { d[a] = p.count } } } } }
-            return d
+    /// Audio kept only for undo and redo.
+    var historyLimit = 1_500_000_000
+    /// Forgets the steps furthest from now. The next step either way always stays.
+    private func trimHistory() {
+        // Counted once and then subtracted, because hundreds of steps can go before the last user of a buffer does.
+        let live = Self.buffers(banks)
+        var users: [UnsafeRawPointer: Int] = [:], total = 0
+        for s in undoStack + redoStack { for (p, n) in Self.buffers(s.banks) where live[p] == nil { if users[p] == nil { total += n }; users[p, default: 0] += 1 } }
+        var undos = 0, redos = 0
+        func forget(_ s: Snapshot) { for (p, n) in Self.buffers(s.banks) { if let k = users[p] { users[p] = k - 1; if k == 1 { total -= n } } } }
+        while total > historyLimit {
+            let u = undoStack.count - undos, r = redoStack.count - redos
+            if u > 1, u >= r { forget(undoStack[undos]); undos += 1 } else if r > 1 { forget(redoStack[redos]); redos += 1 } else { break }
         }
-        let live = Set(buffers(banks).keys)
+        if undos > 0 { undoStack.removeFirst(undos) }
+        if redos > 0 { redoStack.removeFirst(redos) }
+    }
+    private static func audioDiffers(_ a: [Multisample], _ b: [Multisample]) -> Bool {
+        func start(_ c: [Float]) -> UnsafePointer<Float>? { c.withUnsafeBufferPointer(\.baseAddress) }
+        guard a.count == b.count else { return true }
+        return zip(a, b).contains { m, n in
+            m.zones.count != n.zones.count || zip(m.zones, n.zones).contains { y, z in
+                y.channels.count != z.channels.count || zip(y.channels, z.channels).contains { $0.count != $1.count || start($0) != start($1) }
+            }
+        }
+    }
+    /// Bytes of each audio buffer, once, however many samples share it.
+    private static func buffers(_ b: [Multisample]) -> [UnsafeRawPointer: Int] {
+        var d: [UnsafeRawPointer: Int] = [:]
+        for m in b { for z in m.zones { for c in z.channels { c.withUnsafeBytes { p in if let a = p.baseAddress { d[a] = p.count } } } } }
+        return d
+    }
+    /// Audio open now.
+    var openBytes: Int { Self.buffers(banks).values.reduce(0, +) }
+    var historyBytes: Int {
+        let live = Set(Self.buffers(banks).keys)
         var old: [UnsafeRawPointer: Int] = [:]
-        for s in undoStack { old.merge(buffers(s.banks)) { a, _ in a } }
+        for s in undoStack + redoStack { old.merge(Self.buffers(s.banks)) { a, _ in a } }
         return old.filter { !live.contains($0.key) }.values.reduce(0, +)
     }
 
@@ -178,18 +292,20 @@ final class AppModel: ObservableObject {
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     func undo() {
-        guard busy == nil else { return }
+        guard !busy else { return }
         let before = revision
         // Text that means nothing changed nothing, so there is only the field to put right.
         if commitEdits(), revision == before { return }
         if let s = undoStack.popLast() { redoStack.append(snapshot(s.name)); restore(s) }
     }
-    func redo() { guard busy == nil else { return }; commitEdits(); if let s = redoStack.popLast() { undoStack.append(snapshot(s.name)); restore(s) } }
+    func redo() { guard !busy else { return }; commitEdits(); if let s = redoStack.popLast() { undoStack.append(snapshot(s.name)); restore(s) } }
     private func restore(_ s: Snapshot) {
+        let audioChanges = Self.audioDiffers(s.banks, banks)
         // Show the workspace that changes, so nothing is undone out of sight.
         if s.banks != banks { workspace = .samples } else if s.style != style { workspace = .styles }
         banks = s.banks; bank = s.bank; selection = s.selection; style = s.style; part = s.part; track = s.track; revision = s.revision
         lastMerge = ("", .distantPast); fieldReset += 1
+        if audioChanges { trimHistory() }
         refreshPlayback()
     }
 
@@ -203,319 +319,434 @@ final class AppModel: ObservableObject {
         if recording { stop() }
         commitEdits()
         guard isDirty else { return then(true) }
-        let a = NSAlert()
-        a.messageText = "Save the changes to “\(projectURL?.deletingPathExtension().lastPathComponent ?? "this project")”?"
-        a.informativeText = "Your changes will be lost if you don't save them."
-        a.addButton(withTitle: "Save")
-        a.addButton(withTitle: "Cancel")
-        a.addButton(withTitle: "Don't Save").hasDestructiveAction = true
-        switch a.runModal() {
-        case .alertFirstButtonReturn: save(then: then)
-        case .alertThirdButtonReturn: then(true)
+        switch question(.init(title: "Save the changes to “\(projectURL?.deletingPathExtension().lastPathComponent ?? "this project")”?",
+                              text: "Your changes will be lost if you don't save them.", buttons: ["Save", "Cancel", "Don't Save"], destructive: 2)) {
+        case 0: save(then: then)
+        case 2: then(true)
         default: then(false)
         }
     }
     func newProject() {
-        guard busy == nil else { return }
+        guard !busy else { return }
         whenSafe { [self] ok in
             guard ok else { return }
             replaceAll(Project(banks: [Multisample(name: Multisample.unnamed)], style: .template(), model: keyboard), url: nil)
         }
     }
     private func replaceAll(_ p: Project, url: URL?, keepRecovery: Bool = false) {
-        stop()
-        banks = p.banks; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url
+        stop(); endWelcome()
+        banks = p.banks; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url; projectID = nil
         keptStyle = keepRecovery ? nil : p.style; opened += 1
         selection = Set(banks[0].zones.prefix(1).map(\.id))
         let parts = p.style.exportedParts
         part = parts.first ?? PartID(.variation, 1); track = firstTrack; muted = []; solo = nil
-        undoStack = []; redoStack = []
+        // A warning nobody has read yet outlives the project, such as the one that no safety copies can be kept.
+        undoStack = []; redoStack = []; keepOnlyWarnings()
         lastRevision += 1; revision = lastRevision; savedRevision = revision
         if !keepRecovery { removeRecovery() }
     }
-    func save(as new: Bool = false, then: @escaping (Bool) -> Void = { _ in }) {
-        guard busy == nil else { return then(false) }
+    func save(as new: Bool = false, replacing: Bool = false, then: @escaping (Bool) -> Void = { _ in }) {
+        guard !busy else { return then(false) }
         commitEdits()
         var target = projectURL
         if new || target == nil {
-            let p = NSSavePanel()
-            p.nameFieldStringValue = (projectURL?.deletingPathExtension().lastPathComponent ?? "My Project") + "." + Project.fileExtension
-            p.allowedContentTypes = [UTType(filenameExtension: Project.fileExtension, conformingTo: .package) ?? .package]
-            guard p.runModal() == .OK, let u = p.url else { return then(false) }
+            guard let u = whileAsking(pickSaveURL) else { return then(false) }
             target = u
         }
-        let url = target!, content = project, at = revision
-        busy = "Saving…"
-        Task {
-            let failure = await Task.detached { () -> Error? in do { try content.save(to: url); return nil } catch { return error } }.value
-            busy = nil
-            if let failure { fail("The project could not be saved", failure); return then(false) }
-            projectURL = url; savedRevision = at; savedKeyboard = content.model; keptStyle = content.style
-            NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        let url = target!, content = project, at = revision, known = projectID, isOurs = url == projectURL && !replacing
+        run("Saving…") { _ in
+            // Opening always gives an id, also for a project from a version that wrote none.
+            Result { try content.save(to: url, expecting: !isOurs ? .any : known.map { .known($0) } ?? .unmarked) }
+        } then: { [self] outcome in
+            let id: UUID
+            switch outcome {
+            case .success(let x): id = x
+            case .failure(is Project.ChangedOnDisk): return askAboutChange(url, then)
+            case .failure(let e):
+                // Unsaved work is at stake, so this one does interrupt.
+                let q = Question(title: "The project could not be saved", text: "\(e.localizedDescription) Your work is still open. Save it somewhere else to keep it.", buttons: ["Save As…", "Cancel"])
+                return question(q) == 0 ? save(as: true, then: then) : then(false)
+            }
+            projectID = id; projectURL = url; savedRevision = at; savedKeyboard = content.model; keptStyle = content.style
+            remember(url)
             if !isDirty { removeRecovery() }
             then(true)
         }
     }
-    private func openProject(_ url: URL, others: [URL] = []) {
+    /// Asks where to save. Tests put their answer here.
+    lazy var pickSaveURL: @MainActor () -> URL? = { [unowned self] in
+        let p = NSSavePanel()
+        p.nameFieldStringValue = (projectURL?.deletingPathExtension().lastPathComponent ?? "My Project") + "." + Project.fileExtension
+        p.allowedContentTypes = [UTType(filenameExtension: Project.fileExtension, conformingTo: .package) ?? .package]
+        return p.runModal() == .OK ? p.url : nil
+    }
+    private func remember(_ url: URL) { if !isTest { NSDocumentController.shared.noteNewRecentDocumentURL(url) } }
+    private func askAboutChange(_ url: URL, _ then: @escaping (Bool) -> Void) {
+        switch question(.init(title: "“\(url.deletingPathExtension().lastPathComponent)” was changed by another copy of the app",
+                              text: "Saving here would replace those changes with yours.", buttons: ["Save As…", "Cancel", "Replace"], destructive: 2)) {
+        case 0: save(as: true, then: then)
+        case 2: save(replacing: true, then: then)
+        default: then(false)
+        }
+    }
+    /// `others` are files that came with the project, and `left` counts more projects that did.
+    private func openProject(_ url: URL, others: [URL] = [], left: Int = 0) {
         whenSafe { [self] ok in
             guard ok else { return }
-            busy = "Opening…"
-            Task {
-                let r = await Task.detached { Result { try Project.open(url) } }.value
-                busy = nil
+            run("Opening “\(url.deletingPathExtension().lastPathComponent)”…", canStop: true) { _ in Result { try Project.open(url) } } then: { [self] r in
                 switch r {
                 case .success(let x):
-                    replaceAll(x.project, url: url)
+                    // With audio missing, a save in place would delete for good what may only have failed to read.
+                    let whole = x.warnings.isEmpty
+                    replaceAll(x.project, url: whole ? url : nil); projectID = whole ? x.id : nil
                     if !hasSamples, !style.exportedParts.isEmpty { workspace = .styles }
-                    NSDocumentController.shared.noteNewRecentDocumentURL(url)
-                    if !x.warnings.isEmpty { notice = Notice(title: "Project opened, with problems", lines: x.warnings) }
-                    if !others.isEmpty { open(others) }
+                    remember(url)
+                    if !whole { announce("Project opened, with problems", x.warnings + ["It was opened as an untitled copy, so the original file stays as it is."]) }
                 case .failure(let e): fail("The project can't be opened", e)
                 }
+                if left > 0 { announce("Only one project was opened", ["\(left) more \(left == 1 ? "was" : "were") left out, because one project can be open at a time."]) }
+                if !others.isEmpty { open(others) }
             }
         }
     }
 
-    private var recoveryURL: URL? {
+    /// Set only for test runs, which must never see or replace the settings and the recovery copy of someone's real work.
+    /// Unit tests always get a folder of their own, in a release build and without BENCH_SNAPSHOT too.
+    private static var testFolder: String? {
+        let isUnitTest = NSClassFromString("XCTestCase") != nil
+        var asked: String?
         #if DEBUG
-        // A test run must never see or replace the recovery copy of someone's real work.
-        if let dir = ProcessInfo.processInfo.environment["BENCH_SNAPSHOT"] { return URL(fileURLWithPath: dir).appendingPathComponent("Recovery.abench") }
+        asked = ProcessInfo.processInfo.environment["BENCH_SNAPSHOT"]
+        #else
+        if isUnitTest { asked = ProcessInfo.processInfo.environment["BENCH_SNAPSHOT"] }
         #endif
-        return try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("Arranger Bench", isDirectory: true).appendingPathComponent("Recovery.abench")
+        return asked ?? (isUnitTest ? FileManager.default.temporaryDirectory.appendingPathComponent("arranger-bench-tests-\(getpid())").path : nil)
     }
-    private func autosaveNow() {
-        guard isDirty, autosaved != (revision, keyboard), busy == nil, let url = recoveryURL else { return }
-        let content = project, at = revision
-        Task {
-            let ok = await Task.detached(priority: .utility) { () -> Bool in
-                do {
-                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try content.save(to: url)
-                    return true
-                } catch { return false }
-            }.value
-            // A failed copy is tried again on the next tick. One that finished after a real save is no longer needed.
-            if ok { autosaved = (at, content.model) }
-            if ok, !isDirty { removeRecovery() }
+    private static func supportFolder(_ test: String?) -> URL? {
+        if let test { return URL(fileURLWithPath: test) }
+        return try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("Arranger Bench", isDirectory: true)
+    }
+    private(set) lazy var recovery: RecoveryStore? = supportFolder.map { RecoveryStore(base: $0) }
+    func autosaveNow() {
+        guard isDirty, autosaved != (revision, keyboard), !autosaving, !busy else { return }
+        // Said again once there is work to lose, because the first warning came before there was any.
+        guard let recovery else { if !saidUnsafe { saidUnsafe = true; warnAboutSafety() }; return }
+        let at = revision, model = keyboard, cleared = clears
+        autosaving = true
+        recovery.write(project) { ok in
+            // A failed copy is tried again on the next tick. A copy dropped because the work was saved has not failed.
+            Task { @MainActor in
+                self.autosaving = false
+                if ok { self.autosaved = (at, model); self.failedCopies = 0; self.saidUnsafe = false } else if self.clears == cleared {
+                    self.failedCopies += 1
+                    if !self.saidUnsafe, self.failedCopies > 1 || self.hasNoSafetyFolder { self.saidUnsafe = true; self.warnAboutSafety() }
+                }
+            }
         }
     }
-    private func removeRecovery() { autosaved = (-1, nil); if let u = recoveryURL { try? FileManager.default.removeItem(at: u) } }
-    private func offerRecovery() {
-        guard let u = recoveryURL, FileManager.default.fileExists(atPath: u.path) else { return }
-        let a = NSAlert()
-        a.messageText = "Restore unsaved work?"
-        a.informativeText = "Arranger Bench closed before your last changes were saved."
-        a.addButton(withTitle: "Restore")
-        a.addButton(withTitle: "Discard").hasDestructiveAction = true
-        guard a.runModal() == .alertFirstButtonReturn else { return removeRecovery() }
+    private func warnAboutSafety() {
+        announce("Safety copies can't be kept", ["If the app closes unexpectedly, unsaved work will be lost, so save often. The disk may be full, or the app's folder in Application Support may be locked."] + (recovery?.failure.map { [$0.localizedDescription] } ?? []))
+    }
+    private func removeRecovery() { autosaved = (-1, nil); clears += 1; recovery?.clear() }
+    func offerRecovery() {
+        guard let recovery else { return }
+        // Older versions share one file and hold no lock, so it is only safe to take when none is running.
+        let id = Bundle.main.bundleIdentifier
+        if id == nil || NSRunningApplication.runningApplications(withBundleIdentifier: id!).allSatisfy({ $0 == .current }) { recovery.importLegacy() }
+        // Files sent by Finder wait until the last question is answered.
+        whileAsking {
+            for o in recovery.orphans() {
+                switch question(.init(title: "Restore unsaved work?", text: "Arranger Bench closed before your changes of \(o.date.formatted(date: .abbreviated, time: .shortened)) were saved.",
+                                      buttons: ["Restore", "Ask Again Later", "Move to Trash"], destructive: 2)) {
+                case 0: return restore(o, recovery)
+                case 2: recovery.discard(o)
+                default: continue
+                }
+            }
+        }
+    }
+    func restore(_ o: RecoveryStore.Orphan, _ recovery: RecoveryStore) {
         do {
-            let r = try Project.open(u)
+            let r = try Project.open(o.url)
             replaceAll(r.project, url: nil, keepRecovery: true)
             savedRevision = -1
             if !hasSamples { workspace = .styles }
-            if !r.warnings.isEmpty { notice = Notice(title: "Restored, with problems", lines: r.warnings) }
-        } catch { fail("The recovered work can't be opened", error) }
+            if r.warnings.isEmpty { clears += 1; return recovery.adopt(o) }
+            // What could be read is open and gets a safety copy of its own. The damaged original is kept, but not offered at every start.
+            let kept = try? recovery.setAside(o)
+            autosaveNow()
+            announce("Restored, with problems", r.warnings + [kept.map { "The original was kept as “\($0.lastPathComponent)”." } ?? "The original could not be moved, so it will be offered again."], reveal: kept, warning: true)
+        } catch {
+            let kept = try? recovery.setAside(o)
+            announce("The recovered work can't be opened", [error.localizedDescription] + (kept.map { ["It was kept as “\($0.lastPathComponent)”."] } ?? []), reveal: kept, warning: true)
+        }
+    }
+    /// An export takes a while and is easily forgotten. False if it is to go on.
+    func mayEndExport() -> Bool {
+        guard library.work?.kind == .exporting else { return true }
+        guard question(.init(title: "Stop the export and quit?", text: "Recordings are still being written. Those already written are complete.", buttons: ["Stop and Quit", "Cancel"])) == 0 else { return false }
+        library.stopWork()
+        // The file being written is finished or taken away, so that no half one is left.
+        let end = Date() + 5
+        while library.work?.kind == .exporting, Date() < end { RunLoop.main.run(until: Date() + 0.05) }
+        return true
     }
     /// The app is really going away, with the person's consent.
-    func finish() { samplePlayer.cleanUp(); removeRecovery() }
+    func finish() { library.close(); samplePlayer.cleanUp(); recovery?.end() }
 
     // MARK: Opening
 
-    static let audioTypes = ["wav", "wave", "aif", "aiff", "aifc", "caf", "flac", "mp3", "m4a"]
-    static let bankTypes = ["ksc", "kmp", "ksf", "sf2", "pcm"]
-    static let styleTypes = ["mid", "midi", "kar", "sty", "prs", "sst", "bcs", "pcs", "fps"]
+    nonisolated static let audioTypes = ["wav", "wave", "aif", "aiff", "aifc", "caf", "flac", "mp3", "m4a"]
+    nonisolated static let bankTypes = ["ksc", "kmp", "ksf", "sf2", "pcm", "pcg"]
+    nonisolated static let styleTypes = ["mid", "midi", "kar", "sty", "stg", "prs", "sst", "bcs", "pcs", "fps", "pad", "pdc"]
 
     func openPanel() {
-        guard busy == nil else { return }
+        guard !busy else { return }
         let p = NSOpenPanel()
         p.allowsMultipleSelection = true
         p.canChooseDirectories = true
         p.allowedContentTypes = (Self.audioTypes + Self.bankTypes + Self.styleTypes + [Project.fileExtension]).compactMap { UTType(filenameExtension: $0) } + [.folder]
-        p.message = "Choose a project, samples or a folder of samples, Korg or SoundFont files, or a style."
-        if p.runModal() == .OK { open(p.urls) }
+        p.message = "Choose a project, samples, a style, or a folder: a whole SET or KST folder, its PCM folder, or your own recordings."
+        if whileAsking({ p.runModal() }) == .OK { open(p.urls) }
     }
 
-    func open(_ urls: [URL]) {
+    /// What was found in the opened files, sorted by who reads it.
+    struct Found: Sendable {
+        /// Files of a Korg set. Its sample banks go to the Library.
+        var korg = KorgFolder(), title = ""
+        /// For the Samples workspace.
+        var audio: [URL] = [], banks: [URL] = []
+        var styles: [URL] = [], skipped: [String] = []
+        /// The folder of the recordings, which is usually named after the instrument.
+        var folder: String?
+        var bankCount: String { "\(korg.banks.count) sample bank\(korg.banks.count == 1 ? "" : "s")" }
+    }
+
+    /// `toLibrary` when the Library asked: then its banks go first, and styles beside them are offered.
+    func open(_ urls: [URL], toLibrary: Bool = false) {
+        guard !urls.isEmpty else { return }
         guard isIdle else { waitingFiles += urls; return }
         commitEdits()
-        var files: [URL] = [], tooMany = 0, setBanks = 0, folder: String?
-        for u in urls {
-            if u.pathExtension.lowercased() == Project.fileExtension {
-                return openProject(u, others: urls.filter { $0.pathExtension.lowercased() != Project.fileExtension })
-            }
-            var isFolder: ObjCBool = false
-            FileManager.default.fileExists(atPath: u.path, isDirectory: &isFolder)
-            guard isFolder.boolValue else { files.append(u); continue }
-            // A folder is usually named after the instrument recorded in it.
-            if urls.count == 1 { folder = u.lastPathComponent }
-            let inside = FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsPackageDescendants])
-            var found = (inside?.compactMap { $0 as? URL } ?? []).filter { (Self.audioTypes + Self.bankTypes + Self.styleTypes).contains($0.pathExtension.lowercased()) }
-            // The samples of a Korg bank are read through its KMP or KSC, not one by one.
-            // The sample banks of a whole set can take gigabytes, so they do not open just because a style was wanted.
-            if found.contains(where: { Self.styleTypes.contains($0.pathExtension.lowercased()) }) {
-                let banks = found.filter { $0.pathExtension.lowercased() == "pcm" }
-                found.removeAll { $0.pathExtension.lowercased() == "pcm" }
-                if !banks.isEmpty { setBanks += banks.count }
-            }
-            let used = Korg.referenced(by: found.filter { ["ksc", "kmp"].contains($0.pathExtension.lowercased()) })
-            found.removeAll { used.contains($0.standardizedFileURL.path.lowercased()) }
-            if found.count > 2000 { tooMany += found.count - 2000 }
-            files += found.prefix(2000)
+        let projects = urls.filter { $0.pathExtension.lowercased() == Project.fileExtension }
+        if let p = projects.first { return openProject(p, others: urls.filter { !projects.contains($0) }, left: Set(projects).count - 1) }
+        run(urls.count == 1 ? "Looking in “\(urls[0].lastPathComponent)”…" : "Looking through \(urls.count) files…", canStop: true) { _ in Self.look(in: urls) } then: { self.route($0, toLibrary: toLibrary) }
+    }
+
+    nonisolated static func look(in urls: [URL]) -> Found {
+        let fm = FileManager.default, types = audioTypes + bankTypes + styleTypes
+        func isFolder(_ u: URL) -> Bool { var d: ObjCBool = false; return fm.fileExists(atPath: u.path, isDirectory: &d) && d.boolValue }
+        func type(_ u: URL) -> String { u.pathExtension.lowercased() }
+        func inOrder(_ l: [URL]) -> [URL] { l.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending } }
+        /// A PCM folder is named after the set it belongs to.
+        func name(_ folder: URL) -> String {
+            let f = folder.lastPathComponent.uppercased() == "PCM" && folder.pathComponents.count > 2 ? folder.deletingLastPathComponent() : folder
+            return ["set", "kst"].contains(type(f)) ? f.deletingPathExtension().lastPathComponent : f.lastPathComponent
         }
-        func pick(_ t: [String]) -> [URL] {
-            files.filter { t.contains($0.pathExtension.lowercased()) }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        var out = Found()
+        let gone = urls.filter { !fm.fileExists(atPath: $0.path) }, direct = Set(urls.map(\.standardizedFileURL))
+        out.skipped = gone.map { "“\($0.lastPathComponent)” can't be found. If it is on another drive, connect it first." }
+        out.korg = KorgFolder.scan(urls.filter { !gone.contains($0) })
+        out.korg.banks = inOrder(out.korg.banks)
+        if let u = out.korg.banks.first {
+            let home = u.deletingLastPathComponent()
+            out.title = urls.count > 1 || isFolder(urls[0]) ? name(urls.count == 1 ? urls[0] : home) : u.deletingPathExtension().lastPathComponent
+            // The PCM folder alone was chosen, but the key map is in the folder beside it.
+            let map = home.deletingLastPathComponent().appendingPathComponent("MULTISMP/RAM.KMP")
+            if out.korg.keyMap == nil, home.lastPathComponent.uppercased() == "PCM", KorgFolder.kind(of: map) == .keyMap { out.korg.keyMap = map }
         }
-        let audio = pick(Self.audioTypes + ["ksf"]), sets = pick(["ksc", "kmp", "sf2", "pcm"]), styles = pick(Self.styleTypes)
-        var skipped = files.filter { !(audio + sets + styles).contains($0) }.map { "“\($0.lastPathComponent)” is not a supported format." }
-        if tooMany > 0 { skipped.append("\(tooMany) more files were left out. At most 2,000 can be opened at once.") }
-        if setBanks > 0 { skipped.append("This set also holds \(setBanks) sample bank\(setBanks == 1 ? "" : "s"). To open one, choose a .PCM file from its PCM folder.") }
-        if audio.isEmpty, sets.isEmpty, styles.isEmpty {
-            notice = Notice(title: "Nothing to open", lines: skipped.isEmpty ? ["The folder holds no supported files."] : skipped)
+        // The samples of a Korg multisample are read through its KMP or KSC, not one by one.
+        let used = Korg.referenced(by: out.korg.other.filter { ["ksc", "kmp"].contains(type($0)) && !direct.contains($0.standardizedFileURL) })
+        var rest: [URL] = []
+        for u in out.korg.other {
+            let given = direct.contains(u.standardizedFileURL), t = type(u)
+            if types.contains(t), t != "pcg", t != "pcm" { if given || !used.contains(u.standardizedFileURL.path.lowercased()) { rest.append(u) } } else if given { out.skipped.append("“\(u.lastPathComponent)” is not a supported format.") } else if t == "pcm" { out.skipped.append("“\(u.lastPathComponent)” is not a Korg sample bank.") }
+        }
+        rest = inOrder(rest)
+        if rest.count > 2000 { out.skipped.append("\((rest.count - 2000).formatted()) more files were left out. At most 2,000 can be opened at once."); rest = Array(rest.prefix(2000)) }
+        out.styles = inOrder(out.korg.styles) + rest.filter { styleTypes.contains(type($0)) && !out.korg.pads.contains($0) } + inOrder(out.korg.pads)
+        out.audio = rest.filter { (audioTypes + ["ksf"]).contains(type($0)) }
+        out.banks = rest.filter { ["ksc", "kmp", "sf2"].contains(type($0)) }
+        if urls.count == 1, isFolder(urls[0]) {
+            let homes = Set(out.audio.map { $0.deletingLastPathComponent().lastPathComponent })
+            out.folder = homes.count == 1 ? homes.first : urls[0].lastPathComponent
+        }
+        for u in out.korg.ignored where direct.contains(u.standardizedFileURL) { out.skipped.append(type(u) == "pdc" ? "“\(u.lastPathComponent)” is a Pa5X pad, which this app cannot read yet." : "“\(u.lastPathComponent)” holds settings of the keyboard, which are of no use here.") }
+        for u in out.korg.sounds where direct.contains(u.standardizedFileURL) { out.skipped.append("“\(u.lastPathComponent)” holds Sounds. They only name what a style plays, so open the whole set folder instead.") }
+        if out.korg.keyMap != nil, out.korg.banks.isEmpty, out.styles.isEmpty { out.skipped.append("“\(out.korg.keyMap!.lastPathComponent)” says which keys play which recordings, and the recordings are in other files. Open the whole set folder.") }
+        return out
+    }
+    func route(_ f: Found, toLibrary: Bool = false) {
+        let hasSamples = !f.audio.isEmpty || !f.banks.isEmpty
+        if f.korg.banks.isEmpty, f.styles.isEmpty, !hasSamples {
+            return announce("Nothing to open", f.skipped.isEmpty ? ["The folder holds no files that this app can read."] : f.skipped, warning: true)
+        }
+        if !f.styles.isEmpty, toLibrary, !f.korg.banks.isEmpty {
+            showInLibrary(f)
+            announce("This set also holds styles", f.skipped, warning: !f.skipped.isEmpty, action: .init(title: "Choose a Style…") { [weak self] in self?.findStyles(f) })
             return
         }
-        if !styles.isEmpty {
-            findStyles(styles, skipped)
-            if !audio.isEmpty || !sets.isEmpty { afterWork { [folder] in self.openSamples(audio, sets, [], folder: folder, besideStyles: true) } }
-        } else { openSamples(audio, sets, skipped, folder: folder) }
+        if !f.styles.isEmpty {
+            // A set's sample banks can take gigabytes, so they are offered, and do not open just because a style was wanted.
+            return findStyles(f)
+        }
+        if !f.korg.banks.isEmpty { showInLibrary(f) }
+        if hasSamples { openSamples(f, f.skipped, beside: !f.korg.banks.isEmpty) } else if !f.skipped.isEmpty { announce("Opened \(f.bankCount) in the Library", f.skipped, warning: true) }
+    }
+    /// Reading goes on in the background, so the window stays free.
+    func showInLibrary(_ f: Found) { workspace = .library; library.open(f.korg, title: f.title) }
+    private func libraryOffer(_ f: Found?) -> Notice.Action? {
+        guard let f, !f.korg.banks.isEmpty else { return nil }
+        return .init(title: "Show in Library") { [weak self] in self?.showInLibrary(f) }
     }
 
     var firstTrack: StyleTrack { StyleTrack.allCases.first { !(cv?.tracks[$0.rawValue].notes.isEmpty ?? true) } ?? .drum }
 
-    private func findStyles(_ urls: [URL], _ skipped: [String]) {
-        busy = "Reading styles…"
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { () -> (entries: [StyleChoice.Entry], problems: [String]) in
-                var entries: [StyleChoice.Entry] = [], problems: [String] = []
-                for u in urls {
-                    do {
-                        let data = try Data(contentsOf: u)
-                        if data.prefix(4) == Data("MThd".utf8) {
-                            entries.append(.init(url: u, index: nil, name: u.deletingPathExtension().lastPathComponent))
-                        } else { entries += try KorgSet.styleNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element) } }
-                    } catch { problems.append("\(u.lastPathComponent): \(error.localizedDescription)") }
-                }
-                return (entries, problems)
-            }.value
-            busy = nil
-            let skipped = skipped + r.problems
-            if r.entries.count > 1 { styleChoice = StyleChoice(entries: r.entries, skipped: skipped) } else if let e = r.entries.first { openStyle(e, skipped) } else {
-                notice = Notice(title: "No style could be opened", lines: skipped)
+    private func findStyles(_ f: Found) {
+        let pads = Set(f.korg.pads)
+        run("Reading styles…", total: f.styles.count, canStop: true) { job in
+            var entries: [StyleChoice.Entry] = [], problems: [String] = []
+            for u in f.styles where !job.isStopped {
+                do {
+                    let data = try Data(contentsOf: u), name = u.deletingPathExtension().lastPathComponent
+                    if data.prefix(4) == Data("MThd".utf8) || KorgTree.isTree(data) {
+                        entries.append(.init(url: u, index: nil, name: name, isPad: pads.contains(u)))
+                    } else if pads.contains(u) || u.pathExtension.lowercased() == "pad" {
+                        entries += try KorgSet.padNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element, isPad: true) }
+                    } else { entries += try KorgSet.styleNames(data).enumerated().map { .init(url: u, index: $0.offset, name: $0.element) } }
+                } catch { problems.append("\(u.lastPathComponent): \(error.localizedDescription)") }
+                job.step()
             }
+            for i in entries.indices { entries[i].sounds = f.korg.sounds }
+            return (entries, problems)
+        } then: { [self] (r: (entries: [StyleChoice.Entry], problems: [String])) in
+            let skipped = f.skipped + r.problems, set = f.korg.banks.isEmpty ? nil : f
+            if r.entries.count > 1 { styleChoice = StyleChoice(entries: r.entries, skipped: skipped, set: set) } else if let e = r.entries.first { openStyle(e, skipped, set: set) } else {
+                announce("No style could be opened", skipped, warning: true, action: libraryOffer(set))
+            }
+            if !f.audio.isEmpty || !f.banks.isEmpty { afterWork { self.openSamples(f, [], beside: true) } }
         }
     }
     /// A project holds one style, so an edited one is offered for saving before another takes its place.
-    func openStyle(_ e: StyleChoice.Entry, _ skipped: [String] = []) {
+    func openStyle(_ e: StyleChoice.Entry, _ skipped: [String] = [], set: Found? = nil) {
         commitEdits()
-        if style != keptStyle, !style.exportedParts.isEmpty { whenSafe { ok in if ok { self.readStyle(e, skipped) } } } else { readStyle(e, skipped) }
+        if style != keptStyle, style.hasNotes { whenSafe { ok in if ok { self.readStyle(e, skipped, set) } } } else { readStyle(e, skipped, set) }
     }
-    private func readStyle(_ e: StyleChoice.Entry, _ skipped: [String]) {
-        busy = "Opening “\(e.name)”…"
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { () -> Result<(style: Style, notes: [String]), Error> in
-                Result {
-                    let data = try Data(contentsOf: e.url)
-                    guard let i = e.index else { let m = try Style.read(data, name: e.name); return (m.style, m.notes) }
-                    let all = try KorgSet.readStyles(data)
-                    guard all.indices.contains(i), !all[i].style.parts.isEmpty else {
-                        throw FormatError(all.indices.contains(i) ? all[i].notes.first ?? "The style is damaged." : "The file changed on disk.")
-                    }
-                    return all[i]
+    private func readStyle(_ e: StyleChoice.Entry, _ skipped: [String], _ set: Found?) {
+        run("Opening “\(e.name)”…", canStop: true) { _ -> Result<(style: Style, notes: [String]), Error> in
+            func read() throws -> (style: Style, notes: [String]) {
+                let data = try Data(contentsOf: e.url)
+                guard let i = e.index else {
+                    if KorgTree.isTree(data) { return try KorgTree(data).style() }
+                    let m = try Style.read(data, name: e.name)
+                    return (m.style, m.notes)
                 }
-            }.value
-            busy = nil
+                let all = try e.isPad ? KorgSet.readPads(data) : KorgSet.readStyles(data)
+                guard all.indices.contains(i), !all[i].style.parts.isEmpty else {
+                    throw FormatError(all.indices.contains(i) ? all[i].notes.first ?? "The style is damaged." : "The file changed on disk.")
+                }
+                return all[i]
+            }
+            return Result {
+                var x = try read()
+                if !e.sounds.isEmpty { x.style.nameSounds(from: KorgSetIndex(soundBanks: e.sounds)) }
+                return x
+            }
+        } then: { [self] r in
             switch r {
             case .success(let x):
                 var s = x.style
                 s.fileNotes = x.notes
-                let old = style.exportedParts.isEmpty ? [] : ["This took the place of “\(style.name)”, because a project holds one style. Undo brings it back. To keep both, use Save As for this one."]
-                show(s, notes: (s.tempoUnknown == true ? [Style.noTempoNote] : []) + x.notes + skipped + old)
-            case .failure(let error): fail("“\(e.name)” can't be opened", error)
+                let old = !style.hasNotes ? [] : ["This took the place of “\(style.name)”, because a project holds one style. Undo brings it back. To keep both, use Save As for this one."]
+                show(s, notes: (s.tempoUnknown == true ? [Style.noTempoNote] : []) + x.notes + skipped, aside: old, set: set)
+            case .failure(let error): announce("“\(e.name)” can't be opened", [error.localizedDescription] + skipped, warning: true, action: libraryOffer(set))
             }
         }
     }
-    func show(_ s: Style, notes: [String]) {
-        stop()
+    /// `aside` is worth saying, but nothing is wrong.
+    func show(_ s: Style, notes: [String], aside: [String] = [], set: Found? = nil) {
+        stop(); endWelcome()
         editStyle("Open Style", refresh: false) { $0 = s }
         part = s.exportedParts.first ?? s.parts.keys.sorted().first ?? PartID(.variation, 1)
         track = firstTrack; muted = []; solo = nil; workspace = .styles
         keptStyle = s; opened += 1
-        if !notes.isEmpty { notice = Notice(title: "Style opened", lines: notes) }
+        let offer = libraryOffer(set), more = set.map { ["The set also holds \($0.bankCount)."] } ?? []
+        if !notes.isEmpty || !aside.isEmpty || offer != nil { announce("Opened “\(s.name)”", keyboard.openingNotes(notes) + aside + more, warning: !notes.isEmpty, action: offer) }
     }
 
-    private func openSamples(_ audio: [URL], _ bankFiles: [URL], _ skipped: [String], folder: String?, besideStyles: Bool = false) {
-        if !besideStyles { workspace = .samples }
-        busy = "Reading and detecting pitch…"
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { Self.load(audio, bankFiles) }.value
-            busy = nil
-            var lines = r.warnings + skipped
+    private func openSamples(_ f: Found, _ skipped: [String], beside: Bool = false) {
+        if !beside { workspace = .samples }
+        let files = f.audio.count + f.banks.count, room = openLimit - openBytes, isFirst = !self.hasSamples
+        run("Reading and detecting pitch…", total: files, canStop: true) { Self.load(f.audio, f.banks, room: room, isFirst: isFirst, $0) } then: { [self] r in
+            var lines = r.warnings + skipped, aside: [String] = []
             let before = current.zones
             var overflow: [Zone] = []
             editBanks("Add Samples") { b in
                 if !r.zones.isEmpty {
-                    if let folder, b[bank].zones.isEmpty, b[bank].name == Multisample.unnamed { b[bank].name = folder }
+                    if let folder = f.folder, b[bank].zones.isEmpty, b[bank].name == Multisample.unnamed { b[bank].name = folder }
                     overflow = b[bank].add(r.zones)
-                    if !overflow.isEmpty {
-                        var rest = overflow, at = bank + 1
-                        while !rest.isEmpty {
-                            var extra = Multisample(name: at == bank + 1 ? "Added Samples" : "Added Samples \(at - bank)")
-                            rest = extra.add(rest)
-                            b.insert(extra, at: at); at += 1
-                        }
-                    }
+                    Self.insert(overflow, named: "Added Samples", into: &b, at: bank + 1)
                 }
-                if !r.sets.isEmpty { b = b.filter { !$0.zones.isEmpty } + r.sets }
+                if !r.sets.isEmpty { b = b.filter { !$0.zones.isEmpty || $0.name != Multisample.unnamed } + r.sets }
             }
             if !r.sets.isEmpty { bank = banks.count - r.sets.count } else if !overflow.isEmpty, overflow.count == r.zones.count { bank += 1 }
             selection = Set(r.sets.isEmpty ? r.zones.map(\.id).filter(Set(current.zones.map(\.id)).contains) : current.zones.prefix(1).map(\.id))
-            if !overflow.isEmpty { lines.append("\(before.isEmpty ? "" : "Your key map was left as it is. ")\(overflow.count) sample\(overflow.count == 1 ? "" : "s") found no free keys and went into “Added Samples”.") }
+            if !overflow.isEmpty { aside.append("\(before.isEmpty ? "" : "Your key map was left as it is. ")\(overflow.count) sample\(overflow.count == 1 ? "" : "s") found no free keys and went into “Added Samples”.") }
             let mystery = r.zones.filter { $0.detected == nil && !$0.rootFromFile }
             if !mystery.isEmpty, mystery.count < r.zones.count { lines.append("No clear pitch in \(Self.names(mystery)). Set the root by hand, or use Drum map.") }
             let doubtful = r.zones.filter { $0.detected?.isUncertain == true && !$0.rootFromFile }
             if !doubtful.isEmpty { lines.append("Check the root by ear for \(Self.names(doubtful)). The pitch was hard to read.") }
             let none = r.zones.isEmpty && r.sets.isEmpty
-            if besideStyles, !none { lines.insert("The samples are in the Samples workspace.", at: 0) }
-            guard !lines.isEmpty else { return }
-            if besideStyles { tell(none ? "Samples not opened" : "Samples opened too", lines) } else { notice = Notice(title: none ? "Nothing was opened" : "Opened, with notes", lines: lines) }
+            if !none { endWelcome() }
+            guard !lines.isEmpty || !aside.isEmpty || beside else { return }
+            let title = none ? "No samples were opened" : r.failed > 0 ? "Opened \((files - r.failed).formatted()) of \(files.formatted()) files" : "Opened \(files.formatted()) sample file\(files == 1 ? "" : "s")"
+            announce(title, lines + aside, warning: !lines.isEmpty, action: beside && !none ? .init(title: "Show Samples") { [weak self] in self?.workspace = .samples } : nil)
         }
     }
-    /// Adds to the message on screen instead of replacing it.
-    private func tell(_ title: String, _ lines: [String]) {
-        if var n = notice { n.lines += ["\(title):"] + lines; notice = n } else { notice = Notice(title: title, lines: lines) }
+    /// Puts samples that found no key into multisamples of their own.
+    private static func insert(_ zones: [Zone], named name: String, into b: inout [Multisample], at: Int) {
+        var rest = zones, i = 0
+        while !rest.isEmpty {
+            var m = Multisample(name: i == 0 ? name : "\(name) \(i + 1)")
+            rest = m.add(rest)
+            b.insert(m, at: at + i); i += 1
+        }
     }
     private static func names(_ z: [Zone]) -> String {
         z.prefix(8).map { "“\($0.name)”" }.joined(separator: ", ") + (z.count > 8 ? " and \(z.count - 8) more" : "")
     }
 
-    nonisolated private static func load(_ audio: [URL], _ bankFiles: [URL]) -> (zones: [Zone], sets: [Multisample], warnings: [String]) {
-        var warnings: [String] = [], sets: [Multisample] = [], pcmRoom = 1 << 30
-        func list(_ n: [String]) -> String { n.prefix(12).joined(separator: ", ") + (n.count > 12 ? " and \(n.count - 12) more" : "") }
-        for u in bankFiles {
+    /// Audio open at once, in bytes. What is already open counts.
+    var openLimit = 3 << 30
+    nonisolated private static func load(_ audio: [URL], _ bankFiles: [URL], room: Int, isFirst: Bool, _ job: Job) -> (zones: [Zone], sets: [Multisample], warnings: [String], failed: Int) {
+        var warnings: [String] = [], sets: [Multisample] = [], failed = 0, over = 0
+        // Checked before decoding: a folder of songs would otherwise fill all memory at once.
+        var room = room
+        for u in bankFiles where !job.isStopped {
+            defer { job.step() }
+            func size(_ path: String) -> Int { (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0 }
+            let isFont = u.pathExtension.lowercased() == "sf2"
+            // 16-bit audio takes twice the room once it is open.
+            let parts = isFont ? [u.path] : Korg.referenced(by: [u])
+            let need = parts.union(Korg.referenced(by: parts.map { URL(fileURLWithPath: $0) }.filter { $0.pathExtension == "kmp" })).reduce(0) { $0 + size($1) * 2 }
+            guard need <= room else { over += 1; continue }
             do {
+                let n = sets.count
                 switch u.pathExtension.lowercased() {
                 case "ksc": let x = try Korg.readKSC(u); sets += x.multisamples; warnings += x.warnings
                 case "kmp": let x = try Korg.readKMP(u); sets.append(x.multisample); warnings += x.warnings
-                case "pcm":
-                    let size = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                    guard size <= pcmRoom else { throw FormatError("left out, because more than 1 GB of sample banks is too much to open at once.") }
-                    pcmRoom -= size
-                    let x = try KorgPCM.read(try Data(contentsOf: u)), name = u.deletingPathExtension().lastPathComponent
-                    // The key map is in another file, so every recording gets a key of its own.
-                    var rest = KorgPCM.joinStereo(x.zones), n = 1
-                    while !rest.isEmpty {
-                        var m = Multisample(name: n == 1 ? name : "\(name) \(n)", zones: rest)
-                        rest = m.mapDrums(); sets.append(m); n += 1
-                    }
-                    if !x.zones.isEmpty { warnings.append("\(u.lastPathComponent): opened \(x.zones.count) recordings. The file does not say which keys they belong to, so each one has its own key. Left and right sides found together were joined.") }
-                    if !x.compressed.isEmpty { warnings.append("\(u.lastPathComponent): \(x.compressed.count) recordings use Korg's 8-bit compression, which this app cannot read yet: \(list(x.compressed)).") }
-                    if !x.damaged.isEmpty { warnings.append("\(u.lastPathComponent): could not read \(list(x.damaged)).") }
                 default: sets += try SoundFont.read(try Data(contentsOf: u))
                 }
-            } catch { warnings.append("\(u.lastPathComponent): \(error.localizedDescription)") }
+                room -= sets[n...].reduce(0) { $0 + $1.sampleBytes * 2 }
+            } catch { failed += 1; warnings.append("\(u.lastPathComponent): \(error.localizedDescription)") }
         }
-        let results = parallelMap(audio) { u -> Result<Zone, Error> in
+        var fits: [URL] = []
+        for u in audio { let n = AudioFiles.decodedBytes(u); if n <= room { room -= n; fits.append(u) } else { over += 1; job.step() } }
+        if over > 0 { warnings.append("\(over) file\(over == 1 ? " was" : "s were") left out, because more than 3 GB of audio\(isFirst ? "" : ", with what is already open,") is too much to have open at once.") }
+        let results = parallelMap(fits) { u -> Result<Zone, Error> in
             Result {
+                guard !job.isStopped else { throw CancellationError() }
+                defer { job.step() }
                 var z = u.pathExtension.lowercased() == "ksf" ? try Korg.readKSF(u) : try AudioFiles.read(u)
                 z.detected = PitchDetector.detect(z.forAnalysis, sampleRate: z.sampleRate)
                 if !z.rootFromFile { z.applyDetectedPitch() }
@@ -523,8 +754,8 @@ final class AppModel: ObservableObject {
             }
         }
         var zones: [Zone] = []
-        for r in results { switch r { case .success(let z): zones.append(z); case .failure(let e): warnings.append(e.localizedDescription) } }
-        return (zones, Korg.joinStereo(sets.filter { !$0.zones.isEmpty }), warnings)
+        for r in results { switch r { case .success(let z): zones.append(z); case .failure(let e): failed += 1; warnings.append(e.localizedDescription) } }
+        return (zones, Korg.joinStereo(sets.filter { !$0.zones.isEmpty }), warnings, failed + over)
     }
 
     // MARK: Sample actions
@@ -532,18 +763,23 @@ final class AppModel: ObservableObject {
     /// Applies a change to the target samples off the main thread. The closure returns a message when a sample was left alone.
     func process(_ name: String, _ status: String, failure: String = "Some samples were left unchanged",
                  _ change: @escaping @Sendable (inout Zone) -> String?) {
-        guard busy == nil else { return }
+        guard !busy else { return }
         commitEdits()
         let ids = targetIDs, input = current.zones.filter { ids.contains($0.id) }
         guard !input.isEmpty else { return }
-        busy = status
-        Task {
-            let out = await Task.detached(priority: .userInitiated) { parallelMap(input) { z -> (Zone, String?) in var z = z; let m = change(&z); return (z, m) } }.value
-            busy = nil
-            let done = Dictionary(uniqueKeysWithValues: out.map { ($0.0.id, $0.0) })
+        run(status, total: input.count, canStop: true) { job in
+            parallelMap(input) { z -> (Zone, String?) in
+                guard !job.isStopped else { return (z, nil) }
+                defer { job.step() }
+                var z = z
+                let m = change(&z)
+                return (z, m)
+            }
+        } then: { [self] out in
+            let done = Dictionary(out.map { ($0.0.id, $0.0) }) { a, _ in a }
             editSamples(name) { m in for i in m.zones.indices { if let z = done[m.zones[i].id] { m.zones[i] = z } } }
             let lines = out.compactMap(\.1)
-            if !lines.isEmpty { notice = Notice(title: failure, lines: lines) }
+            if !lines.isEmpty { announce(failure, lines, warning: true) }
         }
     }
     func detect() {
@@ -557,7 +793,7 @@ final class AppModel: ObservableObject {
         commitEdits()
         let t = current.zones.filter { targetIDs.contains($0.id) && $0.loudnessDb.isFinite }
         guard t.count > 1 else {
-            notice = Notice(title: "Nothing to match", lines: ["Select at least two samples, or none to match them all."]); return
+            return announce("Nothing to match", ["Select at least two samples, or none to match them all."], warning: true)
         }
         let loud = t.map(\.loudnessDb), mean = loud.reduce(0, +) / Double(loud.count)
         // One shared target that never pushes any sample into clipping.
@@ -581,7 +817,7 @@ final class AppModel: ObservableObject {
             left = b[bank].mapDrums()
             if !left.isEmpty { b.insert(Multisample(name: "\(b[bank].name) 2", zones: left), at: bank + 1) }
         }
-        if !left.isEmpty { notice = Notice(title: "More samples than keys", lines: ["A keyboard map has 128 keys, so \(left.count) samples moved to a new multisample."]) }
+        if !left.isEmpty { announce("More samples than keys", ["A keyboard map has 128 keys, so \(left.count) samples moved to a new multisample."], warning: false) }
     }
     func remove(_ ids: Set<UUID>) {
         editSamples(ids.count == 1 ? "Remove Sample" : "Remove Samples") { $0.zones.removeAll { ids.contains($0.id) } }
@@ -601,9 +837,11 @@ final class AppModel: ObservableObject {
     func noteOn(_ key: Int, velocity: Int = 100) {
         guard hasSamples else { return }
         heldKeys.insert(key)
+        guard !isSilent else { return }
+        library.auditioner.stop()
         samplePlayer.on(key, velocity: velocity, in: current, done: audioReply { _ in })
     }
-    func noteOff(_ key: Int) { heldKeys.remove(key); samplePlayer.off(key) }
+    func noteOff(_ key: Int) { heldKeys.remove(key); if !isSilent { samplePlayer.off(key) } }
 
     // MARK: Style actions
 
@@ -626,6 +864,7 @@ final class AppModel: ObservableObject {
         startStyle()
     }
     private func startStyle() {
+        guard !isSilent else { return }
         let heard = chordType == Style.previewChords[0] ? style : style.following(root: chordRoot, type: chordType, part: part)
         stylePlayer.play(heard, part: part, muted: effectiveMutes, click: click || recording, done: audioReply { $0.stop() })
     }
@@ -647,14 +886,17 @@ final class AppModel: ObservableObject {
     }
 
     func midiNote(_ key: Int, _ velocity: Int) {
+        guard midiOn || velocity == 0 else { return }
         let from = velocity > 0 ? (workspace: workspace, track: track) : pressed[key] ?? (workspace: workspace, track: track)
         pressed[key] = velocity > 0 ? from : nil
+        // The Library has no keys to play, and the track behind it must not sound.
+        if from.workspace == .library { pressed[key] = nil; return }
         if from.workspace == .samples {
             if velocity > 0 { noteOn(key, velocity: velocity) } else { noteOff(key) }
             return
         }
         if velocity > 0 { heldKeys.insert(key) } else { heldKeys.remove(key) }
-        stylePlayer.live(key, velocity: velocity, track: from.track, program: cv?.tracks[from.track.rawValue].program)
+        if !isSilent { stylePlayer.live(key, velocity: velocity, track: from.track, program: cv?.tracks[from.track.rawValue].program) }
         guard recording else { return }
         if velocity == 0 { return finishNote(key) }
         guard let cv, let p = stylePlayer.progress else { return }
@@ -678,21 +920,206 @@ final class AppModel: ObservableObject {
         let ticket = audioWaiting
         Task {
             try? await Task.sleep(for: .seconds(5))
-            guard audioAnswered < ticket, notice == nil else { return }
-            onError(self)
-            notice = Notice(title: "The sound device isn't responding", lines: [
-                "Editing and exporting still work. Pick another output in System Settings > Sound, or unplug and reconnect the device, then save and reopen the app."])
+            guard audioAnswered < ticket, !deviceWarned else { return }
+            onError(self); deviceWarned = true
+            announce("The sound device isn't responding", [
+                "Editing and exporting still work. Pick another output in System Settings > Sound, or unplug and reconnect the device, then save and reopen the app."], warning: true)
         }
         return { error in
             Task { @MainActor in
-                self.audioAnswered = max(self.audioAnswered, ticket)
+                self.audioAnswered = max(self.audioAnswered, ticket); self.deviceWarned = false
                 if let error { onError(self); self.fail("Can't play", error) }
             }
         }
     }
 
-    func showExport() { guard busy == nil else { return }; commitEdits(); export = workspace == .samples ? .samples : .style }
-    func fail(_ title: String, _ error: Error) { notice = Notice(title: title, lines: [error.localizedDescription]) }
+    var canExport: Bool { switch workspace { case .library: false; case .samples: hasSamples; case .styles: !style.exportedParts.isEmpty } }
+    func showExport() { guard !busy, canExport else { return }; commitEdits(); export = workspace == .samples ? .samples : .style }
+    /// Writes the chord variation on screen as a MIDI file of its own.
+    func exportPart() {
+        guard !busy, workspace == .styles else { return }
+        commitEdits()
+        guard let cv else { return }
+        let end = cv.length(style.ppq), late = cv.tracks.reduce(0) { $0 + $1.notes.filter { $0.tick >= end }.count }, name = "\(part.title), chord variation \(part.cv)"
+        guard style.exportedParts.contains(part) else {
+            return announce("\(name) was not exported", [late == 0 ? "It has no notes." : "All of its notes (\(late)) lie past the last bar, so the file would be silent and would replace the section on the keyboard with silence. Add bars to bring the notes back."], warning: true)
+        }
+        guard let u = whileAsking(pickPartURL) else { return }
+        do {
+            let x = try style.partExport(part, for: keyboard)
+            try x.data.write(to: u, options: .atomic)
+            let lost = late == 0 ? [] : ["\(late) note\(late == 1 ? "" : "s") past the last bar \(late == 1 ? "was" : "were") left out."]
+            announce("Exported “\(u.lastPathComponent)”", lost + x.steps.enumerated().map { "\($0 + 1). \($1)" }, reveal: u, warning: late > 0)
+        } catch { fail("Export failed", error) }
+    }
+    /// Asks where to write one chord variation. Tests put their answer here.
+    lazy var pickPartURL: @MainActor () -> URL? = { [unowned self] in
+        let p = NSSavePanel()
+        p.nameFieldStringValue = "\(SamplePlan.clean(style.name)) \(part.marker).mid"
+        return p.runModal() == .OK ? p.url : nil
+    }
+
+    // MARK: Style commands of the menu bar
+
+    /// The section before or after this one, as the sidebar lists them.
+    func stepSection(_ by: Int) {
+        let all = PartID.Element.allCases.flatMap { e in (1...e.count).map { PartID(e, $0) } }
+        guard let i = all.firstIndex(of: PartID(part.element, part.number)), all.indices.contains(i + by) else { return }
+        select(PartID(all[i + by].element, all[i + by].number, min(part.cv, all[i + by].element.chordVariations)))
+    }
+    func transposeTrack(_ by: Int) {
+        editTrack("Transpose", everywhere: false) { n in
+            // All or nothing, so that the notes keep their distances.
+            if n.allSatisfy({ (0...127).contains($0.key + by) }) { for i in n.indices { n[i].key += by } }
+        }
+    }
+
+    // MARK: From the Library
+
+    /// Adds recordings from the Library as one undo step, then shows the Samples workspace.
+    /// Zones that come with key ranges, as from a key map, keep them. Others are mapped here.
+    func addFromLibrary(_ zones: [Zone], _ request: AddRequest) {
+        guard !zones.isEmpty else { return }
+        guard isIdle else { return afterWork { self.addFromLibrary(zones, request) } }
+        // 16-bit size, as the Library shows it.
+        let size = zones.reduce(0) { $0 + $1.frames * $1.channels.count * 2 }
+        guard size <= 500_000_000 else {
+            return announce("Too much audio for one multisample", ["You chose \(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)), and the limit is 500 MB. Choose fewer recordings, or export them as WAV instead."], warning: true)
+        }
+        guard openBytes + size * 2 <= openLimit else {
+            return announce("Too much audio is open", ["With these recordings, more than 3 GB would be open at once. Remove samples you no longer need, or save this project and start another."], warning: true)
+        }
+        // Fresh identities, because the same recording can be added twice.
+        let new = zones.map { z -> Zone in var z = z; z.id = UUID(); return z }, maps = Self.maps(in: new)
+        // The Library may not have listened for the pitch yet.
+        guard request.place != .newDrumKit, maps == nil, new.allSatisfy({ $0.detected == nil && !$0.rootFromFile }) else { return place(new, request, maps) }
+        run("Detecting pitch…", total: new.count, canStop: true) { job in
+            parallelMap(new) { z -> Zone in
+                guard !job.isStopped else { return z }
+                defer { job.step() }
+                var z = z
+                z.detected = PitchDetector.detect(z.forAnalysis, sampleRate: z.sampleRate); z.applyDetectedPitch()
+                return z
+            }
+        } then: { self.place($0, request, nil) }
+    }
+    private static func clash(_ a: Zone, _ b: Zone) -> Bool { a.low <= b.high && b.low <= a.high && a.velLow <= b.velHigh && b.velLow <= a.velHigh }
+    /// The key maps that the zones bring along, or nil if they have to be mapped here.
+    /// The Library lays out parts of 128 and hands them over as one list, so a zone that would sound together with an earlier one starts the next map.
+    private static func maps(in zones: [Zone]) -> [[Zone]]? {
+        // One zone over the whole keyboard among others has not been given keys.
+        guard zones.allSatisfy({ $0.low != 0 || $0.high != 127 || $0.velLow != 1 || $0.velHigh != 127 }) else { return nil }
+        var out: [[Zone]] = []
+        for z in zones {
+            if let i = out.firstIndex(where: { !$0.contains { clash($0, z) } }) { out[i].append(z) } else { out.append([z]) }
+            // Hardly any two fit beside each other, so this is no map.
+            if out.count > (zones.count + 127) / 128 + 3 { return nil }
+        }
+        return out
+    }
+    /// Keys as this app gives them out itself, so other keys lose nothing.
+    private static func isOwnLayout(_ zones: [Zone]) -> Bool {
+        guard zones.allSatisfy({ $0.velLow == 1 && $0.velHigh == 127 }) else { return false }
+        var drums = Multisample(name: "", zones: zones)
+        return drums.isAutoMapped || drums.mapDrums().isEmpty && zip(drums.zones, zones).allSatisfy { $0.low == $1.low && $0.high == $1.high && $0.root == $1.root }
+    }
+    private func place(_ zones: [Zone], _ request: AddRequest, _ maps: [[Zone]]?) {
+        let given = request.name.trimmingCharacters(in: .whitespaces), name = given.isEmpty ? Multisample.unnamed : request.name
+        var b = banks, at = bank, lines: [String] = []
+        func many(_ n: Int, _ what: String) -> String { "\(n) \(what)\(n == 1 ? "" : "s")" }
+        func numbered(_ parts: [[Zone]], _ name: String) -> [Multisample] { parts.enumerated().map { Multisample(name: $0 == 0 ? name : "\(name) \($0 + 1)", zones: $1) } }
+        /// Up to 128 to each, in the order chosen.
+        func several() -> [Multisample] {
+            numbered(stride(from: 0, to: zones.count, by: 128).map { Array(zones[$0..<min($0 + 128, zones.count)]) }, name).map {
+                var m = Multisample(name: $0.name)
+                if request.place == .newDrumKit { m.zones = $0.zones; m.mapDrums() } else { _ = m.add($0.zones) }
+                return m
+            }
+        }
+        /// More than one multisample is made only after asking.
+        func agreed(_ new: [Multisample]) -> Bool {
+            if new.count < 2 { return true }
+            let why = new.allSatisfy { $0.zones.count <= 128 } && zones.count > 128 ? "A multisample holds up to 128 recordings, and you chose \(zones.count)." : "Some of the recordings have the same keys, and would sound together in one multisample."
+            return question(.init(title: "Make \(new.count) multisamples?", text: why, buttons: ["Make \(new.count)", "Cancel"])) == 0
+        }
+        if request.place == .currentMultisample {
+            let old = current
+            if let maps, old.zones.isEmpty {
+                let new = numbered(maps, old.name)
+                guard agreed(new) else { return }
+                b.replaceSubrange(at...at, with: new)
+            } else if let maps, maps.count == 1, !zones.contains(where: { z in old.zones.contains { Self.clash($0, z) } }) {
+                b[at].zones += zones
+            } else if let maps, !maps.allSatisfy(Self.isOwnLayout) {
+                // Its layers and keys belong together, so nothing of it is squeezed in between.
+                let new = numbered(maps, given.isEmpty ? "\(old.name) 2" : request.name)
+                guard agreed(new) else { return }
+                b.insert(contentsOf: new, at: at + 1); at += 1
+                lines.append("“\(old.name)” already uses some of the same keys. \(zones.count == 1 ? "The recording kept its" : "The \(zones.count) recordings kept their") own keys in “\(new[0].name)”\(new.count > 1 ? " and \(many(new.count - 1, "more multisample"))" : "").")
+            } else {
+                // A multisample made by adding has at most 128 samples, but one from a key map may already hold more.
+                let room = max(0, 128 - old.zones.count), rest = b[at].add(Array(zones.prefix(room))) + zones.dropFirst(room)
+                if zones.count > room {
+                    let more = (rest.count + 127) / 128
+                    guard question(.init(title: "Make \(many(more, "more multisample"))?", text: "A multisample holds up to 128 recordings. “\(old.name)” has room for \(room), and you chose \(zones.count).", buttons: ["Make \(more) More", "Cancel"])) == 0 else { return }
+                } else if !rest.isEmpty { lines.append("The key map of “\(old.name)” was left as it is. \(many(rest.count, "recording")) found no free keys and went into “\(old.name) 2”.") }
+                Self.insert(rest, named: "\(old.name) 2", into: &b, at: at + 1)
+                if rest.count == zones.count { at += 1 }
+            }
+        } else {
+            let new = maps.map { numbered($0, name) } ?? several()
+            guard agreed(new) else { return }
+            b = b.filter { !$0.zones.isEmpty || $0.name != Multisample.unnamed }
+            at = b.count
+            b += new
+        }
+        editBanks("Add from Library") { $0 = b }
+        bank = at; selection = Set(zones.map(\.id)).intersection(current.zones.map(\.id)); workspace = .samples
+        let mystery = maps != nil || request.place == .newDrumKit ? [] : zones.filter { $0.detected == nil && !$0.rootFromFile }
+        if !mystery.isEmpty, mystery.count < zones.count { lines.append("No clear pitch in \(Self.names(mystery)). Set the root by hand, or use Drum Map.") }
+        if !lines.isEmpty { announce("Added \(many(zones.count, "recording"))", lines, warning: true) }
+    }
+
+    // MARK: News
+
+    /// News that must not interrupt. News with nothing to show in Finder counts as a warning unless told otherwise.
+    func announce(_ title: String, _ lines: [String] = [], reveal: URL? = nil, warning: Bool? = nil, action: Notice.Action? = nil) {
+        var n = Notice(title: title, lines: lines, reveal: reveal, warning: warning, action: action)
+        // Without this, news of a second file would wipe out the warnings about the first.
+        if var old = notice {
+            n.earlier = old.earlier
+            old.earlier = []
+            if old.isWarning || old.action != nil { n.earlier.insert(old, at: 0) }
+            n.earlier.removeAll { $0.title == title && $0.lines == lines }
+            n.older = old.older + max(0, n.earlier.count - Self.earlierLimit)
+            n.earlier = Array(n.earlier.prefix(Self.earlierLimit))
+        }
+        notice = n
+    }
+    static let earlierLimit = 20
+    /// Does what a message offers. Warnings stay, because the button says nothing about whether they were read.
+    func act(on n: Notice) {
+        guard let run = n.action?.run else { return }
+        if var now = notice {
+            if now.id == n.id { now.action = nil }
+            for i in now.earlier.indices where now.earlier[i].id == n.id { now.earlier[i].action = nil }
+            let isLatest = now.id == n.id
+            notice = now
+            if isLatest { keepOnlyWarnings() }
+        }
+        run()
+    }
+    /// Takes down news that asks for nothing.
+    private func keepOnlyWarnings() {
+        guard let now = notice else { return }
+        var left = now.earlier.filter(\.isWarning)
+        if now.isWarning { var n = now; n.earlier = left; notice = n; return }
+        guard !left.isEmpty else { return notice = nil }
+        var n = left.removeFirst(); n.earlier = left; n.older = now.older
+        notice = n
+    }
+    func fail(_ title: String, _ error: Error) { announce(title, [error.localizedDescription], warning: true) }
+    private func speak(_ n: Notice) { if !isTest { AccessibilityNotification.Announcement(([n.title] + n.lines.prefix(1)).joined(separator: ". ")).post() } }
 }
 
 private final class Slots<R>: @unchecked Sendable {

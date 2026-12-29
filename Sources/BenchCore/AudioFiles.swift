@@ -8,6 +8,13 @@ extension Zone {
         if let l, l.end > frames, l.end <= frames + 2 { loop = SampleLoop(start: l.start, end: frames) }
         if validLoop == nil { loop = nil }
     }
+    /// Turns a loop that plays forward and back into one that only plays forward, by writing the way back into the audio.
+    /// The two frames where it turns are heard once each time. What followed the loop is dropped, as it could never be reached.
+    mutating func unrollAlternatingLoop() {
+        guard let l = validLoop, l.length > 2 else { return }
+        channels = channels.map { $0[..<l.end] + $0[(l.start + 1)..<(l.end - 1)].reversed() }
+        loop = SampleLoop(start: l.start, end: frames)
+    }
     /// A rate of zero or a few hertz comes from a damaged file, and nothing could be done with the audio.
     static func checkedRate(_ rate: Double, _ file: String) throws -> Int {
         guard (1000...768_000).contains(rate) else { throw FormatError("\(file) has an unusable sample rate.") }
@@ -16,6 +23,12 @@ extension Zone {
 }
 
 public enum AudioFiles {
+    /// Memory a recording will take, from its header alone. Zero if it cannot be read.
+    public static func decodedBytes(_ url: URL) -> Int {
+        guard let f = try? AVAudioFile(forReading: url), f.length > 0, f.length <= 1 << 26 else { return 0 }
+        return Int(f.length) * min(2, Int(f.processingFormat.channelCount)) * 4
+    }
+
     /// Reads anything Core Audio can decode. Root key and loop come from a WAV `smpl` chunk when there is one.
     public static func read(_ url: URL) throws -> Zone {
         let file: AVAudioFile
@@ -45,68 +58,78 @@ public enum AudioFiles {
             for c in chans.indices { chans[c] += UnsafeBufferPointer(start: p[c], count: Int(buf.frameLength)).lazy.map { $0.isFinite ? $0 : 0 } }
         }
         var z = Zone(name: url.deletingPathExtension().lastPathComponent, sampleRate: rate, channels: chans)
-        if let d = try? Data(contentsOf: url, options: .mappedIfSafe), let s = try? smpl(d) ?? inst(d) {
+        // `try?`: the audio is what matters, so a damaged or unreadable note about it is passed over.
+        if let f = try? RangedFile(url), let s = try? smpl(f) ?? inst(f) {
             z.root = s.root; z.tune = s.tune; z.rootFromFile = true
             z.setStoredLoop(s.loop)
+            if s.alternating { z.unrollAlternatingLoop() }
         }
         return z
     }
 
-    private static func smpl(_ data: Data) throws -> (root: Int, tune: Int, loop: SampleLoop?)? {
-        var r = ByteReader(data)
-        guard try r.tag() == "RIFF" else { return nil }
-        try r.skip(4)
-        guard try r.tag() == "WAVE" else { return nil }
-        while r.remaining >= 8 {
-            let id = try r.tag(), size = try r.le32()
-            guard id == "smpl" else { try r.skip(size + size % 2); continue }
-            try r.skip(12)
-            let note = try r.le32(), frac = try r.le32()
-            try r.skip(8)
-            let loops = try r.le32()
-            try r.skip(4)
-            var loop: SampleLoop?
-            if loops > 0 {
-                try r.skip(8)
-                let s = try r.le32(), e = try r.le32()
-                loop = SampleLoop(start: s, end: e + 1)
-            }
-            // The fraction is how far above the root the sample sounds, so the correction is its negative.
-            var root = clamp(note, 0, 127), cents = Int((Double(frac) / 4_294_967_296 * 100).rounded())
-            if cents > 50, root < 127 { root += 1; cents -= 100 }
-            return (root, -cents, loop)
+    private typealias Notes = (root: Int, tune: Int, loop: SampleLoop?, alternating: Bool)
+
+    /// The parts of a RIFF or AIFF file, from their headers only: the audio between them can be large, and is on a stick that
+    /// may be pulled out. Reading stops where the file no longer makes sense.
+    private static func parts(_ f: RangedFile, _ outer: String, _ kinds: [String], big: Bool) throws -> [(tag: String, at: Int, count: Int)]? {
+        guard f.stamp.size >= 12 else { return nil }
+        var head = ByteReader(try f.read(at: 0, count: 12))
+        guard try head.tag() == outer else { return nil }
+        try head.skip(4)
+        guard kinds.contains(try head.tag()) else { return nil }
+        var out: [(tag: String, at: Int, count: Int)] = [], p = 12
+        while p + 8 <= f.stamp.size, out.count < 10_000 {
+            var r = ByteReader(try f.read(at: p, count: 8))
+            let tag = try r.tag(), count = big ? try r.be32() : try r.le32()
+            out.append((tag, p + 8, min(count, f.stamp.size - p - 8)))
+            p += 8 + count + count % 2
         }
-        return nil
+        return out
+    }
+
+    private static func smpl(_ f: RangedFile) throws -> Notes? {
+        guard let part = try parts(f, "RIFF", ["WAVE"], big: false)?.first(where: { $0.tag == "smpl" }) else { return nil }
+        var r = ByteReader(try f.read(at: part.at, count: min(part.count, 60)))
+        try r.skip(12)
+        let note = try r.le32(), frac = try r.le32()
+        try r.skip(8)
+        let loops = try r.le32()
+        try r.skip(4)
+        var loop: SampleLoop?, type = 0
+        if loops > 0 {
+            try r.skip(4)
+            type = try r.le32()
+            let s = try r.le32(), e = try r.le32()
+            loop = SampleLoop(start: s, end: e + 1)
+        }
+        // The fraction is how far above the root the sample sounds, so the correction is its negative.
+        var root = clamp(note, 0, 127), cents = Int((Double(frac) / 4_294_967_296 * 100).rounded())
+        if cents > 50, root < 127 { root += 1; cents -= 100 }
+        return (root, -cents, loop, type == 1)
     }
 
     /// AIFF keeps the root key in INST and the loop points as named positions in MARK.
-    private static func inst(_ data: Data) throws -> (root: Int, tune: Int, loop: SampleLoop?)? {
-        var r = ByteReader(data)
-        guard try r.tag() == "FORM" else { return nil }
-        try r.skip(4)
-        guard ["AIFF", "AIFC"].contains(try r.tag()) else { return nil }
-        var marks: [Int: Int] = [:], found: (root: Int, tune: Int, ends: (Int, Int)?)?
-        while r.remaining >= 8 {
-            let id = try r.tag(), size = try r.be32(), next = r.pos + size + size % 2
-            if id == "MARK" {
+    private static func inst(_ f: RangedFile) throws -> Notes? {
+        guard let all = try parts(f, "FORM", ["AIFF", "AIFC"], big: true) else { return nil }
+        var marks: [Int: Int] = [:], found: (root: Int, tune: Int, mode: Int, ends: (Int, Int))?
+        for part in all where part.tag == "MARK" || part.tag == "INST" {
+            var r = ByteReader(try f.read(at: part.at, count: min(part.count, 1 << 20)))
+            if part.tag == "MARK" {
                 for _ in 0..<(try r.be16()) {
                     let n = try r.be16(), at = try r.be32(), len = Int(try r.u8())
                     try r.skip(len + (len + 1) % 2)
                     marks[n] = at
                 }
-            } else if id == "INST" {
+            } else {
                 let root = Int(try r.u8()), detune = Int(try r.i8())
                 try r.skip(6)
-                let mode = try r.be16(), a = try r.be16(), b = try r.be16()
-                found = (clamp(root, 0, 127), detune, mode == 0 ? nil : (a, b))
+                found = (clamp(root, 0, 127), detune, try r.be16(), (try r.be16(), try r.be16()))
             }
-            guard next <= r.end else { break }
-            r.pos = next
         }
         guard let f = found else { return nil }
         // Markers lie between frames, so the end marker is already the first frame after the loop.
-        let loop = f.ends.flatMap { e in marks[e.0].flatMap { s in marks[e.1].map { SampleLoop(start: s, end: $0) } } }
-        return (f.root, f.tune, loop)
+        let loop = f.mode == 0 ? nil : marks[f.ends.0].flatMap { s in marks[f.ends.1].map { SampleLoop(start: s, end: $0) } }
+        return (f.root, f.tune, loop, f.mode == 2)
     }
 
     public static func wav(_ z: Zone) -> Data {

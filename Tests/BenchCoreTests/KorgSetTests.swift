@@ -2,7 +2,7 @@ import XCTest
 @testable import BenchCore
 
 /// Builds small Korg style banks from scratch, so no keyboard data is needed.
-private enum Bank {
+enum Bank {
     static func be16(_ v: Int) -> [UInt8] { [UInt8(v >> 8 & 255), UInt8(v & 255)] }
     static func be32(_ v: Int) -> [UInt8] { be16(v >> 16 & 0xFFFF) + be16(v & 0xFFFF) }
     static func chunk(_ tag: Int, _ body: [UInt8]) -> [UInt8] { be32(tag) + be32(body.count) + body }
@@ -32,7 +32,7 @@ private enum Bank {
                 literals(i)
                 let far = d > 16384, x = far ? d - 16385 : d - 1
                 let op = far ? 0x10 | (x >> 14) << 3 : 0x20, short = far ? 7 : 31, base = far ? 10 : 34
-                if n - 2 <= short { out.append(UInt8(op | n - 2)) } else if n >= base, n - base < 256 { out += [UInt8(op), UInt8(n - base)] } else { out += [UInt8(op | 1)] + be16(n) }
+                if n - 2 <= short { out.append(UInt8(op | (n - 2))) } else if n >= base, n - base < 256 { out += [UInt8(op), UInt8(n - base)] } else { out += [UInt8(op | 1)] + be16(n) }
                 out += [UInt8(x >> 6 & 255), UInt8(x & 63) << 2]
             } else { i += 1; continue }
             i += n; start = i
@@ -51,7 +51,7 @@ private enum Bank {
                 let r = be16(3) + be16(2) + be16(28) + padded(i.name, 28) + be16(0) + be16(3) + id + be16(1) + be16(2) + [0, 0] + [1, 2, 3, 4]
                 toc += be16(r.count) + r
             } else { toc += padded(i.name, 18) + id + [0, 0, 0] }
-            bodies += chunk(i.tag ?? (i.kind == 2 ? 0x0600_0010 : 0x0901_0010) | (packed ? 0x20 : 0), packed ? pack(i.body) : i.body)
+            bodies += chunk((i.tag ?? (i.kind == 2 ? 0x0600_0010 : 0x0901_0010)) | (packed ? 0x20 : 0), packed ? pack(i.body) : i.body)
         }
         let inner = chunk(0x0200_0018, [11, 0, 0, 0, 0, 0, 0] + Array("KORF".utf8) + [0])
             + chunk(longNames ? 0x0501_0018 : 0x0500_0018, toc) + bodies + chunk(0xFE00_0018, Array("KBEG".utf8) + Array("KEND".utf8) + be32(0))
@@ -106,7 +106,7 @@ private enum Bank {
     static func modern(_ name: String = "Test") -> [UInt8] {
         let drum = phrase(0, 1536, note(0, 48, 36, 127) + note(384, 48, 40, 100) + note(1440, 96, 42, 60))
         let bass = phrase(1, 3072, [(0, [0x41, 8, 33, 0x80 | 90]), (300, [0, 33, 0xC0]), (384, [3, 11, 0x80 | 80]), (400, [6, 0, 0xC0]), (500, [5, 0x80 | 33])], type: 7, key: 9)
-        let acc = phrase(2, 1536, note(0, 1536, 57, 70) + [(1536, [0x0D, 100, 0xE0]), (1536, [0x0C, 100, 0xC0])], type: 7, key: 9)
+        let acc = phrase(2, 1536, [(0, [1, 57, 128 | 70]), (400, [0x0D, 57, 0xE0]), (450, [0x0C, 57, 0xC0]), (1536, [0, 57, 0xC0])], type: 7, key: 9)
         let guitar = phrase(3, 3072, note(0, 100, 24, 90))
         let cv1 = stream(3072, [start(0, 0), start(0, 1), start(0, 2), stop(1536, 2), start(1536, 3), start(0 + 1536, 4)], tail: [5, 0, 0, 1, 2, 2, 3, 2, 3, 3, 4])
         let cv3 = stream(3072, [start(0, 0), (0, [9, 0x7E, 0, 4, 2, 90, 0, 0]), stop(2000, 0)], tail: [1, 0, 5])
@@ -170,7 +170,9 @@ final class KorgSetTests: XCTestCase {
                 XCTAssertEqual(bass.notes.map(\.length), [300]); XCTAssertEqual(bass.notes.map(\.velocity), [90])
                 XCTAssertEqual(bass.controls, [MIDIEvent(384, .channel(status: 0xB8, d1: 11, d2: 80)), MIDIEvent(400, .channel(status: 0xE8, d1: 0, d2: 64)),
                                                MIDIEvent(500, .channel(status: 0xD8, d1: 33, d2: 0))])
-                XCTAssertEqual(acc.notes.map(\.tick), [0, 1536]); XCTAssertEqual(acc.notes.map(\.length), [1536, 1536])
+                // The noise lies on the note's own key and ends first, but must not cut the note short.
+                XCTAssertEqual(acc.notes.map(\.tick), [0, 400, 1536, 1936]); XCTAssertEqual(acc.notes.map(\.length), [1536, 50, 1536, 50])
+                XCTAssertEqual(acc.notes.map(\.isNoise), [false, true, false, true]); XCTAssertEqual(acc.notes.map(\.key), [57, 57, 57, 57])
                 XCTAssertTrue(v.tracks[StyleTrack.acc2.rawValue].notes.isEmpty)
                 // Every pitched track carries the key and chord it was recorded in. Drums have none.
                 XCTAssertEqual(bass.source, SourceChord(root: 9, type: "m")); XCTAssertEqual(acc.source?.name, "Am")
@@ -185,7 +187,7 @@ final class KorgSetTests: XCTestCase {
 
                 XCTAssertTrue(all[0].notes[0].hasPrefix("Guitar Mode"), "The missing tracks matter most")
                 let notes = all[0].notes.joined(separator: "\n")
-                for part in ["Recorded in Am.", "Guitar Mode", "v1cv1 Acc 2", "never to play these chord variations: v1cv3", "Track Type to Drum: Acc 3", "Left out 2 special notes", "Tempo changes inside a part were left out: v1cv3"] {
+                for part in ["Recorded in Am.", "Guitar Mode", "v1cv1 Acc 2", "never to play these chord variations: v1cv3", "Track Type to Drum: Acc 3", "2 RX noises, such as string squeaks, are kept", "Tempo changes inside a part were left out: v1cv3"] {
                     XCTAssertTrue(notes.contains(part), "\(part) missing from:\n\(notes)")
                 }
             }

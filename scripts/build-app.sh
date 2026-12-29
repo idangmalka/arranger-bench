@@ -25,6 +25,7 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundleVersion</key><string>$VERSION</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
+<key>LSMultipleInstancesProhibited</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>io.github.idangmalka.arranger-bench.project</string>
@@ -44,7 +45,7 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundleTypeName</key><string>Samples and styles</string>
 <key>CFBundleTypeRole</key><string>Viewer</string>
 <key>LSHandlerRank</key><string>Alternate</string>
-<key>CFBundleTypeExtensions</key><array><string>ksc</string><string>kmp</string><string>ksf</string><string>sf2</string><string>pcm</string><string>wav</string><string>wave</string><string>aif</string><string>aiff</string><string>aifc</string><string>caf</string><string>flac</string><string>mp3</string><string>m4a</string><string>mid</string><string>midi</string><string>kar</string><string>sty</string><string>prs</string><string>sst</string><string>bcs</string><string>pcs</string><string>fps</string></array>
+<key>CFBundleTypeExtensions</key><array><string>ksc</string><string>kmp</string><string>ksf</string><string>sf2</string><string>pcm</string><string>pcg</string><string>wav</string><string>wave</string><string>aif</string><string>aiff</string><string>aifc</string><string>caf</string><string>flac</string><string>mp3</string><string>m4a</string><string>mid</string><string>midi</string><string>kar</string><string>sty</string><string>stg</string><string>pad</string><string>pdc</string><string>prs</string><string>sst</string><string>bcs</string><string>pcs</string><string>fps</string></array>
 </dict>
 <dict>
 <key>CFBundleTypeName</key><string>Folder of samples or styles</string>

@@ -3,6 +3,8 @@ import SwiftUI
 
 struct StylesView: View {
     @EnvironmentObject var model: AppModel
+    /// Names the sounds of an opened Korg set. Without it the mixer shows their numbers.
+    var soundName: (KorgSetIndex.Address) -> String? = { _ in nil }
 
     var body: some View {
         HSplitView {
@@ -11,7 +13,7 @@ struct StylesView: View {
                 transport
                 Divider()
                 if model.cv != nil {
-                    MixerView()
+                    MixerView(soundName: soundName)
                     Divider()
                     PianoRoll()
                 } else {
@@ -30,12 +32,15 @@ struct StylesView: View {
             HStack(spacing: 10) {
                 Button { model.togglePlay() } label: { Image(systemName: model.playing ? "stop.fill" : "play.fill").frame(width: 18) }
                     .help("Play or stop (Space)").accessibilityLabel(model.playing ? "Stop" : "Play")
-                Button { model.toggleRecord() } label: { Image(systemName: "record.circle").foregroundStyle(model.recording ? .red : .primary).frame(width: 18) }
+                Button { model.toggleRecord() } label: {
+                    // A colour set here would stay when the button is disabled, so there is one only while recording.
+                    if model.recording { Image(systemName: "record.circle").foregroundStyle(.red).frame(width: 18) } else { Image(systemName: "record.circle").frame(width: 18) }
+                }
                     .help(model.devices.isEmpty ? "Connect a MIDI keyboard to record" : "Record from \(model.devices.joined(separator: ", ")) into \(model.track.title)")
                     .disabled(model.devices.isEmpty).accessibilityLabel("Record").accessibilityValue(model.recording ? "On" : "Off")
                 Toggle(isOn: $model.click) { Image(systemName: "metronome") }.toggleStyle(.button).help("Metronome").accessibilityLabel("Metronome")
                 Divider().frame(height: 18)
-                Picker("Hear on chord", selection: $model.chordType) { ForEach(Style.previewChords, id: \.self) { Text($0).tag($0) } }.fixedSize()
+                Picker("Hear on chord", selection: $model.chordType) { ForEach(Style.previewChords, id: \.self) { Text($0).tag($0) } }.fixedSize().accessibilityLabel("Hear on chord")
                     .help("A rough preview of how the style follows chords. The keyboard's own chord tables will differ.")
                 if model.chordType != Style.previewChords[0] {
                     Picker("Root", selection: $model.chordRoot) { ForEach(0..<12, id: \.self) { Text(String(noteName($0 + 60).dropLast())).tag($0) } }.labelsHidden().fixedSize()
@@ -51,21 +56,24 @@ struct StylesView: View {
                         guard let v = Double(t.replacingOccurrences(of: ",", with: ".")) else { return }
                         model.editStyle("Change Tempo") { $0.bpm = min(max(v, 30), 300); $0.tempoUnknown = nil }
                     }.frame(width: 56)
-                    Text(model.style.tempoUnknown == true ? "BPM ?" : "BPM").foregroundStyle(model.style.tempoUnknown == true ? .orange : .secondary)
+                    if model.style.tempoUnknown == true { WarningMark() }
+                    Text(model.style.tempoUnknown == true ? "BPM ?" : "BPM").foregroundStyle(model.style.tempoUnknown == true ? .primary : .secondary)
+                        .accessibilityLabel(model.style.tempoUnknown == true ? "Tempo not known. The file named none." : "Beats per minute")
                         .help(model.style.tempoUnknown == true ? "The file named no tempo. Type the real one." : "Beats per minute")
                 }
                 if let cv = model.cv {
                     // Notes past the end are kept, so shortening and lengthening again loses nothing.
                     Stepper("\(cv.bars) bar\(cv.bars == 1 ? "" : "s")", value: Binding(get: { cv.bars }, set: { v in model.editPart("Change Length", merge: "bars") { $0.bars = v } }), in: 1...max(32, cv.bars))
+                        .accessibilityLabel("Length").accessibilityValue("\(cv.bars) bar\(cv.bars == 1 ? "" : "s")")
                     let hidden = hiddenNotes(cv)
-                    if hidden > 0 { Label("\(hidden) past the end", systemImage: "scissors").font(.caption).foregroundStyle(.orange).help("These notes are kept here but will not play or export. Add bars to bring them back.") }
+                    if hidden > 0 { HStack(spacing: 3) { WarningMark(); Text("\(hidden) past the end").font(.caption) }.fixedSize().accessibilityElement(children: .combine).help("These notes are kept here but will not play or export. Add bars to bring them back.") }
                     Picker("Time", selection: Binding(get: { "\(cv.beats)/\(cv.beatUnit)" }, set: { s in
                         let p = s.split(separator: "/").compactMap { Int($0) }
                         model.editPart("Change Time Signature") { $0.beats = p[0]; $0.beatUnit = p[1] }
                     })) {
                         let common = ["2/4", "3/4", "4/4", "5/4", "5/8", "6/8", "7/8", "9/8", "12/8"], now = "\(cv.beats)/\(cv.beatUnit)"
                         ForEach(common.contains(now) ? common : common + [now], id: \.self) { Text($0).tag($0) }
-                    }.fixedSize()
+                    }.fixedSize().accessibilityLabel("Time signature")
                     if !cv.chords.isEmpty {
                         Text("For \(cv.chords.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary).lineLimit(1).help("Chords this variation was written for: \(cv.chords.joined(separator: ", "))")
                     }
@@ -149,18 +157,25 @@ private struct PartList: View {
     }
 }
 
-private struct MixerView: View {
+struct MixerView: View {
     @EnvironmentObject var model: AppModel
+    /// The name of a Korg sound, when a set with that sound is open.
+    var soundName: (KorgSetIndex.Address) -> String? = { _ in nil }
+    @AppStorage("showMixer") private var open = true
     private let chords = ["Maj", "m", "7", "m7", "Maj7", "dim", "sus4"]
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
             GridRow {
-                Text("Track"); Text("").gridCellColumns(2); Text("Sound"); Text("Recorded in").help("The key and chord this track was played in. Set the same Key/Chord on the keyboard.")
+                Button { open.toggle() } label: {
+                    HStack(spacing: 4) { Image(systemName: open ? "chevron.down" : "chevron.right").frame(width: 10); Text("Track") }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help(open ? "Show only the current track, to make room for the notes" : "Show all tracks")
+                    .accessibilityLabel(open ? "Collapse the mixer" : "Expand the mixer")
+                Text("").gridCellColumns(2); Text("Sound"); Text("Recorded in").help("The key and chord this track was played in. Set the same Key/Chord on the keyboard.")
                 Text("Bank"); Text("LSB"); Text("Program"); Text("Volume").help("Heard here and listed in the keyboard notes. Set it by hand on the keyboard."); Text("Expression"); Text("")
             }.font(.caption).foregroundStyle(.secondary)
-            ForEach(StyleTrack.allCases) { row($0) }
-        }.padding(.horizontal, 12).padding(.vertical, 8)
+            ForEach(StyleTrack.allCases.filter { open || $0 == model.track }) { row($0) }
+        }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func row(_ t: StyleTrack) -> some View {
@@ -174,7 +189,7 @@ private struct MixerView: View {
                 }.padding(.horizontal, 6).padding(.vertical, 2).contentShape(Rectangle())
                     .background(on ? Color.accentColor.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 5))
             }.buttonStyle(.plain).frame(width: 100).accessibilityLabel("\(t.title), \(d.notes.count) notes").accessibilityAddTraits(on ? .isSelected : [])
-            TogglePad(text: "M", label: "Mute \(t.title)", on: model.muted.contains(t.rawValue), color: .orange) { model.muted.formSymmetricDifference([t.rawValue]); model.refreshPlayback() }
+            TogglePad(text: "M", label: "Mute \(t.title)", on: model.muted.contains(t.rawValue), color: .accentColor) { model.muted.formSymmetricDifference([t.rawValue]); model.refreshPlayback() }
             TogglePad(text: "S", label: "Solo \(t.title)", on: model.solo == t.rawValue, color: .yellow) { model.solo = model.solo == t.rawValue ? nil : t.rawValue; model.refreshPlayback() }
             soundMenu(t, d).frame(minWidth: 130, maxWidth: 190)
             sourceMenu(t, d).frame(width: 92)
@@ -200,17 +215,21 @@ private struct MixerView: View {
         }
     }
 
-    private func soundMenu(_ t: StyleTrack, _ d: TrackData) -> some View {
+    private static let kits = [(0, "Standard"), (8, "Room"), (16, "Power"), (24, "Electronic"), (25, "Analog"), (32, "Jazz"), (40, "Brush"), (48, "Orchestra")]
+    static func title(_ t: StyleTrack, _ d: TrackData, _ soundName: (KorgSetIndex.Address) -> String?) -> String {
+        guard let p = d.program else { return "Not set" }
+        if let m = d.bankMSB, let l = d.bankLSB, let name = soundName(.init(msb: m, lsb: l, program: p)) { return name }
         let gm = d.bankMSB == nil || d.bankMSB == (t.isDrums ? 120 : 121)
-        let kits = [(0, "Standard"), (8, "Room"), (16, "Power"), (24, "Electronic"), (25, "Analog"), (32, "Jazz"), (40, "Brush"), (48, "Orchestra")]
-        let title: String
-        if let p = d.program {
-            // From 64 up, the second bank number points to sounds a user loaded, whose names are not in the file.
-            title = gm && (d.bankLSB ?? 0) >= 64 ? "User sound" : !gm ? "Korg \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\(p)" : t.isDrums ? (kits.first { $0.0 == p }?.1).map { "\($0) kit" } ?? "Drum kit \(p)" : GM.programs[min(127, p)]
-        } else { title = "Not set" }
+        // From 64 up, the second bank number points to sounds a user loaded, whose names are not in the file.
+        if gm, (d.bankLSB ?? 0) >= 64 { return "User sound" }
+        if !gm { return "Korg \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\(p)" }
+        return t.isDrums ? (kits.first { $0.0 == p }?.1).map { "\($0) kit" } ?? "Drum kit \(p)" : GM.programs[min(127, max(0, p))]
+    }
+    private func soundMenu(_ t: StyleTrack, _ d: TrackData) -> some View {
+        let title = Self.title(t, d, soundName)
         return Menu(title) {
             if t.isDrums {
-                ForEach(kits, id: \.0) { k in Button(k.1) { set(t, 120, k.0) } }
+                ForEach(Self.kits, id: \.0) { k in Button(k.1) { set(t, 120, k.0) } }
             } else {
                 let families = ["Piano", "Chromatic", "Organ", "Guitar", "Bass", "Strings", "Ensemble", "Brass", "Reed", "Pipe", "Lead", "Pad", "Effects", "World", "Percussive", "Noises"]
                 ForEach(families.indices, id: \.self) { f in

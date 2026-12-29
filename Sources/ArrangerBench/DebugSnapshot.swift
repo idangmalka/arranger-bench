@@ -1,12 +1,16 @@
 #if DEBUG
 import AppKit
 import BenchCore
+import SwiftUI
 
 /// Development aid: `BENCH_SNAPSHOT=<folder> ArrangerBench <files>` opens the files, draws each workspace to a PNG and exits.
-/// Needed where screen recording is not permitted. Not compiled into release builds.
+/// `BENCH_STATES=welcome,bar,...` draws only those states, see `state`. BENCH_DARK and BENCH_SMALL change the look, BENCH_CHECK runs the checks.
+/// Needed where screen recording is not permitted. Makes no sound unless BENCH_PLAY is set. Not compiled into release builds.
 enum DebugSnapshot {
     @MainActor static func runIfAsked(_ model: AppModel) {
         guard let dir = ProcessInfo.processInfo.environment["BENCH_SNAPSHOT"] else { return }
+        // The Library must not play what a picture happens to choose. This reaches no settings file.
+        UserDefaults.standard.setVolatileDomain([AppModel.playOnSelectKey: false], forName: UserDefaults.argumentDomain)
         Task {
             @MainActor func shot(_ name: String) async {
                 try? await Task.sleep(for: .seconds(1.2))
@@ -17,23 +21,42 @@ enum DebugSnapshot {
             }
             @MainActor func sheet(_ name: String) async {
                 guard let v = NSApp.windows.first(where: { $0.sheetParent != nil })?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { print("no sheet"); return }
+                // A sheet draws no background of its own, which would leave dark pictures white on white.
+                NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                v.effectiveAppearance.performAsCurrentDrawingAppearance { NSColor.windowBackgroundColor.setFill(); v.bounds.fill() }
+                NSGraphicsContext.restoreGraphicsState()
                 v.cacheDisplay(in: v.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
             }
-            @MainActor func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)); while model.busy != nil { try? await Task.sleep(for: .seconds(0.1)) } }
+            @MainActor func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)); while model.busy { try? await Task.sleep(for: .seconds(0.1)) } }
             NSApp.appearance = NSAppearance(named: ProcessInfo.processInfo.environment["BENCH_DARK"] == nil ? .aqua : .darkAqua)
             let small = ProcessInfo.processInfo.environment["BENCH_SMALL"] != nil
             NSApp.windows.first { $0.isVisible }?.setContentSize(small ? NSSize(width: 1000, height: 680) : NSSize(width: 1240, height: 800))
             if ProcessInfo.processInfo.environment["BENCH_CHECK"] != nil { await checks(model, dir); exit(0) }
+            let files = CommandLine.arguments.dropFirst().filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) }
+            if let list = ProcessInfo.processInfo.environment["BENCH_STATES"] {
+                if !files.isEmpty {
+                    model.open(files); await wait(1)
+                    print("opened to:", model.workspace.rawValue, "bars:", model.notice == nil ? 0 : 1, "earlier:", model.notice?.earlier.count ?? 0, "sheets:", NSApp.windows.filter { $0.sheetParent != nil }.count)
+                }
+                for s in list.split(separator: ",") {
+                    await state(String(s), model); try? await Task.sleep(for: .seconds(0.8))
+                    if NSApp.windows.contains(where: { $0.sheetParent != nil }) { await sheet(String(s)) } else { await shot(String(s)) }
+                    model.progress = nil; model.styleChoice = nil; model.export = nil; await wait(0.6)
+                }
+                exit(0)
+            }
+            await shot("welcome"); model.endWelcome()
             print("clean at launch:", !model.isDirty, "undo:", model.canUndo)
             await shot("empty")
-            model.open(CommandLine.arguments.dropFirst().filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0) })
+            model.open(files)
             await wait(0.5)
             if let c = model.styleChoice {
                 await wait(0.8); await sheet("style-chooser"); model.styleChoice = nil; await wait(0.6)
                 model.openStyle(c.entries[0]); await wait(0.5); model.workspace = .styles; await shot("korg-style")
             }
-            print("notice:", model.notice.map { "\($0.title) \($0.lines)" } ?? "none")
+            print("notice:", model.notice.map { "\($0.title) \($0.lines)" } ?? "none", "sheets:", NSApp.windows.filter { $0.sheetParent != nil }.count)
+            if model.notice != nil { await shot("message"); model.showsDetails = true; await shot("message-details") }
             model.notice = nil
             model.workspace = .samples
             model.autoLoop(); await wait(0.3)
@@ -64,10 +87,57 @@ enum DebugSnapshot {
         }
     }
 
+    /// One screen that is hard to reach by hand.
+    @MainActor private static func state(_ name: String, _ model: AppModel) async {
+        model.notice = nil
+        let lines = (1...12).map { "Recording \($0).wav: The file is damaged." } + ["Check the root by ear for “Low string”. The pitch was hard to read."]
+        switch name {
+        case "welcome": model.showWelcome()
+        case "bar": model.endWelcome(); model.announce("Opened 88 of 100 files", lines)
+        case "bar-details": model.endWelcome(); model.announce("Opened 88 of 100 files", lines); try? await Task.sleep(for: .seconds(0.1)); model.showsDetails = true
+        case "bar-steps": model.endWelcome(); model.announce("Exported “Grand Piano”", ["1. Copy the folder to a USB stick.", "2. Plug it into the keyboard."], reveal: URL(fileURLWithPath: "/")); try? await Task.sleep(for: .seconds(0.1)); model.showsDetails = true
+        case "bar-line": model.endWelcome(); model.announce("Nothing to match", ["Select at least two samples, or none to match them all."], warning: true)
+        case "progress": model.endWelcome(); model.progress = .init(text: "Reading and detecting pitch…", done: 40, total: 214, cancel: {})
+        case "library": model.workspace = .library
+        case "samples": model.workspace = .samples
+        case "styles": model.workspace = .styles
+        case "export-samples": model.workspace = .samples; model.export = .samples
+        case "export-style": model.workspace = .styles; model.export = .style
+        case "chooser":
+            var f = AppModel.Found(); f.korg.banks = (1...231).map { URL(fileURLWithPath: "/PCM/RAM\($0).PCM") }
+            let a = URL(fileURLWithPath: "/STYLE/BANK01.STY"), b = URL(fileURLWithPath: "/PAD/BANK01.PAD")
+            model.styleChoice = .init(entries: ["Slow Waltz", "Pop Ballad", "Bossa"].enumerated().map { .init(url: a, index: $0, name: $1) } + [.init(url: b, index: 0, name: "Shaker", isPad: true)], skipped: [], set: f)
+        case "settings":
+            // The Settings window opens only for a click in the menu, so its content is shown in the main window.
+            NSApp.windows.first { $0.isVisible }?.contentView = NSHostingView(rootView: SettingsView().environmentObject(model).frame(maxWidth: .infinity, maxHeight: .infinity))
+        default: print("unknown state", name)
+        }
+    }
+
+    /// Answers the questions that come up while `act` runs, by the real buttons, and does `during` while each is on screen.
+    @MainActor private static func answering(_ buttons: [Int], during: @escaping @MainActor () -> Void = {}, _ act: () -> Void) async -> [String] {
+        var left = buttons, asked: [String] = []
+        let t = Timer(timeInterval: 0.3, repeats: true) { _ in MainActor.assumeIsolated {
+            guard let w = NSApp.modalWindow, !left.isEmpty else { return }
+            var texts: [String] = []
+            func walk(_ v: NSView) { if let f = v as? NSTextField, !f.stringValue.isEmpty { texts.append(f.stringValue) }; v.subviews.forEach(walk) }
+            if let c = w.contentView { walk(c) }
+            asked.append(texts.first ?? "?")
+            during()
+            NSApp.stopModal(withCode: .init(NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + left.removeFirst()))
+        } }
+        RunLoop.main.add(t, forMode: .common)
+        act()
+        for _ in 0..<60 where !left.isEmpty { try? await Task.sleep(for: .seconds(0.1)) }
+        try? await Task.sleep(for: .seconds(1.2))
+        t.invalidate()
+        return asked
+    }
+
     /// Drives the app through sequences that once lost work. Plays no sound.
     @MainActor private static func checks(_ model: AppModel, _ dir: String) async {
         func pause(_ s: Double = 0.4) async { try? await Task.sleep(for: .seconds(s)) }
-        func idle() async { await pause(0.05); while model.busy != nil { await pause(0.05) }; await pause(0.1) }
+        func idle() async { await pause(0.05); while model.busy { await pause(0.05) }; await pause(0.1) }
         func check(_ ok: Bool, _ what: String) { print(ok ? "ok  " : "FAIL", what) }
         /// The topmost, leftmost editable field showing this text.
         func field(_ shown: String) -> NSTextField? {
@@ -92,7 +162,7 @@ enum DebugSnapshot {
         }
         let song = URL(fileURLWithPath: "\(dir)/song.abench"), small = URL(fileURLWithPath: "\(dir)/small.abench")
         for u in [song, small] { try? FileManager.default.removeItem(at: u) }
-        try? Project(banks: [Multisample(name: "Small", zones: [zone(9, 1)])], style: .template(), model: .pa1000).save(to: small)
+        _ = try? Project(banks: [Multisample(name: "Small", zones: [zone(9, 1)])], style: .template(), model: .pa1000).save(to: small)
 
         model.editSamples("t") { m in _ = m.add((0..<8).map { zone($0, 10) }); m.name = "Big" }
         model.projectURL = song
@@ -155,6 +225,63 @@ enum DebugSnapshot {
         check(model.style.sheet(for: .pa1000).contains("From the file."), "import notes are there at export")
         model.notice = nil; await pause()
         model.showExport(); await pause(); check(model.export == .style, "export opens"); model.export = nil
+
+        // Files that arrive while a question is on screen. The questions are the real ones, answered by their buttons.
+        await idle()
+        func work(_ n: String) { model.workspace = .samples; model.editSamples("t") { $0.name = n } }
+        func shown() -> String { model.banks[0].name }
+        work("Precious")
+        var q = await answering([2], during: { model.open([small]); check(shown() == "Precious", "nothing opens while Save Changes is on screen") }) { model.newProject() }
+        await idle()
+        check(q.first?.contains("Save the changes") == true && shown() == "Small", "the waiting file opens after Don't Save")
+        work("Precious")
+        var sent = false
+        q = await answering([1, 1], during: { if !sent { sent = true; model.open([small]) } }) { model.newProject() }
+        await idle()
+        check(q.count == 2 && shown() == "Precious" && model.isDirty, "Cancel keeps the work, and the waiting file asks again")
+
+        func orphan(_ n: String, damaged: Bool) {
+            let f = URL(fileURLWithPath: dir).appendingPathComponent("Recovery/dead-\(n)")
+            try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
+            let p = Project(banks: [Multisample(name: n, zones: [zone(1, 1), zone(2, 2)])], style: .template(), model: .pa5x), u = f.appendingPathComponent("Recovery.abench")
+            _ = try? p.save(to: u)
+            if damaged, let a = try? FileManager.default.contentsOfDirectory(at: u.appendingPathComponent("Audio"), includingPropertiesForKeys: nil).first { try? FileManager.default.removeItem(at: a) }
+        }
+        _ = await answering([2]) { model.newProject() }; await idle()
+        orphan("Rescued", damaged: false)
+        sent = false
+        q = await answering([0, 1], during: { if !sent { sent = true; model.open([small]) } }) { model.offerRecovery() }
+        await idle()
+        check(q.count == 2 && q[0].contains("Restore") && q[1].contains("Save the changes") && shown() == "Rescued" && model.isDirty, "a file sent during the restore question cannot replace the restored work")
+        _ = await answering([2]) { model.newProject() }; await idle()
+        orphan("Torn", damaged: true)
+        q = await answering([0]) { model.offerRecovery() }; await idle()
+        check(shown() == "Torn" && model.current.zones.count == 1 && model.notice?.reveal != nil, "a damaged recovery opens what is left and keeps the original")
+        q = await answering([1]) { model.offerRecovery() }
+        check(q.isEmpty, "and is not offered again")
+        _ = await answering([2]) { model.newProject() }; await idle()
+
+        // A project from an older version carries no mark, so nothing on disk said that another copy saved it.
+        let old = URL(fileURLWithPath: "\(dir)/old.abench")
+        try? FileManager.default.removeItem(at: old)
+        _ = try? Project(banks: [Multisample(name: "Old", zones: [zone(1, 1)])], style: .template(), model: .pa5x).save(to: old)
+        let j = old.appendingPathComponent("project.json")
+        if let t = try? String(contentsOf: j, encoding: .utf8) { try? t.replacingOccurrences(of: #""saved":"[^"]*""#, with: #""saved":null"#, options: .regularExpression).write(to: j, atomically: true, encoding: .utf8) }
+        model.open([old]); await idle(); await idle()
+        _ = try? Project(banks: [Multisample(name: "Theirs", zones: [zone(1, 1)])], style: .template(), model: .pa5x).save(to: old)
+        work("Mine")
+        q = await answering([1]) { model.save() }; await idle()
+        check(q.first?.contains("changed by another copy") == true && (try? Project.open(old).project.banks[0].name) == "Theirs", "a project without a mark is not overwritten silently")
+        _ = await answering([2]) { model.newProject() }; await idle()
+
+        // Only notes past the last bar: silent, but still somebody's work.
+        model.editPart("t") { $0.bars = 1; $0.tracks[0].notes = [StyleNote(tick: 480 * 40, length: 100, key: 40, velocity: 90)] }
+        let mid = URL(fileURLWithPath: "\(dir)/other.mid")
+        try? other.midi(for: .pa5x).data().write(to: mid)
+        q = await answering([1]) { model.open([mid]) }; await idle()
+        check(q.first?.contains("Save the changes") == true && model.style.hasNotes && model.style.name != "other", "a style with only hidden notes is not replaced without asking")
+        model.workspace = .styles; model.exportPart()
+        check(model.notice?.title.contains("not exported") == true, "a silent chord variation is not exported")
     }
 }
 #endif

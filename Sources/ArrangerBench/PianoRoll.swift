@@ -9,14 +9,21 @@ struct PianoRoll: View {
     @State private var box: CGRect?
     @State private var everywhere = false
     @State private var velocityDraft: Double?
+    @State private var paint: [StyleNote]?   // the notes as they would be if the pointer let go now
+    @State private var paintedTo: (tick: Int, velocity: Int)?
+    @State private var remapping = false
+    @AppStorage("showVelocity") private var showVelocity = true
     @FocusState private var focused: Bool
     private static var clipboard: (notes: [StyleNote], ppq: Int) = ([], 480)
+
+    init(selected: Set<UUID> = []) { _selected = State(initialValue: selected) }
 
     private struct Drag { var ids: Set<UUID>; var resize: Bool; var ticks = 0; var keys = 0; var copy = false }
     private let rowH: CGFloat = 14, gutter: CGFloat = 74
 
     private var cv: ChordVariation { model.cv ?? ChordVariation() }
-    private var notes: [StyleNote] { cv.tracks[model.track.rawValue].notes }
+    private var notes: [StyleNote] { paint ?? stored }
+    private var stored: [StyleNote] { cv.tracks[model.track.rawValue].notes }
     private var ppq: Int { model.style.ppq }
     private var grid: Int { model.recordGrid }   // steps per quarter note
     private var step: Int { max(1, ppq / grid) }
@@ -44,7 +51,16 @@ struct PianoRoll: View {
                         .onChange(of: model.track) { selected = []; reveal(sv) }
                         .onChange(of: model.part) { selected = []; fit(w); reveal(sv) }
                         .onChange(of: ppq) { selected = []; fit(w); reveal(sv) }
+                        // Undo can take chosen notes away. A choice of notes that are gone would keep every other note from changing.
+                        .onChange(of: stored.map(\.id)) { _, ids in if !selected.isEmpty { selected.formIntersection(ids) } }
                         .onChange(of: length) { view.clampTo(Double(length), minSpan: Double(ppq)) }
+                    }
+                    if showVelocity {
+                        Divider()
+                        HStack(spacing: 0) {
+                            Text("Velocity").font(.system(size: 10)).padding(.trailing, 5).frame(width: gutter, height: 56, alignment: .trailing).accessibilityHidden(true)
+                            velocityLane(w)
+                        }.frame(height: 56)
                     }
                     AxisScroller(view: $view, total: Double(length)).padding(.leading, gutter).padding(.vertical, 3)
                 }
@@ -52,6 +68,8 @@ struct PianoRoll: View {
         }
         .focusable().focusEffectDisabled().focused($focused)
         .onDeleteCommand(perform: deleteSelected)
+        .onExitCommand { selected = [] }
+        .sheet(isPresented: $remapping) { DrumRemapSheet(track: model.track).environmentObject(model) }
         .onMoveCommand { d in
             let (t, k) = d == .left ? (-step, 0) : d == .right ? (step, 0) : d == .up ? (0, 1) : (0, -1)
             let by = Style.move(notes.filter { selected.contains($0.id) }, ticks: t, keys: k, within: length), end = length
@@ -69,7 +87,7 @@ struct PianoRoll: View {
             Text(model.track.title).fontWeight(.semibold)
             Picker("Grid", selection: $model.recordGrid) {
                 ForEach([(1, "1/4"), (2, "1/8"), (3, "1/8 triplet"), (4, "1/16"), (6, "1/16 triplet"), (8, "1/32")], id: \.0) { Text($0.1).tag($0.0) }
-            }.fixedSize()
+            }.fixedSize().accessibilityLabel("Grid")
             Button("Quantize") {
                 let s = step, end = length
                 change("Quantize", selected.isEmpty ? Set(notes.map(\.id)) : selected) { n in
@@ -94,6 +112,7 @@ struct PianoRoll: View {
                 Button("Delete") { deleteSelected() }
             } else { Text("Click to add. Shift-drag to select, Option-drag to copy.").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             Spacer(minLength: 0)
+            Toggle(isOn: $showVelocity) { Image(systemName: "chart.bar.fill") }.toggleStyle(.button).help("Show the velocity of each note below the roll").accessibilityLabel("Show velocity")
             Button { view.zoom(1.5, total: Double(length), minSpan: Double(ppq)) } label: { Image(systemName: "minus.magnifyingglass") }.accessibilityLabel("Zoom out")
             Button { view.zoom(1 / 1.5, total: Double(length), minSpan: Double(ppq)) } label: { Image(systemName: "plus.magnifyingglass") }.accessibilityLabel("Zoom in")
         }.controlSize(.small).padding(.horizontal, 12).padding(.vertical, 6)
@@ -101,6 +120,7 @@ struct PianoRoll: View {
 
     private var trackMenu: some View {
         Menu("Track") {
+            if model.track.isDrums { Button("Remap Drums…") { remapping = true }.disabled(model.style.keysUsed(by: model.track).isEmpty); Divider() }
             Toggle("Apply to Every Section", isOn: $everywhere)
             Divider()
             Group {
@@ -145,9 +165,9 @@ struct PianoRoll: View {
             ForEach((0...127).reversed(), id: \.self) { k in
                 let drum = model.track.isDrums ? GM.drums[k] : nil
                 Text(drum ?? (k % 12 == 0 || model.track.isDrums ? noteName(k) : ""))
-                    .font(.system(size: 9)).lineLimit(1).padding(.trailing, 5)
+                    .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.8).padding(.trailing, 5)
                     .frame(width: gutter, height: rowH, alignment: .trailing)
-                    .background(model.heldKeys.contains(k) ? Color.orange.opacity(0.6) : [1, 3, 6, 8, 10].contains(k % 12) ? Color.secondary.opacity(0.18) : .clear)
+                    .background(model.heldKeys.contains(k) ? Color.accentColor.opacity(0.6) : [1, 3, 6, 8, 10].contains(k % 12) ? Color.secondary.opacity(0.18) : .clear)
                     .contentShape(Rectangle()).id(k)
                     .onTapGesture { audition(k) }
             }
@@ -178,8 +198,8 @@ struct PianoRoll: View {
                     let r = rect(n)
                     guard r.maxX > 0, r.minX < size.width, n.tick < length else { continue }
                     let p = Path(roundedRect: r, cornerRadius: 2.5)
-                    ctx.fill(p, with: .color((selected.contains(n.id) ? Color.orange : .accentColor).opacity(0.4 + 0.6 * Double(n.velocity) / 127)))
-                    ctx.stroke(p, with: .color(.primary.opacity(0.35)), lineWidth: 0.5)
+                    ctx.fill(p, with: .color(.accentColor.opacity(0.65 + 0.35 * Double(n.velocity) / 127)))
+                    if selected.contains(n.id) { ctx.stroke(Path(roundedRect: r, cornerRadius: 2.5), with: .color(.primary), lineWidth: 2) } else { ctx.stroke(p, with: .color(.primary.opacity(0.35)), lineWidth: 0.5) }
                 }
                 if let b = box { ctx.fill(Path(b), with: .color(.accentColor.opacity(0.15))); ctx.stroke(Path(b), with: .color(.accentColor), lineWidth: 1) }
             }
@@ -197,10 +217,52 @@ struct PianoRoll: View {
         }
         .frame(width: w, height: h, alignment: .topLeading).clipped()
         .contentShape(Rectangle())
+        .pointer { p in
+            guard drag == nil, let n = notes.last(where: { $0.tick < length && rect($0).insetBy(dx: -1, dy: -1).contains(p) }) else { return drag == nil ? nil : drag!.resize ? .resizeLeftRight : .closedHand }
+            return onEdge(p, rect(n)) ? .resizeLeftRight : .openHand
+        }
         .gesture(DragGesture(minimumDistance: 0).onChanged { v in dragging(v, k, rect) }.onEnded { _ in dropped() })
         .pinchZoom($view, total: Double(length), minSpan: Double(ppq))
         .onHorizontalScroll { d in view.start += d / k; view.clampTo(Double(length), minSpan: Double(ppq)) }
         .accessibilityRepresentation { accessibleNotes }
+    }
+
+    /// On the part of a note that changes its length.
+    private func onEdge(_ p: CGPoint, _ r: CGRect) -> Bool { p.x > r.maxX - min(6, r.width / 3) }
+
+    /// One stem per note. Dragging across it draws velocities, for the chosen notes if there are any.
+    private func velocityLane(_ w: CGFloat) -> some View {
+        let k = w / view.span, h: CGFloat = 56, top: CGFloat = 5
+        func y(_ v: Int) -> CGFloat { h - (h - top) * CGFloat(v) / 127 }
+        return Canvas { ctx, size in
+            for v in [64, 127] { ctx.fill(Path(CGRect(x: 0, y: y(v), width: size.width, height: 0.5)), with: .color(.secondary.opacity(0.4))) }
+            // Chosen notes last, so that a chord does not hide them.
+            for chosen in [false, true] {
+                for n in notes where n.tick < length && selected.contains(n.id) == chosen {
+                    let x = (Double(n.tick) - view.start) * k
+                    guard x > -6, x < size.width + 6 else { continue }
+                    let shade = GraphicsContext.Shading.color(chosen || selected.isEmpty ? .accentColor : .accentColor.opacity(0.4)), at = y(n.velocity)
+                    ctx.fill(Path(CGRect(x: x, y: at, width: 2, height: size.height - at)), with: shade)
+                    let dot = Path(ellipseIn: CGRect(x: x - 2, y: at - 3, width: 6, height: 6))
+                    ctx.fill(dot, with: shade)
+                    if chosen { ctx.stroke(dot, with: .color(.primary), lineWidth: 1.5) }
+                }
+            }
+        }
+        .frame(width: w, height: h).background(Color(nsColor: .textBackgroundColor)).clipped().contentShape(Rectangle())
+        .pointer { _ in .resizeUpDown }
+        .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+            if paint == nil { model.commitEdits(); focused = true; paint = stored }
+            let tick = Int(view.start + v.location.x / k), velocity = min(127, max(1, Int(((h - v.location.y) / (h - top) * 127).rounded())))
+            paint = StyleNote.painted(paint!, from: paintedTo ?? (tick, velocity), to: (tick, velocity), reach: max(1, Int(5 / k)), only: selected, within: length)
+            paintedTo = (tick, velocity)
+        }.onEnded { _ in
+            let by = Dictionary((paint ?? []).map { ($0.id, $0.velocity) }) { a, _ in a }
+            paint = nil; paintedTo = nil
+            change("Draw Velocity", Set(by.keys)) { $0.velocity = by[$0.id] ?? $0.velocity }
+        })
+        .help("Drag to draw how hard each note is played. With notes chosen, only those change.")
+        .accessibilityHidden(true)   // The notes above say their velocity and can change it.
     }
 
     /// Lets VoiceOver walk through the notes, change their pitch and delete them.
@@ -211,6 +273,8 @@ struct PianoRoll: View {
                 Text("\(model.track.isDrums ? GM.drums[n.key] ?? noteName(n.key) : noteName(n.key)), bar \(n.tick / bar + 1), beat \(n.tick % bar / beat + 1)")
                     .accessibilityValue("Velocity \(n.velocity)")
                     .accessibilityAdjustableAction { d in change("Change Pitch", [n.id]) { $0.key = min(127, max(0, $0.key + (d == .increment ? 1 : -1))) } }
+                    .accessibilityAction(named: "Louder") { change("Change Velocity", [n.id]) { $0.velocity = min(127, $0.velocity + 10) } }
+                    .accessibilityAction(named: "Softer") { change("Change Velocity", [n.id]) { $0.velocity = max(1, $0.velocity - 10) } }
                     .accessibilityAction(named: "Delete") { selected = [n.id]; deleteSelected() }
             }
         }.accessibilityElement(children: .contain).accessibilityLabel("Notes of \(model.track.title)")
@@ -237,9 +301,9 @@ struct PianoRoll: View {
             let hit = notes.last { $0.tick < length && rect($0).insetBy(dx: -1, dy: -1).contains(v.startLocation) }
             if let hit {
                 if keys.contains(.shift) { selected.formSymmetricDifference([hit.id]) } else if !selected.contains(hit.id) { selected = [hit.id] }
-                let r = rect(hit), copying = keys.contains(.option)
-                drag = Drag(ids: selected, resize: !copying && v.startLocation.x > r.maxX - min(6, r.width / 3), copy: copying)
-                audition(hit.key)
+                let copying = keys.contains(.option)
+                drag = Drag(ids: selected, resize: !copying && onEdge(v.startLocation, rect(hit)), copy: copying)
+                if !hit.isNoise { audition(hit.key) }
             } else if keys.contains(.shift) {
                 box = CGRect(origin: v.startLocation, size: .zero)
             } else {
@@ -271,7 +335,7 @@ struct PianoRoll: View {
         // Held against an edge, a move ends where it began.
         guard d.resize || by.ticks != 0 || by.keys != 0 else { return }
         if d.copy {
-            let new = result.map { StyleNote(tick: $0.tick, length: min($0.length, max(1, length - $0.tick)), key: $0.key, velocity: $0.velocity) }
+            let new = result.map { $0.copy(tick: $0.tick, length: min($0.length, max(1, length - $0.tick))) }
             model.editPart("Copy Notes") { $0.tracks[model.track.rawValue].notes += new }
             selected = Set(new.map(\.id))
         } else {
@@ -293,8 +357,8 @@ struct PianoRoll: View {
     /// Pastes at the same position, so a pattern can be carried to another section or track.
     private func paste() {
         let scale = Double(ppq) / Double(Self.clipboard.ppq)
-        let new = Self.clipboard.notes.map { StyleNote(tick: Int(Double($0.tick) * scale), length: max(1, Int(Double($0.length) * scale)), key: $0.key, velocity: $0.velocity) }
-            .filter { $0.tick < length }.map { StyleNote(tick: $0.tick, length: min($0.length, length - $0.tick), key: $0.key, velocity: $0.velocity) }
+        let new = Self.clipboard.notes.map { $0.copy(tick: Int(Double($0.tick) * scale), length: max(1, Int(Double($0.length) * scale))) }
+            .filter { $0.tick < length }.map { $0.copy(tick: $0.tick, length: min($0.length, length - $0.tick)) }
         guard !new.isEmpty else { return }
         model.editPart("Paste Notes") { $0.tracks[model.track.rawValue].notes += new }
         selected = Set(new.map(\.id))
@@ -310,5 +374,75 @@ struct PianoRoll: View {
         let middle = keys.isEmpty ? (model.track.isDrums ? 42 : model.track == .bass ? 40 : 60)
             : keys.last! - keys.first! > 20 ? keys[keys.count / 2] : (keys.first! + keys.last!) / 2
         sv.scrollTo(middle, anchor: .center)
+    }
+}
+
+extension StyleNote {
+    /// The notes after a stroke across the velocity lane. Notes within `reach` of the stroke take its height at their own place,
+    /// so a fast drag skips none. If `only` is not empty, the others stay as they are.
+    static func painted(_ notes: [StyleNote], from a: (tick: Int, velocity: Int), to b: (tick: Int, velocity: Int), reach: Int, only: Set<UUID>, within length: Int) -> [StyleNote] {
+        let low = min(a.tick, b.tick) - reach, high = max(a.tick, b.tick) + reach
+        return notes.map { n in
+            guard n.tick < length, n.tick >= low, n.tick <= high, only.isEmpty || only.contains(n.id) else { return n }
+            var n = n
+            let t = a.tick == b.tick ? 1 : min(1, max(0, Double(n.tick - a.tick) / Double(b.tick - a.tick)))
+            n.velocity = min(127, max(1, Int((Double(a.velocity) + t * Double(b.velocity - a.velocity)).rounded())))
+            return n
+        }
+    }
+}
+
+/// Moves the notes of a drum track to other keys, in every section at once: for a kit that has its sounds elsewhere.
+struct DrumRemapSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let track: StyleTrack
+    @State private var map: [Int: Int]
+    init(track: StyleTrack, map: [Int: Int] = [:]) { self.track = track; _map = State(initialValue: map) }
+    static func names(_ keys: [Int]) -> String { keys.map { k in GM.drums[k].map { "\($0) (\(noteName(k)))" } ?? noteName(k) }.joined(separator: ", ") }
+    private func name(_ k: Int) -> String { GM.drums[k] ?? "no standard name" }
+
+    var body: some View {
+        let used = model.style.keysUsed(by: track), changed = map.filter { $0.key != $0.value }, merged = model.style.keysMerged(on: track, map)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Remap Drums").font(.title2.bold())
+            Text("Moves the notes of the \(track.title) track to other keys, in every section and chord variation. The names are those of a General MIDI kit; your keyboard's kit may differ.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                    GridRow { Text("Key"); Text("Drum"); Text("Notes").gridColumnAlignment(.trailing); Text("New key"); Text("Drum"); Text("") }.font(.caption).foregroundStyle(.secondary)
+                    ForEach(used, id: \.key) { u in
+                        let to = map[u.key] ?? u.key
+                        GridRow {
+                            Text(noteName(u.key)).monospacedDigit()
+                            Text(name(u.key)).lineLimit(1)
+                            Text("\(u.count)").monospacedDigit()
+                            ValueField(label: "New key for \(noteName(u.key))", value: to, range: 0...127, isKey: true, step: { map[u.key] = min(127, max(0, (map[u.key] ?? u.key) + $0)) }) { map[u.key] = $0 }
+                            Text(name(to)).lineLimit(1).fontWeight(to == u.key ? .regular : .semibold).frame(width: 110, alignment: .leading)
+                            Button { model.stylePlayer.audition(to, track: track, program: model.cv?.tracks[track.rawValue].program) } label: { Image(systemName: "speaker.wave.2") }
+                                .buttonStyle(.borderless).help("Hear the new key on the Mac's kit").accessibilityLabel("Hear \(noteName(to))").disabled(model.playing)
+                        }
+                        if let others = merged[u.key] {
+                            GridRow {
+                                HStack(spacing: 5) { WarningMark(); Text("Also used by \(Self.names(others)). Hits at the same time become one.") }
+                                    .font(.caption).fixedSize(horizontal: false, vertical: true).gridCellColumns(6)
+                            }
+                        }
+                    }
+                }.padding(.trailing, 14).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 380)
+            HStack {
+                Button("Reset") { map = [:] }.disabled(changed.isEmpty)
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Remap") {
+                    // The last key may still be being typed.
+                    model.commitEdits()
+                    let map = map
+                    model.editStyle("Remap Drums") { $0.remapKeys(of: track, map) }
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(20).frame(width: 540)
     }
 }

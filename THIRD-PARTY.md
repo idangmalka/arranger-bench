@@ -1,6 +1,10 @@
 # Third-party notices
 
-Arranger Bench reads Korg `.STY` and `.PCM` files using what was learned from [korg-set-builder](https://github.com/e0534131896-eng/korg-set-builder): the container layout, the compression, and the place of the sounds, the tempo and the sample fields.
+Arranger Bench reads Korg `.STY`, `.PAD`, `.PRF`, `.PCG`, `.KMP` and `.PCM` files using what was learned from [korg-set-builder](https://github.com/e0534131896-eng/korg-set-builder): the container layout, the compression, and the place of the sounds, the tempo and the sample fields.
+
+Facts about the Pa5X's own files, `RAM.KMP` and RX noises came from the public projects `aczwink/KORG-Tools`, `Hogzzmeade/pa5x-set-tool` and `phamgia75/AIArranger`. No code of theirs is used.
+
+The licence of korg-set-builder:
 
 MIT License
 

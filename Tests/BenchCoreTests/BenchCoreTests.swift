@@ -228,10 +228,11 @@ final class FileTests: XCTestCase {
         XCTAssertEqual(r.warnings, []); XCTAssertEqual(r.project.style, s); XCTAssertEqual(r.project.model, .pa5x)
         XCTAssertEqual(r.project.banks[0], m); XCTAssertEqual(r.project.banks[1].zones.map(\.channels), m.zones.map(\.channels))
         let audio = try FileManager.default.contentsOfDirectory(at: u.appendingPathComponent("Audio"), includingPropertiesForKeys: nil)
-        XCTAssertEqual(audio.count, 6)
-        try Data([1, 2, 3]).write(to: audio[0])
+        XCTAssertLessThan(audio.count, 6, "equal audio is stored once")
+        // The stereo sample, which both multisamples share.
+        try Data([1, 2, 3]).write(to: audio.first { $0.pathExtension == "f32" && (try? Data(contentsOf: $0).count) == m.zones[1].frames * 8 }!)
         let hurt = try Project.open(u)
-        XCTAssertEqual(hurt.warnings.count, 1); XCTAssertEqual(hurt.project.banks.reduce(0) { $0 + $1.zones.count }, 5)
+        XCTAssertEqual(hurt.warnings.count, 2); XCTAssertEqual(hurt.project.banks.map(\.zones.count), [2, 2])
         try Data("{}".utf8).write(to: u.appendingPathComponent("project.json")); XCTAssertThrowsError(try Project.open(u))
     }
     func testSoundFontRoundTrip() throws {
@@ -525,6 +526,26 @@ final class PlayerTests: XCTestCase {
         let heard = try render([]), silent = try render([1, 2])
         XCTAssertGreaterThan(heard.first, 0.01); XCTAssertGreaterThan(heard.later, 0.01, "should still sound on the third pass")
         XCTAssertLessThan(silent.first, 0.001)
+    }
+    /// The import note promises that RX noises are not heard: not from the start, and not when an edit starts the loop again in the middle.
+    func testNoisesAreNotHeard() throws {
+        for noise in [true, false] {
+            var s = Style.template(); s.bpm = 240
+            var cv = s.parts[PartID(.variation, 1)]!; cv.bars = 2
+            cv.tracks[3].program = 19; cv.tracks[3].notes = [StyleNote(tick: 0, length: 3840, key: 60, velocity: 110, isNoise: noise)]
+            cv.tracks[1].notes = [StyleNote(tick: 0, length: 200, key: 38, velocity: 120, isNoise: noise)]
+            s.parts[PartID(.variation, 1)] = cv
+            let p = StylePlayer(), fmt = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!, buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 512)!
+            try p.engine.enableManualRenderingMode(.offline, format: fmt, maximumFrameCount: 512)
+            for pass in ["start", "restart"] {
+                let e = expectation(description: "on"); p.play(s, part: PartID(.variation, 1)) { XCTAssertNil($0); e.fulfill() }; wait(for: [e], timeout: 10)
+                var top: Float = 0
+                for _ in 0..<40 { _ = try p.engine.renderOffline(512, to: buf); for k in 0..<Int(buf.frameLength) { top = max(top, abs(buf.floatChannelData![0][k])) } }
+                if noise { XCTAssertLessThan(top, 0.001, pass) } else { XCTAssertGreaterThan(top, 0.005, pass) }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+            p.stop()
+        }
     }
     func testHeldNotesSurviveStartAndEdits() throws {
         var s = Style.template(); s.bpm = 240

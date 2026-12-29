@@ -245,7 +245,10 @@ public enum Korg {
         public var files: [(path: String, data: Data)] = []
         /// The multisamples to load on the keyboard, in order.
         public var items: [(file: String, about: String)] = []
+        /// What will be missing, changed or refused.
         public var notes: [String] = []
+        /// Facts about how the export is arranged. Nothing is wrong with these.
+        public var info: [String] = []
         public var audioBytes = 0
     }
 
@@ -254,12 +257,15 @@ public enum Korg {
     public static func export(_ list: [Multisample], named bank: String, for model: KeyboardModel) throws -> Export {
         let list = list.filter { !$0.zones.isEmpty }
         guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
-        var out = Export(), stems = Set<String>(), names = Set<String>(), number = 0, layered = false, stereoUsed = false
+        var out = Export(), stems = Set<String>(), names = Set<String>(), number = 0, layered = false, stereoUsed = false, short: [String] = [], count = 0
         let folder = fileStem(bank, 8)
         for ms in list {
             let layers = ms.layers(), stereo = ms.zones.contains(where: \.isStereo)
             layered = layered || layers.count > 1
             stereoUsed = stereoUsed || stereo
+            out.notes += oscillatorNote(ms.name, layers: layers.count, sides: stereo ? 2 : 1, for: model).map { [$0] } ?? []
+            let faults = ms.velocityFaults()
+            out.notes += faults.silent.map { [$0] } ?? []; out.info += faults.doubled.map { [$0] } ?? []
             // Names are cut to 16 characters, so two long ones can end up the same. The keyboard lists them by name.
             // One number serves the whole multisample, so its layers and sides stay together.
             var tag = "", again = 2
@@ -272,18 +278,8 @@ public enum Korg {
             names.formUnion(titles())
             for (ln, layer) in layers.enumerated() {
                 let zones = try layer.indices.map { try prepare(ms.zones[$0], &out.notes) }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
-                // KMP plays one sample per key. Where zones overlap, the narrower one is the special case, so it wins.
-                var owner = [Int?](repeating: nil, count: 128)
-                for (i, z) in zones.enumerated() {
-                    for k in z.low...max(z.low, z.high) { if let o = owner[k], zones[o].high - zones[o].low <= z.high - z.low { continue }; owner[k] = i }
-                }
-                for (i, z) in zones.enumerated() {
-                    guard owner.contains(i) else {
-                        throw FormatError("In “\(ms.name)”, “\(z.name)” is hidden behind other samples on the same keys. Use Map > Auto Map or Drum Map, or give them different velocity ranges.")
-                    }
-                    let lost = (z.low...max(z.low, z.high)).filter { owner[$0] != i }
-                    if let a = lost.first, let b = lost.last { out.notes.append("“\(z.name)” overlaps another sample, so it does not play on some keys from \(noteName(a)) to \(noteName(b)). A Korg multisample has one sample per key.") }
-                }
+                let owner = try owners(zones, in: ms.name, &out.notes)
+                short += zones.filter(\.hasShortLoop).map(\.name)
                 let topKey = owner.lastIndex { $0 != nil }!
                 let layerMark = layers.count > 1 ? "\(ln + 1)" : ""
                 // One stem for both sides, so a stereo pair shares its name. Eight characters is the format's limit.
@@ -300,7 +296,7 @@ public enum Korg {
                         let f = written[index] ?? String(format: "MS%03d%03d.KSF", number % 1000, written.count)
                         if written[index] == nil {
                             out.files.append(("\(folder)/\(file)/\(f)", ksf(name: z.name, samples: audio, sampleRate: z.sampleRate, loop: z.validLoop, number: written.count)))
-                            out.audioBytes += audio.count * 2
+                            out.audioBytes += audio.count * 2; count += 1
                             written[index] = f
                         }
                         regions.append((z.root, top, z.tune, z.korgLevel, z.fixedPitch, f))
@@ -323,17 +319,54 @@ public enum Korg {
                 }
             }
         }
-        if layered { out.notes.append("Each velocity layer is its own multisample. Set the velocity ranges below in the keyboard's Sound Edit.") }
-        if stereoUsed { out.notes.append("Stereo samples became left and right multisample pairs.") }
-        if let mb = model.sampleMemoryMB, out.audioBytes > mb * 1_048_576 {
-            out.notes.append("This needs \(out.audioBytes / 1_048_576) MB, more than the \(mb) MB of sample memory in a \(model.rawValue).")
-        }
+        if layered { out.info.append("Each velocity layer is its own multisample. Set the velocity ranges listed here in the keyboard's Sound Edit.") }
+        if stereoUsed { out.info.append("Stereo samples became left and right multisample pairs.") }
+        out.notes += limitNotes(samples: count, bytes: out.audioBytes, shortLoops: short, for: model)
         if model.writesKSC {
             let names = out.items.map { ($0.file as NSString).lastPathComponent }
             out.files.append(("\(folder).KSC", Data((["#KORG Script Version 1.0"] + names).joined(separator: "\r\n").appending("\r\n").utf8)))
         }
         var seen = Set<String>()
         out.notes = out.notes.filter { seen.insert($0).inserted }
+        return out
+    }
+
+    /// Which zone plays on each key. A Korg multisample has one sample per key, so where zones overlap,
+    /// the narrower one is the special case and wins. Expects the zones of one velocity layer, sorted by key.
+    static func owners(_ zones: [Zone], in name: String, _ notes: inout [String]) throws -> [Int?] {
+        var owner = [Int?](repeating: nil, count: 128)
+        for (i, z) in zones.enumerated() {
+            for k in z.low...max(z.low, z.high) { if let o = owner[k], zones[o].high - zones[o].low <= z.high - z.low { continue }; owner[k] = i }
+        }
+        for (i, z) in zones.enumerated() {
+            guard owner.contains(i) else {
+                throw FormatError("In “\(name)”, “\(z.name)” is hidden behind other samples on the same keys. Use Map > Auto Map or Drum Map, or give them different velocity ranges.")
+            }
+            let lost = (z.low...max(z.low, z.high)).filter { owner[$0] != i }
+            if let a = lost.first, let b = lost.last { notes.append("“\(z.name)” overlaps another sample, so it does not play on some keys from \(noteName(a)) to \(noteName(b)). A Korg multisample has one sample per key.") }
+        }
+        return owner
+    }
+
+    /// A Sound has a fixed number of oscillators, and a layer that finds none stays silent.
+    public static func oscillatorNote(_ name: String, layers: Int, sides: Int, for model: KeyboardModel) -> String? {
+        guard let most = model.maxOscillators, layers * sides > most else { return nil }
+        return "“\(name)” needs \(layers * sides) oscillators (\(layers) velocity layers\(sides == 2 ? ", left and right" : "")), but a Sound has \(most). Use fewer velocity layers."
+    }
+    /// What the keyboard's own limits say about an export as a whole. Memory counts samples as they are, not compressed.
+    public static func limitNotes(samples: Int, bytes: Int, shortLoops: [String], for model: KeyboardModel) -> [String] {
+        var out: [String] = []
+        if let most = model.maxSamples, samples > most {
+            out.append("This holds \(samples.formatted()) samples, more than the \(most.formatted()) a \(model.rawValue) can keep. Export it in parts.")
+        }
+        if let mb = model.sampleMemoryMB, bytes > mb * 1_048_576 {
+            out.append("This needs \((bytes + 1_048_575) / 1_048_576) MB, more than the \(mb) MB of sample memory in a \(model.rawValue)."
+                + (model.compressesSamples && bytes <= mb * 2_097_152 ? " It may fit if the keyboard compresses the samples, which lowers their quality for good." : ""))
+        }
+        let names = NSOrderedSet(array: shortLoops).array as? [String] ?? []
+        if model.compressesSamples, let first = names.first {
+            out.append("“\(first)”\(names.count > 1 ? " and \(names.count - 1) more have loops" : " has a loop") shorter than \(KeyboardModel.shortestLoop) samples. The keyboard cannot compress \(names.count > 1 ? "them" : "it"), so leave Compression off.")
+        }
         return out
     }
 
@@ -362,5 +395,7 @@ public enum Korg {
 }
 
 extension Zone {
+    /// Korg's compression refuses a loop this short.
+    public var hasShortLoop: Bool { validLoop.map { $0.length < KeyboardModel.shortestLoop } ?? false }
     mutating func fadeOutIfUnlooped() { if validLoop == nil { fadeOut(ms: 20) } }
 }
