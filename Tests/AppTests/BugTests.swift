@@ -128,7 +128,7 @@ final class CoreFaultTests: XCTestCase {
         let base = dir.appendingPathComponent("s"), dead = RecoveryStore(base: base)
         try Project(banks: [Multisample(name: "x", zones: [smallZone("a")])], style: .template(), model: .pa5x).save(to: dead.url)
         let j = dead.url.appendingPathComponent("project.json")
-        try String(contentsOf: j, encoding: .utf8).replacingOccurrences(of: "\"version\":2", with: "\"version\":3").write(to: j, atomically: true, encoding: .utf8)
+        try String(contentsOf: j, encoding: .utf8).replacingOccurrences(of: "\"version\":3", with: "\"version\":4").write(to: j, atomically: true, encoding: .utf8)
         let kept = try RecoveryStoreTests.copy(dead, into: base), store = RecoveryStore(base: base), m = AppModel()
         _ = kept
         let o = try XCTUnwrap(store.orphans().first)

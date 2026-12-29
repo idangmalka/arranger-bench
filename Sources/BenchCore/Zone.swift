@@ -261,15 +261,20 @@ public extension Multisample {
     /// Layers with separate velocity ranges are each split on their own; otherwise all zones share one split.
     /// Samples without a pitch that lie on a key of their own beyond the others stay there.
     mutating func autoMap() {
+        besideParked { $0.mapByRoot() }
+        zones.sort { ($0.velLow, $0.low) < ($1.velLow, $1.low) }
+    }
+    /// Lays out the others and leaves the keys of the parked ones to them.
+    private mutating func besideParked(_ map: (inout Multisample) -> Void) {
         let aside = parked
-        guard !aside.isEmpty else { return mapByRoot() }
+        guard !aside.isEmpty else { return map(&self) }
         let out = zones.filter { aside.contains($0.id) }
         zones.removeAll { aside.contains($0.id) }
         let top = zones.map(\.root).max() ?? 127
-        mapByRoot()
+        map(&self)
         let low = out.map(\.low).filter { $0 < top }.max(), high = out.map(\.low).filter { $0 > top }.min()
         for i in zones.indices { zones[i].low = max(zones[i].low, (low ?? -1) + 1); zones[i].high = max(zones[i].low, min(zones[i].high, (high ?? 128) - 1)) }
-        zones = (zones + out).sorted { ($0.velLow, $0.low) < ($1.velLow, $1.low) }
+        zones += out
     }
 
     /// Samples without a pitch that were put on a key of their own, below or above all the others of a pitched instrument.
@@ -342,15 +347,23 @@ public extension Multisample {
         if pitched.count == new.count, isAutoMapped { zones += new; layerByName(); autoMap(); return [] }
         var free = Set(0...127)
         for z in zones { free.subtract(z.low...max(z.low, z.high)) }
-        var left: [Zone] = []
-        for var z in new {
-            let hasPitch = z.hasPitch
-            if hasPitch, free.contains(z.root) {
+        var left: [Zone] = [], keys: [Int: Int] = [:]
+        // In a drum kit a new drum goes by its name, whatever pitch was found in it, and soft and hard hits of it share a key.
+        let isKit = zones.allSatisfy { $0.low == $0.high }
+        func isDrum(_ z: Zone) -> Bool { !z.hasPitch || isKit && Self.isNamedAsDrum(z) }
+        var lead = Array(new.indices), given = new
+        for g in isKit ? Self.takePlaces(new, drums: true) : [] where g.allSatisfy({ isDrum(new[$0]) && new[$0].velLow == 1 && new[$0].velHigh == 127 }) {
+            for (n, i) in g.enumerated() { lead[i] = g[0]; given[i].velLow = n * 127 / g.count + 1; given[i].velHigh = (n + 1) * 127 / g.count }
+        }
+        for (i, var z) in given.enumerated() {
+            let isDrum = isDrum(z)
+            if let k = keys[lead[i]] { z.low = k; z.high = k; z.root = k; z.tune = 0; zones.append(z); continue }
+            if !isDrum, free.contains(z.root) {
                 while z.low < z.root, !Set(z.low...z.root).isSubset(of: free) { z.low += 1 }
                 while z.high > z.root, !Set(z.root...z.high).isSubset(of: free) { z.high -= 1 }
-            } else if !hasPitch, let k = SampleNames.drumKeys(z.name).first(where: free.contains) ?? (36...127).first(where: free.contains) ?? (0..<36).last(where: free.contains) {
-                z.low = k; z.high = k; z.root = k
-            } else { left.append(z); continue }
+            } else if isDrum, let k = SampleNames.drumKeys(z.name).first(where: free.contains) ?? (36...127).first(where: free.contains) ?? (0..<36).last(where: free.contains) {
+                z.low = k; z.high = k; z.root = k; z.tune = 0; keys[lead[i]] = k
+            } else { left.append(new[i]); continue }
             free.subtract(z.low...z.high)
             zones.append(z)
         }
@@ -437,7 +450,11 @@ public extension Multisample {
         if let big = groups.first(where: { $0.value.count > 127 }) {
             throw FormatError("\(big.value.count) samples share the root key \(noteName(big.key)). At most 127 can be layered; set their root keys first.")
         }
-        for idx in groups.values {
+        besideParked { $0.stackByLoudness() }
+        zones.sort { ($0.low, $0.velLow) < ($1.low, $1.velLow) }
+    }
+    private mutating func stackByLoudness() {
+        for idx in Dictionary(grouping: zones.indices, by: { zones[$0].root }).values {
             let loud = Dictionary(uniqueKeysWithValues: idx.map { ($0, zones[$0].loudnessDb) })
             for (n, i) in idx.sorted(by: { loud[$0]! < loud[$1]! }).enumerated() {
                 zones[i].velLow = n * 127 / idx.count + 1
@@ -445,7 +462,6 @@ public extension Multisample {
             }
         }
         splitByRoot()
-        zones.sort { ($0.low, $0.velLow) < ($1.low, $1.velLow) }
     }
 
     /// The names of the samples, told apart where several have the same one or none: by root key, then by velocity, then by number.

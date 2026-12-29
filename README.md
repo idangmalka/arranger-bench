@@ -33,7 +33,7 @@ Open a whole `.KST` or `.SET` folder, or only its `PCM` folder, and every record
 - **Equal names** are told apart by folder, root key or number.
 - **Map** by root key, as a drum kit, or as velocity layers by loudness.
   In a drum kit, samples named after a drum go to that drum's General MIDI key: a kick to C2, a snare to D2, a closed hi-hat to F#2. The names decide this, so check them.
-  Samples whose names differ only in how hard they were played, such as "soft" and "hard" or "v1" and "v2", share their keys as velocity layers. If several samples have one root key and nothing tells them apart, the app says so and offers to make layers by loudness.
+  Samples whose names differ only in how hard they were played, such as "soft" and "hard" or "v1" and "v2", share their keys as velocity layers. The slices of a loop keep their order. If several samples have one root key and nothing tells them apart, the app says so and offers to make layers by loudness.
 - **Edit** level, attack, fades, trims and loops. You can zoom to the loop points and see the join.
 - **Play** with the mouse, a MIDI keyboard, or the Mac's own keys: **Musical Typing (⌘K)** has the same keys as in Logic Pro.
   A to ' are the white keys and the row above has the black ones. Z and X change the octave, C and V the velocity, 1 and 2 bend the pitch, 3 to 8 set the modulation, and Tab is the sustain pedal.

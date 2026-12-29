@@ -859,7 +859,7 @@ final class AppModel: ObservableObject {
             // Reasons that are already there came first, but a reader looks for what is wrong with these files.
             news.problems = lines + news.problems; news.aside += aside
             if beside, !none, news.action == nil || news.style != nil && news.action?.title == "Show Checklist" { news.action = .init(title: "Show Samples") { [weak self] in self?.workspace = .samples } }
-            if news.action == nil, !crowded(r.zones).isEmpty { news.action = .init(title: "Make Velocity Layers") { [weak self] in self?.layerByLoudness() } }
+            if news.action == nil, !crowded(r.zones).isEmpty { news.action = layers(for: r.zones) }
             guard !news.problems.isEmpty || !news.aside.isEmpty || beside else { return keep(news) }
             tell(news)
         }
@@ -877,6 +877,15 @@ final class AppModel: ObservableObject {
     }
     /// Of these samples, the roots they share with others although only one can lie on that key.
     private func crowded(_ zones: [Zone]) -> [Int] { let new = Set(zones.map(\.id)); return current.crowdedRoots.filter { r in current.zones.contains { $0.root == r && new.contains($0.id) } } }
+    /// Makes the layers where these samples are, even if another multisample is on screen by then.
+    private func layers(for zones: [Zone]) -> Notice.Action {
+        let ids = Set(crowded(zones).flatMap { r in current.zones.filter { $0.root == r }.map(\.id) })
+        return .init(title: "Make Velocity Layers") { [weak self] in
+            guard let self, let at = banks.firstIndex(where: { $0.zones.contains { ids.contains($0.id) } }) else { return }
+            if bank != at { commitEdits(); bank = at; selectFirst(of: banks[at].zones.filter { ids.contains($0.id) }) }
+            workspace = .samples; layerByLoudness()
+        }
+    }
     /// Several recordings of one note: layers if their names say how hard they were played, and otherwise a warning.
     private func tellAboutTakes(of zones: [Zone], _ lines: inout [String], _ aside: inout [String]) {
         let new = Set(zones.map(\.id)), mine = current.zones.filter { new.contains($0.id) }
@@ -884,14 +893,14 @@ final class AppModel: ObservableObject {
         if made > 0 { aside.append("By their names, \(made == 1 ? "one note has" : "\(made) notes have") soft and loud recordings. They became velocity layers.") }
         let r = crowded(zones)
         guard !r.isEmpty else { return }
-        lines.append("\(r.count == 1 ? "\(noteName(r[0])) has" : "\(r.count) notes have") more than one recording: \(r.prefix(8).map { k in "\(noteName(k)) (\(current.zones.count { $0.root == k }))" }.joined(separator: ", "))\(r.count > 8 ? " and \(r.count - 8) more" : ""). Only one can lie on its own key, so the others are on keys beside it and sound wrong there. If they are soft and loud recordings, make velocity layers of them.")
+        lines.append("\(r.count == 1 ? "\(noteName(r[0])) has" : "\(r.count) notes have") more than one recording: \(r.prefix(8).map { k in "\(noteName(k)) (\(current.zones.count { $0.root == k }))" }.joined(separator: ", "))\(r.count > 8 ? " and \(r.count - 8) more" : ""). Only one can play on its own key. The others are on keys beside it, where they sound wrong, or are not heard at all. If they are soft and loud recordings, make velocity layers of them.")
     }
     /// For a mixed batch in which most samples have no pitch.
     static func kitLine(_ zones: [Zone]) -> String {
         // A kick or a tom can seem to have a pitch, so only the sure ones are named.
         let pitched = zones.filter { $0.rootFromFile || $0.detected?.isUncertain == false }, one = pitched.count == 1
         let what = "Most of these \(zones.count) samples have no clear pitch, so all were laid out as a drum kit: each at its own pitch on a key of its own."
-        if Multisample.isNamedAsKit(zones), !Multisample.isMostlyUnpitched(zones) { return "By their names these are drums, so they were laid out as a drum kit: each at its own pitch, on the key a General MIDI kit has it on. To play them as notes, choose Map > Auto Map by Root Key." }
+        if Multisample.isNamedAsKit(zones), !Multisample.isMostlyUnpitched(zones) { return "By their names these are drums, so they were laid out as a drum kit: each at its own pitch, on the key a General MIDI kit has it on. If they are notes after all, select them all, choose Detect Pitch, and then Map > Auto Map by Root Key." }
         return pitched.isEmpty ? what : what + " \(names(pitched)) \(one ? "has" : "have") a pitch. To play \(one ? "it" : "them") as notes, open \(one ? "it" : "them") in a multisample of \(one ? "its" : "their") own."
     }
     static func unpitchedLine(_ zones: [Zone], in made: Multisample) -> String {
@@ -1291,8 +1300,10 @@ final class AppModel: ObservableObject {
     /// Keys as this app gives them out itself, so other keys lose nothing.
     private static func isOwnLayout(_ zones: [Zone]) -> Bool {
         guard zones.allSatisfy({ $0.velLow == 1 && $0.velHigh == 127 }) else { return false }
-        var drums = Multisample(name: "", zones: zones)
-        return drums.isAutoMapped || drums.mapDrums().isEmpty && zip(drums.zones, zones).allSatisfy { $0.low == $1.low && $0.high == $1.high && $0.root == $1.root }
+        return Multisample(name: "", zones: zones).isAutoMapped || [true, false].contains { byName in
+            var drums = Multisample(name: "", zones: zones)
+            return drums.mapDrums(byName: byName).isEmpty && zip(drums.zones, zones).allSatisfy { $0.low == $1.low && $0.high == $1.high && $0.root == $1.root }
+        }
     }
     private func place(_ zones: [Zone], _ request: AddRequest, _ maps: [[Zone]]?) {
         let given = request.name.trimmingCharacters(in: .whitespaces), name = given.isEmpty ? Multisample.unnamed : request.name
@@ -1350,7 +1361,7 @@ final class AppModel: ObservableObject {
         if !mystery.isEmpty, mystery.count < zones.count { lines.append(Multisample.isKit(zones) && (request.place != .currentMultisample || current.zones.count == zones.count) ? Self.kitLine(zones) : Self.unpitchedLine(mystery, in: current)) }
         var aside: [String] = []
         if maps == nil { tellAboutTakes(of: zones, &lines, &aside) }
-        let offer = maps == nil && !crowded(zones).isEmpty ? Notice.Action(title: "Make Velocity Layers") { [weak self] in self?.layerByLoudness() } : nil
+        let offer = maps == nil && !crowded(zones).isEmpty ? layers(for: zones) : nil
         if !lines.isEmpty { announce("Added \(many(zones.count, "recording"))", lines + aside, warning: true, action: offer) } else if !aside.isEmpty { announce("Added \(many(zones.count, "recording"))", aside, warning: false) }
     }
 

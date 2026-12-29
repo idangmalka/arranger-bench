@@ -21,10 +21,10 @@ public enum SavedMark: Equatable, Sendable {
 /// An audio file is named after its content and never changes. So a save adds the files that are new, then replaces
 /// project.json in one step, then removes what is no longer needed. If the app ends anywhere in between, project.json and
 /// every file it names are whole. Before each of the last two steps the disk is told to write out all it holds back, so the
-/// same should be true if the power fails, as far as the disk obeys. Version 1 kept each sample in Audio/<sample id>.f32; it can still be opened.
+/// same should be true if the power fails, as far as the disk obeys. Version 1 kept each sample in Audio/<sample id>.f32; it can still be opened. Version 3 has Chord Tables that were set by hand, which version 2 would lose.
 public struct Project: Equatable, Sendable, Codable {
     public static let fileExtension = "abench"
-    static let currentVersion = 2
+    static let currentVersion = 3
     public var version = Project.currentVersion
     public var banks: [Multisample]
     public var style: Style

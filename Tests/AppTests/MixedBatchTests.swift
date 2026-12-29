@@ -49,6 +49,21 @@ import BenchCore
         XCTAssertEqual(n.action?.title, "Make Velocity Layers"); n.action?.run()
         XCTAssertTrue(m.current.crowdedRoots.isEmpty); XCTAssertEqual(try zone(m, "b").low, try zone(m, "c").low); XCTAssertNotEqual(try zone(m, "b").velLow, try zone(m, "c").velLow)
         m.undo(); XCTAssertEqual(m.current.crowdedRoots, [60])
+        // The button works on what it speaks of, also when something else is on screen by then.
+        let at = m.bank; m.addMultisample(copy: false); XCTAssertNotEqual(m.bank, at)
+        n.action?.run(); XCTAssertEqual(m.bank, at); XCTAssertTrue(m.current.crowdedRoots.isEmpty)
+    }
+    func testSlicesNamedAfterADrumKeepTheirOrder() {
+        let r = (0..<4).map { Recording(left: SampleRef(bank: 0, sample: $0), name: "Ride Loop(0\($0))", rate: 44100, frames: 400) }
+        let clips = Dictionary(uniqueKeysWithValues: r.map { r -> (SampleRef, LibraryProposal.Clip) in let z = Zone(name: r.name, sampleRate: 44100, channels: [[Float](repeating: 0.1, count: 400)]); return (r.id, .init(zone: z, standing: nil, root: RootGuess(z, note: nil))) })
+        for kind in [RecordingGroup.Kind.slices, .folder] {
+            var c = Catalog(); c.recordings = r
+            var p = LibraryProposal(place: .newMultisample, catalog: c, group: RecordingGroup(id: "g", kind: kind, name: "Ride Loop", members: [0, 1, 2, 3]), clips: clips, failures: [], bankNames: ["A"], marked: { _ in false }, order: r)
+            for _ in 0..<2 {
+                XCTAssertEqual(p.multisamples[0].zones.sorted { $0.name < $1.name }.map(\.low), kind == .slices ? [36, 37, 38, 39] : [51, 59, 36, 37])
+                p.makeDrumKit()
+            }
+        }
     }
     func testDrumsWithAPitchAreAKitByTheirNames() async throws {
         let m = try await open([file("Kick.wav", hz: 65.4), file("Tom Low.wav", hz: 98), file("Snare.wav", hz: nil), file("Tom High.wav", hz: 196)])

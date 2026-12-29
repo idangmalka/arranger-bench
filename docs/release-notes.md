@@ -16,7 +16,7 @@ You only need to do this once per version.
 
 - **Drums go to their usual keys.** Samples named after a drum land on its General MIDI key: kick on C2, snare on D2, closed hi-hat on F#2. The names decide this, so check them.
 - **Soft and hard takes** of one note or drum, by their names, share its key as velocity layers.
-- **Several samples on one root key** are pointed out, with a button that makes velocity layers.
+- **Several samples on one root key** at the same velocities are pointed out, with a button that makes velocity layers.
 - **A noise among notes** no longer takes keys from them. It gets a key of its own, and its row is marked.
 - **A WAV or AIFF that breaks off** opens, with a note of how much is there and how much there should be.
 - **Files with the same name** are told apart by their folder, root key or number.
@@ -28,7 +28,7 @@ You only need to do this once per version.
 - **Event list** beside the piano roll: position, note, length, velocity and controllers of a track, all of them editable.
 - **Chord Table, NTT and key range** can be edited, and are saved in `.STY` and `.STG` files. Only NTT values seen in real files are offered.
 - **Built-in sounds have names,** from the sound lists in Korg's manuals for the keyboard you chose. What is not in a list stays a number.
-- **Warnings while you edit:** the checklist now says what an export for your keyboard would leave out or change, and whether a style can still be saved in its own Korg format.
+- **Warnings while you edit:** the checklist now says what an export for your keyboard would leave out or change. A line above the editor says when a Korg style can no longer be saved in its own format.
 - **Strumming commands** can be moved, repeated and cut in a Korg style bank. New ones still can't be saved.
 
 ## Library
@@ -36,6 +36,10 @@ You only need to do this once per version.
 - **Check by Ear is about a fifth shorter:** 3,315 instead of 4,184 recordings on one large set, and the best guess is right more often. After the update the app searches your compressed recordings once more. What you chose by ear stays.
 - **A recording that is not on the list can still be wrong.** None of 971 was that could be compared with an uncompressed copy. In a harder test with recordings unlike those the app learned from, 4 of 1,760 were, about 1 in 440. All of them come from one set.
 - **The search narrows the instruments too**, and the background search waits while you listen.
+
+## Projects
+
+- Projects saved by this version cannot be opened by older ones. Older projects open here.
 
 ## Screens
 

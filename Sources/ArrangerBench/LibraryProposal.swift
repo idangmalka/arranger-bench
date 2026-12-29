@@ -22,8 +22,11 @@ struct LibraryProposal: Identifiable {
     private(set) var isUnpitched = false
     private let catalog: Catalog, clips: [SampleRef: Clip]
     private var group: RecordingGroup?
+    /// The slices of a loop keep their order, whatever it is called.
+    private let isLoop: Bool
 
     init(place: AddRequest.Place, catalog: Catalog, group: RecordingGroup?, clips: [SampleRef: Clip], failures: [LibraryExport.Failure], bankNames: [String], marked: (Recording) -> Bool, order: [Recording]) {
+        isLoop = group?.kind == .slices
         self.place = place; self.catalog = catalog; self.clips = clips; self.failures = failures
         var some = group
         some?.members = group?.members.filter { clips[catalog.recordings[$0].id] != nil } ?? []
@@ -77,11 +80,11 @@ struct LibraryProposal: Identifiable {
             source = group.kind == .keyMap ? "Keys come from the set's own key map." : "Notes come from the names, the octave from the sound."
         } else {
             let pitched = tagged.filter { $0.1.root?.note != nil }.count
-            let drums = place == .newDrumKit || pitched * 2 < tagged.count || Multisample.isNamedAsKit(on.map { Zone(name: $0.name, sampleRate: 44100, channels: []) })
+            let drums = place == .newDrumKit || pitched * 2 < tagged.count || !isLoop && Multisample.isNamedAsKit(on.map { Zone(name: $0.name, sampleRate: 44100, channels: []) })
             // The layout goes by the real names.
             var tags: [UUID: String] = [:]
             isDrums = drums
-            source = drums ? "A key for each drum, by its name where that says which one it is, and each at its own pitch." : "Root keys come from the sound and the names."
+            source = drums ? isLoop ? "A key for each slice, in their order, and each at its own pitch." : "A key for each drum, by its name where that says which one it is, and each at its own pitch." : "Root keys come from the sound and the names."
             // Parts of 128, each laid out over the whole keyboard, because a multisample holds no more.
             for a in stride(from: 0, to: tagged.count, by: 128) {
                 var m = Multisample(name: name, zones: tagged[a..<min(a + 128, tagged.count)].map { r, c in
@@ -91,9 +94,9 @@ struct LibraryProposal: Identifiable {
                     if !drums { z.detected = c.root?.detected }
                     return z
                 })
-                let left = drums ? m.mapDrums() : m.mapPitched()
+                let left = drums ? m.mapDrums(byName: !isLoop) : m.mapPitched()
                 made.append(m)
-                if !left.isEmpty { var more = Multisample(name: name, zones: left); more.mapDrums(); made.append(more) }
+                if !left.isEmpty { var more = Multisample(name: name, zones: left); more.mapDrums(byName: !isLoop); made.append(more) }
             }
             for m in made.indices { for z in made[m].zones.indices { made[m].zones[z].name = tags[made[m].zones[z].id]! } }
             // Handed over as one, so that it is one step to undo.
