@@ -128,10 +128,11 @@ import XCTest
         let a = await app(); sampled(a); await kept(a); let id = a.current.soundID!
         let b = await app(); b.openSound(id); await idle(b); b.editSamples("t") { $0.name = "B" }; b.finish()
         a.editSamples("t") { $0.name = "A" }; a.writeShelf(); a.editSamples("t") { $0.name = "A2" }; a.finish()
-        XCTAssertEqual(try a.shelf!.read(id).sound.name, "B")
+        XCTAssertEqual(try a.shelf!.read(id).sound.name, "B"); XCTAssertEqual(a.shelf!.list().entries.map(\.name), ["A2", "B"], "and neither is lost")
         let c = await app(); c.openSound(id); await idle(c); let d = await app(); d.openSound(id); await idle(d); d.editSamples("t") { $0.name = "D" }; await kept(d)
-        c.editSamples("t") { $0.name = "C" }; c.writeShelf(); c.editSamples("t") { $0.name = "C2" }; await settled { !c.own.writing && c.own.pending.isEmpty }; await kept(c)
-        XCTAssertEqual(try c.shelf!.read(id).sound.name, "D")
+        c.editSamples("t") { $0.name = "C" }; c.writeShelf(); c.editSamples("t") { $0.name = "C2" }; await settled { !c.own.writing }; await kept(c)
+        XCTAssertEqual(try c.shelf!.read(id).sound.name, "D"); XCTAssertEqual(c.shelf!.list().entries.map(\.name), ["A2", "C2", "D"]); XCTAssertNotEqual(c.current.soundID, id)
+        c.editSamples("t") { $0.name = "C3" }; await kept(c); XCTAssertEqual(c.shelf!.list().entries.map(\.name), ["A2", "C3", "D"])
     }
     func testTakingTheNewerVersionIsAnEdit() async throws {
         let m = await app(); sampled(m); await kept(m); let old = m.current, id = old.soundID!
@@ -139,6 +140,8 @@ import XCTest
         var s = Style.template(); for p in s.parts.keys { s.parts[p]!.tracks[StyleTrack.bass.rawValue].own = old.own }
         m.replaceForTest(style: s, sounds: [old]); XCTAssertFalse(m.isDirty)
         m.useSound(id, on: .bass); await idle(m); XCTAssertTrue(m.isDirty); XCTAssertEqual(m.sound(id)?.zones[0].tune, 9); m.undo(); XCTAssertEqual(m.sound(id)?.zones[0].tune, 0)
+        // The older one was only looked at beside the newer, so a change to it is a sound of its own.
+        m.openSound(id, ofStyle: true); m.editSamples("t") { $0.name = "Old line" }; await kept(m); XCTAssertEqual(try m.shelf!.read(id).sound.zones[0].tune, 9); XCTAssertEqual(m.shelf!.list().entries.count, 2)
     }
     func testAFailedWriteIsTriedAgain() async throws {
         let m = await app(); let good = m.shelf!; try Data().write(to: dir.appendingPathComponent("blocked")); m.shelf = SoundShelf(folder: dir.appendingPathComponent("blocked/My Sounds"))
@@ -154,6 +157,16 @@ import XCTest
         let m = await app(); m.editSamples("t") { $0.name = "Kit"; $0.zones = [smallZone("Kick"), smallZone("Snare")]; $0.mapDrums() }
         m.editStyle("t") { s in for p in s.parts.keys { s.parts[p]!.tracks[StyleTrack.acc1.rawValue].isGuitar = true } }
         m.useCurrentSound(on: .acc1); XCTAssertNil(own(m, .acc1)); XCTAssertEqual(m.notice?.title, "Acc 1 keeps its guitar here")
+    }
+    func testARefusedKitIsNoEdit() async throws {
+        let a = await app(); a.editSamples("t") { $0.name = "Kit"; $0.zones = [smallZone("Kick"), smallZone("Snare")]; $0.mapDrums() }; await kept(a)
+        let m = await app(); var s = Style.template(); for p in s.parts.keys { s.parts[p]!.tracks[StyleTrack.acc1.rawValue].isGuitar = true }
+        m.replaceForTest(style: s, sounds: []); m.useSound(a.current.soundID!, on: .acc1); await idle(m)
+        XCTAssertFalse(m.canUndo); XCTAssertFalse(m.isDirty); XCTAssertTrue(m.sounds.isEmpty); XCTAssertEqual(m.notice?.title, "Acc 1 keeps its guitar here")
+    }
+    func testAQuickUndoKeepsPlayingTheOldOne() async throws {
+        let m = await app(); sampled(m); m.useCurrentSound(on: .bass); await settled { !m.ownTracks.isEmpty }; let was = m.ownTracks
+        m.editSamples("t") { $0.zones[0].gain(db: 1) }; m.undo(); try await Task.sleep(for: .milliseconds(600)); XCTAssertEqual(m.ownTracks, was)
     }
     func testASoundThatDoesNotFitSaysSoOnce() async {
         let m = await app(); m.editSamples("t") { $0.name = "Big"; $0.zones = (0..<100).map { i in (0..<3).map { v in var z = smallZone("p", frames: 200); z.low = 20 + i; z.high = 20 + i; z.root = 20 + i; z.velLow = v * 42 + 1; z.velHigh = v * 42 + 42; return z } }.flatMap { $0 } }

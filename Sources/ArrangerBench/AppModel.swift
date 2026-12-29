@@ -325,10 +325,12 @@ final class AppModel: ObservableObject {
         let keep = b == banks ? [] : identify(&b, after: banks, &s)
         if s != style { s.syncChordTables() }
         let hasNewStyle = s != style
-        guard hasNewStyle || b != banks || sounds != before.sounds else { return }
-        if b != banks { banks = b; bank = min(bank, max(0, banks.count - 1)) }
+        let hasNewBanks = b != banks
+        if hasNewBanks { banks = b; bank = min(bank, max(0, banks.count - 1)) }
         if hasNewStyle { style = s }
         settleSounds(before: before.banks)
+        // The same track can play a newer version of the same sound.
+        guard hasNewStyle || hasNewBanks || sounds != before.sounds else { return }
         commit(before, merge: merge)
         shelve(keep)
         fetchOwnSounds()
