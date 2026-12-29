@@ -6,14 +6,15 @@ extension MadeUp {
     struct K { var name: String, id: Int, root = 60, rate = 44100, numbers: (Double, Double)? = nil }
     struct M { var name: String, zones: [(sample: Int, high: Int, root: Int)] }
     /// A set's RAM.KMP in the Pa600's layout.
-    static func keyMap(_ samples: [K], _ multis: [M]) -> [UInt8] {
+    static func keyMap(_ samples: [K], _ multis: [M], drums: [(name: String, sample: Int)] = []) -> [UInt8] {
         func text(_ t: String, _ n: Int) -> [UInt8] { Array((Array(t.utf8) + [UInt8](repeating: 0, count: n)).prefix(n)) }
         func long(_ v: Int) -> [UInt8] { be32(v >> 32 & 0xFFFF_FFFF) + be32(v & 0xFFFF_FFFF) }
-        var b = be16(0x0103) + be16(samples.count) + be16(0) + be16(multis.reduce(0) { $0 + $1.zones.count }) + be16(multis.count), first = 0
+        var b = be16(0x0103) + be16(samples.count) + be16(drums.count) + be16(multis.reduce(0) { $0 + $1.zones.count }) + be16(multis.count), first = 0
         for s in samples {
             let c = s.numbers.map { be16(Int(($0.0 * 16384).rounded())) + be16(Int(($0.1 * 16384).rounded())) } ?? [0, 0, 0, 0]
             b += [0, 0, 0, 0] + be16(0x30 | (s.numbers == nil ? 0 : 2)) + [UInt8](repeating: 0, count: 54) + c + [0, 0, 0, 0] + text(s.name, 16) + long(s.id) + [0, 0] + be32(s.rate) + [UInt8(s.root)]
         }
+        for (i, d) in drums.enumerated() { b += be16(d.sample) + be16(0xFFFF) + [UInt8](repeating: 0, count: 8) + text(d.name, 24) + [0, 0, 0, 0] + long(3000 + i) }
         for z in multis.flatMap(\.zones) { b += be16(z.sample) + [0, UInt8(z.high), UInt8(z.root)] + [UInt8](repeating: 0, count: 15) }
         for (i, m) in multis.enumerated() {
             var low = 0

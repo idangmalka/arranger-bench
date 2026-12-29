@@ -29,6 +29,14 @@ public struct KorgStyleSource: Equatable, Sendable, Codable {
         file = KorgBank.fileName(try c.decode(String.self, forKey: .file), bank: (try? KorgBank(bank))?.entries.first.map { $0.slot >> 8 } ?? 17)
     }
 
+    /// Where the bank has a Guitar Mode track, also one without notes.
+    public var guitarTracks: [PartID: Set<StyleTrack>] {
+        guard let e = try? KorgBank(bank).entries.first(where: { $0.kind == 2 }), let raw = try? e.tag & 0x20 == 0 ? e.body : KorgSet.unpack(e.body, limit: KorgSet.maxUnpackedChunk), let tree = try? KorgStyleTree(raw) else { return [:] }
+        var out: [PartID: Set<StyleTrack>] = [:]
+        for e in tree.elements { for (n, a) in zip(e.numbers, e.variations) { for s in a.slots where s.kind == 3 { out[PartID(e.id.element, e.id.number, n), default: []].insert(KorgSet.tracks[s.track]) } } }
+        return out
+    }
+
     /// The models the file names, each once. Nil stands for a code that is not known here.
     private var models: [KeyboardModel?] {
         guard let e = try? KorgBank(bank).entries.first(where: { $0.kind == 2 }), let text = e.field(6).map({ String(decoding: $0.filter { $0 != 0 }, as: UTF8.self) }), !text.isEmpty else { return [] }
@@ -219,9 +227,15 @@ struct KorgStyleTree {
         return KorgBank.be32(length) + KorgBank.be32(out.count) + out
     }
 
-    /// Whether a track that plays, a guitar's too, takes its sound from a bank that the user filled.
+    /// Whether a track with notes, a guitar's too, takes its sound from a bank that the user filled.
     var usesUserSounds: Bool {
-        elements.contains { e in e.variations.contains { $0.slots.contains { let s = e.blocks[1].body, at = 6 * $0.track; return (120...121).contains(s[at + 1]) && s[at + 2] >= 64 && s[at + 2] < 128 } } }
+        elements.contains { e in e.variations.contains { $0.slots.contains { let s = e.blocks[1].body, at = 6 * $0.track; return (120...121).contains(s[at + 1]) && s[at + 2] >= 64 && s[at + 2] < 128 && hasNotes($0.phrase) } } }
+    }
+
+    /// A pattern that can't be read counts as one with notes.
+    func hasNotes(_ phrase: Int) -> Bool {
+        var budget = KorgSet.Budget(unpacked: 0, events: KorgSet.maxEvents)
+        return (try? KorgSet.events(phrases[phrase].body, &budget))?.events.contains { $0.kind == 1 || $0.kind == 13 } ?? true
     }
 
     /// Puts a phrase in the pool, or finds the one that is already there.
@@ -297,12 +311,13 @@ public enum KorgStyleWriter {
             let room = min(longestName, bank.entries[at].name.count - 1)
             name = String(asciiFold(style.name.trimmingCharacters(in: .whitespaces)).prefix(max(0, room))).trimmingCharacters(in: .whitespaces)
             if room < 1 { out.problems.append("This bank has no room for a new name. Call the style “\(old.name)” again.") } else if name.isEmpty { out.problems.append("Give the style a name.") } else if name != old.name {
-                if name != style.name { out.notes.append("The style is named “\(name)” in the bank, which has room for \(room) plain letters.") }
                 let own = bank.entries[at].name
                 if bank.entries[settings].name == own { bank.entries[settings].name = Array(name.utf8) }
                 bank.entries[at].name = Array(name.utf8)
                 out.changed.append("Name")
             }
+            // Also where nothing changed, because only the letters that were cut off or replaced are new.
+            if room > 0, !name.isEmpty, name != style.name { out.notes.append("The style is named “\(name)” in the bank, which has room for \(room) plain letters.") }
         }
         out.name = name
         if edit.tree.usesUserSounds { out.notes.append("Some tracks play sounds that were loaded from the original set. Those sounds are not in this folder. They must be in the same places on the keyboard, or other sounds are heard.") }
@@ -326,8 +341,34 @@ public enum KorgStyleWriter {
             return !b.notes.isEmpty && (b.trackType != d.trackType || differs(d.nttName, b.nttName) || differs(d.lowKey, b.lowKey) || differs(d.highKey, b.highKey))
         }.map { "\(p.title), chord variation \(p.cv), \($0.title)" } }
         if !settled.isEmpty { out.notes.append("The bank keeps its own Track Type, NTT and key range on \(settled.joined(separator: "; ")). They differ from what the mixer shows here. Set them on the keyboard.") }
+        out.notes += tableAndTempo(style, old: old, back: back, cut: edit.cutTempo)
         if moved > 0 { out.notes.append("\(moved) note\(moved == 1 ? " overlaps" : "s overlap") another note of the same key, so \(moved == 1 ? "it ends" : "they end") at other times in the bank: \(places.joined(separator: "; ")).") }
         out.bank = data
+        return out
+    }
+
+    /// The Chord Table and the tempo changes inside a section stay as the bank has them, whatever is copied there.
+    private static func tableAndTempo(_ style: Style, old: Style, back: Style, cut: Set<PartID>) -> [String] {
+        func list(_ p: [PartID]) -> String { p.map { "\($0.title), chord variation \($0.cv)" }.joined(separator: "; ") }
+        let all = back.parts.keys.sorted().filter { style.parts[$0] != nil }
+        func both(_ p: PartID) -> (shown: ChordVariation, bank: ChordVariation) { (style.parts[p]!, back.parts[p]!) }
+        var out: [String] = []
+        // A new chord variation has a note of its own about this.
+        let table = all.filter { p in let x = both(p); return (old.parts[p] != nil || p.cv == 1) && ((x.shown.neverChosen == true) != (x.bank.neverChosen == true) || x.shown.chords != x.bank.chords) }
+        let never = table.filter { back.parts[$0]!.neverChosen == true }, other = table.filter { back.parts[$0]!.neverChosen != true }
+        if !never.isEmpty { out.append("The bank's Chord Table may never choose \(list(never)), so it may stay silent. On the keyboard, choose the chords that play it in the Chord Table.") }
+        if !other.isEmpty {
+            out.append("The bank keeps its own Chord Table, which differs from what is shown here: " + other.map { p in let c = back.parts[p]!.chords; return list([p]) + " plays on " + (c.isEmpty ? "every chord" : c.joined(separator: ", ")) }.joined(separator: "; ") + ".")
+        }
+        let lost = all.filter { p in let x = both(p); return x.shown.changesTempo == true && x.bank.changesTempo != true || cut.contains(p) }
+        // Where every track plays something else than before, the changes belonged to other music.
+        let kept = all.filter { p in
+            let x = both(p)
+            guard x.bank.changesTempo == true, let was = old.parts[p] else { return false }
+            return x.shown.changesTempo != true || !zip(x.shown.tracks, was.tracks).contains { !$0.notes.isEmpty && sameMusic($0, $1) }
+        }
+        if !lost.isEmpty { out.append("Tempo changes inside a section are not all saved in \(list(lost)), because this app can't copy or move them. Set them on the keyboard.") }
+        if !kept.isEmpty { out.append("The bank keeps the original tempo changes inside \(list(kept)), under the new music. They are not heard here. Check them on the keyboard.") }
         return out
     }
 
@@ -393,20 +434,38 @@ public enum KorgStyleWriter {
         var new: Style, out: Output
         /// What the reader should find afterwards.
         var expected: [PartID: ChordVariation] = [:]
-        private var late = 0, volumes = false, keptSource = Set<String>(), keptSound = Set<String>(), leftOut = Set<String>(), strummed: [String] = [], uncopied: [String] = [], recorded: [String] = []
+        /// Where a shorter length took away tempo changes.
+        var cutTempo = Set<PartID>()
+        private var late = 0, volumes = false, keptSource = Set<String>(), keptSound = Set<String>(), leftOut = Set<String>(), strummed: [String] = [], uncopied: [String] = [], partly: [String] = [], replaced: [String] = [], recorded: [String] = []
 
         init(tree: KorgStyleTree, old: Style, new: Style, out: Output) {
             self.tree = tree; self.old = old; self.new = new; self.out = out
             // Strumming that was copied to a track without a guitar pattern stays out of the bank, whose other guitar settings are not known.
+            // The mark alone proves nothing: it can be set by hand on a track of ordinary notes, and those are kept.
             for e in tree.elements { for (n, a) in zip(e.numbers, e.variations) {
                 let p = PartID(e.id.element, e.id.number, n)
                 for (i, t) in KorgSet.tracks.enumerated() where !a.slots.contains(where: { $0.track == i && $0.kind == 3 }) {
                     guard let d = new.parts[p]?.tracks[t.rawValue], d.isGuitar, !d.notes.isEmpty else { continue }
                     let o = old.parts[p]?.tracks[t.rawValue] ?? TrackData()
                     if sameMusic(d, o) { continue }
-                    uncopied.append("\(title(p)), \(t.title)")
-                    self.new.parts[p]!.tracks[t.rawValue] = o
-                    self.new.parts[p]!.tracks[t.rawValue].notes = []; self.new.parts[p]!.tracks[t.rawValue].controls = []
+                    let place = "\(title(p)), \(t.title)", began = Set(o.notes.map { [$0.tick, $0.key] })
+                    // A track that shares notes with the original is an edit of it, and those notes are ordinary ones.
+                    let isEdit = d.notes.contains { began.contains([$0.tick, $0.key]) }
+                    let isCommand = { (n: StyleNote) in (n.isNoise || GuitarMode.name(n.key) != nil) && !began.contains([n.tick, n.key]) }
+                    let commands = d.notes.count(where: isCommand)
+                    guard commands > 0 else { continue }
+                    if isEdit {
+                        self.out.problems.append("\(place) is marked as a Guitar Mode track here, but it plays ordinary notes in the original. \(commands) of its notes would count as strumming commands, which this app can't save there. Turn off Guitar Mode Track in the Track menu, or clear the track."); continue
+                    }
+                    if !o.notes.isEmpty { replaced.append(place) }
+                    if commands < d.notes.count {
+                        partly.append("\(place) (\(commands) left out)")
+                        self.new.parts[p]!.tracks[t.rawValue].notes.removeAll(where: isCommand)
+                    } else {
+                        uncopied.append(place)
+                        self.new.parts[p]!.tracks[t.rawValue] = o
+                        self.new.parts[p]!.tracks[t.rawValue].notes = []; self.new.parts[p]!.tracks[t.rawValue].controls = []
+                    }
                 }
             } }
         }
@@ -420,12 +479,16 @@ public enum KorgStyleWriter {
             for p in new.parts.keys.sorted() where !held.contains(p) && !new.parts[p]!.isEmpty {
                 out.problems.append("The original has no room for \(title(p)), because its older format holds only the sections it came with. Delete it here, or export a MIDI file.")
             }
+            // Without a guitar in the original, the mark was set by hand.
+            let byHand = old.parts.values.contains { $0.tracks.contains { $0.isGuitar && !$0.notes.isEmpty } } ? "" : " If these are ordinary notes, turn off Guitar Mode Track in the Track menu."
             if late > 0 { out.notes.append("\(late) note\(late == 1 ? "" : "s") past the last bar \(late == 1 ? "is" : "are") left out. Add bars to keep \(late == 1 ? "it" : "them").") }
             if volumes { out.notes.append("Mixer volumes are not saved, because their place in the bank is not known. Set them on the keyboard.") }
             if !keptSource.isEmpty { out.notes.append("The original key and chord stays on \(keptSource.sorted().joined(separator: ", ")), because the bank needs one.") }
             if !keptSound.isEmpty { out.notes.append("The original sound or expression stays on \(keptSound.sorted().joined(separator: ", ")), where a number is missing here.") }
-            if !strummed.isEmpty { out.notes.append("Guitar Mode tracks keep their original strumming, which is not heard here: \(strummed.joined(separator: "; ")). Check on the keyboard that it fits what you changed around it.") }
-            if !uncopied.isEmpty { out.notes.append("The guitar is missing on \(uncopied.joined(separator: "; ")). This app can't put Guitar Mode commands where the original bank has none.") }
+            if !strummed.isEmpty { out.notes.append("Guitar Mode tracks keep their original strumming: \(strummed.joined(separator: "; ")). The strum heard here is only a rough guess, so check on the keyboard that it fits what you changed around it.") }
+            if !uncopied.isEmpty { out.notes.append("The guitar is missing on \(uncopied.joined(separator: "; ")). This app can't put Guitar Mode commands where the original bank has none.\(byHand)") }
+            if !partly.isEmpty { out.notes.append("Only the ordinary notes are saved on \(partly.joined(separator: "; ")). This app can't put Guitar Mode commands where the original bank has none.\(byHand)") }
+            if !replaced.isEmpty { out.notes.append("The original part is no longer in the bank on \(replaced.joined(separator: "; ")), because the strumming took its place here.") }
             if !recorded.isEmpty { out.notes.append("The original key and chord stays on the Guitar Mode track of \(recorded.joined(separator: "; ")), because this app does not know what else depends on it.") }
             if !leftOut.isEmpty { out.notes.append("Controllers that Korg styles do not use were left out of \(leftOut.sorted().joined(separator: ", ")).") }
         }
@@ -480,8 +543,9 @@ public enum KorgStyleWriter {
             let isResized = was.map { ($0.bars, $0.beats, $0.beatUnit) != (now.bars, now.beats, now.beatUnit) } ?? true
             let length = isResized ? now.length(KorgSet.ppq) : a.length
             if isResized, now.bars > 32 { out.problems.append("\(title(part)) is longer than the 32 bars a Korg style can have."); return }
-            if isResized, a.slots.contains(where: { $0.kind == 3 }) {
-                out.problems.append("\(title(part)) has a Guitar Mode track, which this app can't fit to another length. Set the bars and time signature back."); return
+            // Without notes a guitar pattern is only a length and perhaps controllers, and Korg's own files hold such patterns.
+            if isResized, let s = a.slots.first(where: { $0.kind == 3 && !now.tracks[KorgSet.tracks[$0.track].rawValue].notes.isEmpty }) {
+                out.problems.append("\(title(part)) has strumming on \(KorgSet.tracks[s.track].title), a Guitar Mode track, which this app can't fit to another length. Set the bars and time signature back, or clear that track."); return
             }
             // Where each slot goes: kept, replaced by a new phrase, or gone.
             var slots: [(slot: KorgStyleTree.Slot, from: Int?)] = a.slots.enumerated().map { ($1, $0) }, isChanged = false
@@ -502,18 +566,20 @@ public enum KorgStyleWriter {
                 }
                 want.tracks[t.rawValue] = d
                 let strum = mine.first { $0.kind == 3 }, isGuitar = strum != nil
-                if isGuitar, sameMusic(d, o) {
+                if isGuitar, sameMusic(d, o), !isResized {
                     if d.source != o.source, !d.notes.isEmpty { recorded.append(place) }
                     want.tracks[t.rawValue].source = o.source
                     continue
                 }
-                // Korg's own files hold guitar patterns without any events, so a cleared track can be saved as one.
-                if isGuitar, !d.notes.isEmpty || !d.controls.isEmpty {
-                    out.problems.append("\(place) is a Guitar Mode track on the keyboard, and this app can't save changes to its strumming. Undo them, or clear the track."); continue
+                // Korg's own files hold guitar patterns without any notes, some with controllers, so a cleared track can be saved as one.
+                if isGuitar, !d.notes.isEmpty {
+                    out.problems.append(o.notes.isEmpty
+                        ? "\(place) is a Guitar Mode track on the keyboard, though it has no notes in the original. New notes there would play as strumming, so this app can't save them. Move them to another track."
+                        : "\(place) is a Guitar Mode track on the keyboard, and this app can't save changes to its strumming. Undo them, or clear the track."); continue
                 }
                 let isNew = !sameMusic(d, o) || isResized && !(mine.isEmpty && d.notes.isEmpty && d.controls.isEmpty)
                 let kind = (strum ?? mine.first)?.kind ?? (t.isDrums ? 0 : usualKind(n))
-                let heard = kind == 0 ? [] : mine.filter { sounds($0.phrase) }
+                let heard = kind == 0 ? [] : mine.filter { tree.hasNotes($0.phrase) }
                 var chord = (heard.first ?? mine.first).map { Array(tree.phrases[$0.phrase].body.suffix(2)) }
                 if kind == 1 || kind == 2 {
                     if isNew || d.source != nil && d.source != o.source, Set(heard.map { Array(tree.phrases[$0.phrase].body.suffix(2)) }).count > 1 {
@@ -557,6 +623,7 @@ public enum KorgStyleWriter {
             }
             let guitars = KorgSet.tracks.indices.filter { i in a.slots.contains { $0.track == i && $0.kind == 3 } && !now.tracks[KorgSet.tracks[i].rawValue].notes.isEmpty }
             if isChanged, !guitars.isEmpty { strummed.append("\(title(part)), \(guitars.map { KorgSet.tracks[$0].title }.joined(separator: " and "))") }
+            if a.events.contains(where: { $0.tick >= length && $0.meta[0] == 2 }) { cutTempo.insert(part) }
             a.length = length; a.events = events; a.slots = slots.map(\.slot)
             tree.elements[e].variations[i] = a
             expected[part] = want
@@ -569,11 +636,6 @@ public enum KorgStyleWriter {
         /// The kind of pattern a track has elsewhere in the style, or else the usual one.
         private func usualKind(_ track: Int) -> Int {
             tree.elements.lazy.flatMap(\.variations).flatMap(\.slots).first { $0.track == track && $0.kind != 3 }?.kind ?? (track < 2 ? 0 : track == 2 ? 1 : 2)
-        }
-
-        private func sounds(_ phrase: Int) -> Bool {
-            var budget = KorgSet.Budget(unpacked: 0, events: KorgSet.maxEvents)
-            return (try? KorgSet.events(tree.phrases[phrase].body, &budget))?.events.contains { $0.kind == 1 || $0.kind == 13 } ?? true
         }
 
         /// How the notes of these phrases ended: the strength of the release, and whether a note had no length at all.
@@ -639,12 +701,29 @@ public enum KorgStyleWriter {
                 last[e.tick] = p
                 all.append((e.tick, p, 1, kind == 5 ? [5, x | 128] : [UInt8(kind), x, y | 128]))
             }
-            for n in d.notes.sorted(by: { ($0.tick, $0.key, $0.length) < ($1.tick, $1.key, $1.length) }) {
-                let k = n.key << 1 | (n.isNoise ? 1 : 0), end = ends[[k, n.length, n.velocity]], velocity = clamp(n.velocity, 1, 127)
+            // Of notes that begin together on one key, the first in the file ends first. So the places go to them by length. The old
+            // order had that already, and an edited note joins it.
+            var starts = d.notes.sorted { ($0.tick, $0.key, $0.isNoise ? 1 : 0, $0.length) < ($1.tick, $1.key, $1.isNoise ? 1 : 0, $1.length) }.map { n in
+                (note: n, velocity: clamp(n.velocity, 1, 127), end: ends[[n.key << 1 | (n.isNoise ? 1 : 0), n.length, n.velocity]], on: 0)
+            }
+            for i in starts.indices { let n = starts[i].note; starts[i].on = place(n.tick, [2, n.key << 1 | (n.isNoise ? 1 : 0), starts[i].velocity]) }
+            var first = 0
+            while first < starts.count {
+                func same(_ i: Int) -> Bool { let a = starts[first].note, b = starts[i].note; return a.tick == b.tick && a.key == b.key && a.isNoise == b.isNoise }
+                let r = first..<(starts[first...].indices.first { !same($0) } ?? starts.count)
+                if r.count > 1 {
+                    // A note without length ends before one of a single tick.
+                    let places = starts[r].map(\.on).sorted(), group = starts[r].sorted { ($0.note.length, $0.end?.isPoint == true ? 0 : 1, $0.on) < ($1.note.length, $1.end?.isPoint == true ? 0 : 1, $1.on) }
+                    for (i, at) in r.enumerated() { starts[at] = group[i]; starts[at].on = places[i] }
+                }
+                first = r.upperBound
+            }
+            for (n, velocity, end, on) in starts {
+                let k = n.key << 1 | (n.isNoise ? 1 : 0)
                 // An end belongs to the note of that key that began first, so a point may not lie on a sounding note.
                 let isPoint = n.tick >= length - 1 || end?.isPoint == true && busy[k, default: 0] <= n.tick
                 busy[k] = max(busy[k, default: 0], isPoint ? n.tick : n.tick + n.length)
-                let on = place(n.tick, [2, k, velocity]), order = isPoint ? 3 : 0, off = isPoint ? n.tick : n.tick + n.length
+                let order = isPoint ? 3 : 0, off = isPoint ? n.tick : n.tick + n.length
                 all.append((n.tick, on, 2, [n.isNoise ? 13 : 1, UInt8(n.key), UInt8(velocity) | 128]))
                 all.append((off, place(off, [order, k], isPoint ? on : 0), order, [n.isNoise ? 12 : 0, UInt8(n.key), UInt8(end?.release ?? (n.isNoise ? 0 : 64)) | 128]))
             }

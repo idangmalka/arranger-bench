@@ -19,11 +19,25 @@ public struct KorgSetIndex: Sendable {
         public var high: [UInt8]?, low: [UInt8]?
         public var velocities: ClosedRange<Int>
     }
+    /// What the Mac needs to play an oscillator. Filters, envelopes, effects and pan are not read.
+    struct Voice: Equatable, Sendable {
+        /// `id` is nil for a multisample built into the keyboard.
+        struct Source: Equatable, Sendable { var id: UInt64?; var level: Int, reversed: Bool }
+        /// `high` plays from the velocity `split` up, `low` below it.
+        var high: Source, low: Source, split: Int, velocities: ClosedRange<Int>, keys: ClosedRange<Int>
+        /// In Korg's own numbers. From 97 up, `delay` is no time but the release of the key.
+        var delay: Int, trigger: Int
+        var octave: Int, transpose: Int, tune: Int
+    }
+    /// A layer of one key of a kit. It plays up to the velocity `top`, from where the layer before it ends.
+    struct Pad: Equatable, Sendable { var top: Int; var id: UInt64?; var reversed: Bool, transpose: Int, tune: Int }
     public struct Sound: Equatable, Sendable {
         public var name: String, address: Address, isKit: Bool
         public var oscillators: [Oscillator] = []
         /// Identities of the user drum samples a kit plays.
         public var drumSamples: Set<[UInt8]> = []
+        /// Empty where a value is not understood.
+        var voices: [Voice] = [], pads: [Int: [Pad]] = [:]
         /// False when only the name could be read.
         public var isComplete = false
     }
@@ -75,7 +89,8 @@ public struct KorgSetIndex: Sendable {
         if v >= 3 { try b.skip(2) }
         if v < 6 { try b.skip(16) }
         let isKit = try b.u8() & 2 != 0
-        var s = Sound(name: r.name, address: a, isKit: isKit), count = 0
+        var s = Sound(name: r.name, address: a, isKit: isKit), count = 0, odd = false
+        func number(_ id: [UInt8]) -> UInt64 { id.reduce(0) { $0 << 8 | UInt64($1) } }
         let step = [152, 172, 180, 177, 179, 191, 191, 198, 200][v]
         if v < 7 {
             try b.skip(v >= 1 ? 7 : 5)
@@ -90,32 +105,50 @@ public struct KorgSetIndex: Sendable {
         }
         for _ in 0..<count {
             let start = b.pos
+            var sources: [Voice.Source] = []
             func multisample() throws -> [UInt8]? {
                 let id = v >= 1 ? Array(try b.take(8)) : []
                 try b.skip(2)
-                let user = try b.u8() == 1
-                try b.skip(v >= 7 ? 4 : v >= 5 ? 3 : 1)
-                return user && id.contains { $0 != 0 } ? id : nil
+                let user = try b.u8() == 1, rest = Array(try b.take(v >= 7 ? 4 : v >= 5 ? 3 : 1)), found = user && id.contains { $0 != 0 } ? id : nil
+                sources.append(.init(id: found.map(number), level: v >= 1 ? Int(rest[0]) : 127, reversed: rest.count > 1 && rest[1] != 0))
+                return found
             }
-            let high = try multisample(), low = try multisample()
+            let high = try multisample(), low = try multisample(), at = b.pos
             try b.skip(2)
             let from = Int(try b.u8()), to = Int(try b.u8())
             guard from <= to, to < 128 else { throw FormatError("The sound is damaged.") }
             s.oscillators.append(Oscillator(high: high, low: low, velocities: from...to))
-
+            if v >= 1 {
+                guard b.end - at > 40 else { throw FormatError("The sound is damaged.") }
+                let p = at + (v >= 7 ? 37 : 26 + (v >= 3 ? 1 : 0) + (v >= 4 ? 2 : 0) + (v >= 5 ? 2 : 0) + (v == 2 ? 8 : v > 2 ? 4 : 0)), keys = (Int(b.bytes[at + 4]), Int(b.bytes[at + 5]))
+                func signed(_ i: Int) -> Int { Int(Int8(bitPattern: b.bytes[i])) }
+                let one = Voice(high: sources[0], low: sources[1], split: Int(b.bytes[at + 1]), velocities: from...to, keys: keys.0...max(keys.0, keys.1), delay: Int(b.bytes[at]), trigger: Int(b.bytes[at + 7]),
+                                octave: signed(p), transpose: signed(p + 1), tune: Int(Int16(truncatingIfNeeded: Int(b.bytes[p + 2]) << 8 | Int(b.bytes[p + 3]))))
+                if keys.0 <= keys.1, keys.1 < 128, abs(one.octave) <= 4, abs(one.transpose) <= 24, abs(one.tune) <= 1200 { s.voices.append(one) } else { odd = true }
+            }
             try b.skip(step - (b.pos - start))
         }
         if isKit, v >= 1 {
-            try b.skip(128 * (v >= 7 ? 20 : 18) + (v >= 7 ? 1 : 0))
-            let n = try b.be16(), hasID = n & 0x8000 != 0
+            if v >= 7 { try b.skip(1) }
+            let keys = try (0..<128).map { _ in Array(try b.take(v >= 7 ? 20 : 18)) }, n = try b.be16(), hasID = n & 0x8000 != 0
+            var layers: [Pad] = []
             for _ in 0..<(n & 0x7FFF) {
-                let user = try b.u8() > 0
-                try b.skip((v >= 7 ? 24 : v >= 5 ? 22 : 12) - 1)
-                if hasID { let id = Array(try b.take(8)); if user { s.drumSamples.insert(id) } }
+                let x = Array(try b.take(v >= 7 ? 24 : v >= 5 ? 22 : 12)), user = x[0] > 0, id = hasID ? Array(try b.take(8)) : []
+                if hasID, user { s.drumSamples.insert(id) }
+                layers.append(Pad(top: 0, id: hasID && user ? number(id) : nil, reversed: x[1] != 0, transpose: Int(Int8(bitPattern: x[5])), tune: Int(Int8(bitPattern: x[6]))))
+            }
+            let wide = v >= 7 ? 2 : 0
+            for (k, x) in keys.enumerated() {
+                let first = Int(x[0]) << 8 | Int(x[1]), count = Int(x[2 + wide])
+                guard (1...8).contains(count), first + count <= layers.count else { continue }
+                let tops = x[(10 + wide)..<(10 + wide + count)].map(Int.init)
+                guard tops.last == 127, zip(tops, tops.dropFirst()).allSatisfy(<) else { continue }
+                s.pads[k] = zip(tops, layers[first..<first + count]).map { var p = $1; p.top = $0; return p }
             }
         }
         // The oldest kits store their keys differently, and only the name of those is used.
         s.isComplete = b.remaining == 0
+        if odd || isKit { s.voices = [] }
         guard s.isComplete || isKit && v == 0 else { throw FormatError("The sound is damaged.") }
         return s
     }

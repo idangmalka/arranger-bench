@@ -1,7 +1,8 @@
 import Foundation
 
 /// The commands of a Guitar Mode track, by key, as listed in Korg's manuals (the same in all of them). The keyboard turns them
-/// into notes on a virtual guitar whose fingerings Korg does not publish, so they are shown and carried, never played here.
+/// into notes on a virtual guitar whose fingerings Korg does not publish, so they are shown and carried. What the
+/// Mac plays for them is only a guess, see `Strum`.
 public enum GuitarMode {
     /// In this range a guitar track holds ordinary notes.
     public static let melody = 48...95

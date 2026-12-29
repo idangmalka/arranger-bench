@@ -265,7 +265,7 @@ public enum Korg {
             stereoUsed = stereoUsed || stereo
             out.notes += oscillatorNote(ms.name, layers: layers.count, sides: stereo ? 2 : 1, for: model).map { [$0] } ?? []
             let faults = ms.velocityFaults()
-            out.notes += faults.silent.map { [$0] } ?? []; out.info += faults.doubled.map { [$0] } ?? []
+            out.notes += [faults.silent, faults.doubled].compactMap { $0 }
             // Names are cut to 16 characters, so two long ones can end up the same. The keyboard lists them by name.
             // One number serves the whole multisample, so its layers and sides stay together.
             var tag = "", again = 2

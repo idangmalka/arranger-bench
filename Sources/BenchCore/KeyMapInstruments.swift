@@ -97,6 +97,13 @@ public extension Catalog {
     /// How many samples of a key map's instrument, on either side, are in none of the banks or cannot be told apart.
     func missingSamples(in group: RecordingGroup) -> Int { lost[group.id] ?? 0 }
 
+    /// The keys a group covers: from its key map, or as the names of its recordings claim. Nil if neither says, or if only some of the names do.
+    func keyRange(of group: RecordingGroup) -> ClosedRange<Int>? {
+        if let k = keys[group.id], let low = k.map(\.low).min(), let high = k.map(\.high).max(), low <= high { return low...high }
+        let all = group.members.filter(recordings.indices.contains), n = all.compactMap { recordings[$0].note }
+        return n.count < all.count ? nil : n.min().map { $0...n.max()! }
+    }
+
     /// The group as multisamples, ready for the editor. `clips` holds the audio by `Recording.id`; members without a clip are left out.
     /// A key map gives the keys as they are. An instrument gets its notes from the names and its octave from the sound.
     /// Anything else becomes one key per recording, with a second multisample after 128.

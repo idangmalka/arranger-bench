@@ -29,27 +29,23 @@ struct StylesView: View {
         }
     }
 
+    /// What the preview plays with, and the same in full.
+    static func heardWith(_ model: AppModel) -> (text: String, help: String) {
+        let from = model.fromSet, n = model.setTracks.count, all = model.cv?.tracks.count { !$0.notes.isEmpty } ?? 0, mac = "Plays with the Mac's built-in sounds"
+        guard model.playsSet, model.setSounds != nil else { return (mac, mac + ".") }
+        if let t = from.trouble { return ("The set's recordings could not be read", "The set's recordings could not be read, so the Mac's sounds play instead. \(t)") }
+        let unread = from.unread.tracks.count, why = "saved in a format that this app cannot read yet, or damaged. The Mac's sounds play instead."
+        if n == 0, unread > 0 || from.unread.isAll { return ("The set's sounds can't be read yet", "The set's sounds \(from.unread.isAll ? "" : "for this section ")are \(why)") }
+        if n == 0 { return (mac, mac + ".") }
+        return ("\(n) of \(all) tracks from the set, roughly", "\(n) of \(all) tracks play with recordings from the set, roughly. The others play with the Mac's built-in sounds." + (unread > 0 ? " The sound\(unread == 1 ? " of 1 track is" : "s of \(unread) tracks are") \(why)" : ""))
+    }
     private var transport: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Button { model.togglePlay() } label: { Image(systemName: model.playing ? "stop.fill" : "play.fill").frame(width: 18) }
-                    .help("Play or stop (Space)").accessibilityLabel(model.playing ? "Stop" : "Play")
-                Button { model.toggleRecord() } label: {
-                    // A colour set here would stay when the button is disabled, so there is one only while recording.
-                    if model.recording { Image(systemName: "record.circle").foregroundStyle(.red).frame(width: 18) } else { Image(systemName: "record.circle").frame(width: 18) }
-                }
-                    .help(model.devices.isEmpty ? "Connect a MIDI keyboard to record" : "Record from \(model.devices.joined(separator: ", ")) into \(model.track.title)")
-                    .disabled(model.devices.isEmpty).accessibilityLabel("Record").accessibilityValue(model.recording ? "On" : "Off")
-                Toggle(isOn: $model.click) { Image(systemName: "metronome") }.toggleStyle(.button).help("Metronome").accessibilityLabel("Metronome")
-                Divider().frame(height: 18)
-                Picker("Hear on chord", selection: $model.chordType) { ForEach(Style.previewChords, id: \.self) { Text($0).tag($0) } }.fixedSize().accessibilityLabel("Hear on chord")
-                    .help("A rough preview of how the style follows chords. The keyboard's own chord tables will differ.")
-                if model.chordType != Style.previewChords[0] {
-                    Picker("Root", selection: $model.chordRoot) { ForEach(0..<12, id: \.self) { Text(String(noteName($0 + 60).dropLast())).tag($0) } }.labelsHidden().fixedSize()
-                    Text("approximate").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text("Plays with the Mac's built-in sounds").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            let heard = Self.heardWith(model), plays = Text(heard.text).font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize().help(heard.help)
+            // Two rows in a small window, so that every word can be read.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { buttons; Divider().frame(height: 18); hearing; Spacer(minLength: 0); plays }
+                VStack(alignment: .leading, spacing: 8) { HStack(spacing: 10) { buttons; Spacer(minLength: 0); plays }; HStack(spacing: 10) { hearing; Spacer(minLength: 0) } }
             }.disabled(model.cv == nil)
             HStack(spacing: 14) {
                 NameField(label: "Style name", value: model.style.name) { n in model.editStyle("Rename Style") { $0.name = n } }.frame(minWidth: 90, idealWidth: 180, maxWidth: 180)
@@ -59,14 +55,14 @@ struct StylesView: View {
                         model.editStyle("Change Tempo") { $0.bpm = min(max(v, 30), 300); $0.tempoUnknown = nil }
                     }.frame(width: 56)
                     if model.style.tempoUnknown == true { WarningMark() }
-                    Text(model.style.tempoUnknown == true ? "BPM ?" : "BPM").foregroundStyle(model.style.tempoUnknown == true ? .primary : .secondary)
+                    Text(model.style.tempoUnknown == true ? "BPM ?" : "BPM").fixedSize().foregroundStyle(model.style.tempoUnknown == true ? .primary : .secondary)
                         .accessibilityLabel(model.style.tempoUnknown == true ? "Tempo not known. The file named none." : "Beats per minute")
                         .help(model.style.tempoUnknown == true ? "The file named no tempo. Type the real one." : "Beats per minute")
                 }
                 if let cv = model.cv {
                     // Notes past the end are kept, so shortening and lengthening again loses nothing.
                     Stepper("\(cv.bars) bar\(cv.bars == 1 ? "" : "s")", value: Binding(get: { cv.bars }, set: { v in model.editPart("Change Length", merge: "bars") { $0.bars = v } }), in: 1...max(32, cv.bars))
-                        .accessibilityLabel("Length").accessibilityValue("\(cv.bars) bar\(cv.bars == 1 ? "" : "s")")
+                        .fixedSize().accessibilityLabel("Length").accessibilityValue("\(cv.bars) bar\(cv.bars == 1 ? "" : "s")")
                     let hidden = hiddenNotes(cv)
                     if hidden > 0 { HStack(spacing: 3) { WarningMark(); Text("\(hidden) past the end").font(.caption) }.fixedSize().accessibilityElement(children: .combine).help("These notes are kept here but will not play or export. Add bars to bring them back.") }
                     Picker("Time", selection: Binding(get: { "\(cv.beats)/\(cv.beatUnit)" }, set: { s in
@@ -77,7 +73,11 @@ struct StylesView: View {
                         ForEach(common.contains(now) ? common : common + [now], id: \.self) { Text($0).tag($0) }
                     }.fixedSize().accessibilityLabel("Time signature")
                     if !cv.chords.isEmpty {
-                        Text("For \(cv.chords.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary).lineLimit(1).help("Chords this variation was written for: \(cv.chords.joined(separator: ", "))")
+                        // The first to go where there is little room. The checklist has the chords as well.
+                        ViewThatFits(in: .horizontal) {
+                            Text("For \(cv.chords.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary).lineLimit(1).frame(minWidth: 0, idealWidth: 60, alignment: .leading).help("Chords this variation was written for: \(cv.chords.joined(separator: ", "))")
+                            Color.clear.frame(width: 0, height: 0)
+                        }.layoutPriority(-1)
                     }
                 }
                 Spacer(minLength: 0)
@@ -86,6 +86,33 @@ struct StylesView: View {
                 }.toggleStyle(.button).fixedSize().help("What to set on the keyboard, and what differs from the original").accessibilityLabel("Checklist, \(model.checks.count) entries")
             }
         }.padding(10)
+    }
+    @ViewBuilder private var buttons: some View {
+        Button { model.togglePlay() } label: { Image(systemName: model.playing ? "stop.fill" : "play.fill").frame(width: 18) }
+            .help("Play or stop (Space)").accessibilityLabel(model.playing ? "Stop" : "Play")
+        Button { model.toggleRecord() } label: {
+            // A colour set here would stay when the button is disabled, so there is one only while recording.
+            if model.recording { Image(systemName: "record.circle").foregroundStyle(.red).frame(width: 18) } else { Image(systemName: "record.circle").frame(width: 18) }
+        }
+            .help(model.devices.isEmpty ? "Connect a MIDI keyboard to record" : "Record from \(model.devices.joined(separator: ", ")) into \(model.track.title)")
+            .disabled(model.devices.isEmpty).accessibilityLabel("Record").accessibilityValue(model.recording ? "On" : "Off")
+        Toggle(isOn: $model.click) { Image(systemName: "metronome") }.toggleStyle(.button).help("Metronome").accessibilityLabel("Metronome")
+    }
+    @ViewBuilder private var hearing: some View {
+        Picker("Hear on chord", selection: $model.chordType) { ForEach(Style.previewChords, id: \.self) { Text($0).tag($0) } }.fixedSize().accessibilityLabel("Hear on chord")
+            .help("A rough preview of how the style follows chords. The keyboard's own chord tables will differ.")
+        if model.chordType != Style.previewChords[0] {
+            Picker("Root", selection: $model.chordRoot) { ForEach(0..<12, id: \.self) { Text(String(noteName($0 + 60).dropLast())).tag($0) } }.labelsHidden().fixedSize()
+        }
+        if model.hasStrumming {
+            Toggle("Strum", isOn: $model.strums).toggleStyle(.checkbox).fixedSize()
+                .help("Plays the strumming commands of Guitar Mode tracks as plain chords. Only a guess: the keyboard's virtual guitar fingers and times them in its own way. Nothing of it is saved or exported.")
+        }
+        if model.setSounds != nil {
+            Toggle("Set's sounds", isOn: $model.playsSet).toggleStyle(.checkbox).fixedSize().disabled(model.fromSet.unread.isAll)
+                .help("Plays the set's user sounds with its own recordings, if all their samples are in its banks. Filters, envelopes, effects and pan are missing, so the keyboard will sound different. Sounds that are built into the keyboard, and those saved in a format that this app cannot read yet, stay with the Mac. Nothing of it is saved or exported.")
+        }
+        if model.chordType != Style.previewChords[0] || model.hasStrumming && model.strums { Text("approximate").font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize() }
     }
     private func hiddenNotes(_ cv: ChordVariation) -> Int {
         let end = cv.length(model.style.ppq)
@@ -109,7 +136,18 @@ extension AppModel {
     /// Changes the notes of the current track, here or in every section.
     /// Without `commands`, sections where it holds Guitar Mode commands are left out.
     func editTrack(_ name: String, everywhere: Bool, commands: Bool = true, _ change: (inout [StyleNote]) -> Void) {
-        editStyle(name) { s in for p in everywhere ? Array(s.parts.keys) : [part] { if let d = s.parts[p]?.tracks[track.rawValue], commands || !d.isGuitar { change(&s.parts[p]!.tracks[track.rawValue].notes) } } }
+        editStyle(name) { s in
+            var guitars: [PartID: Set<StyleTrack>]?
+            for p in everywhere ? Array(s.parts.keys) : [part] {
+                guard let d = s.parts[p]?.tracks[track.rawValue], commands || !d.isGuitar else { continue }
+                change(&s.parts[p]!.tracks[track.rawValue].notes)
+                // With its strumming a track loses the mark, unless it is a guitar track in the bank it came from.
+                if d.isGuitar, !d.notes.isEmpty, s.parts[p]!.tracks[track.rawValue].notes.isEmpty {
+                    if guitars == nil { guitars = s.korg?.guitarTracks ?? [:] }
+                    s.parts[p]!.tracks[track.rawValue].isGuitar = guitars![p]?.contains(track) == true
+                }
+            }
+        }
     }
 }
 
@@ -180,11 +218,13 @@ struct MixerView: View {
                 }.buttonStyle(.plain).help(open ? "Show only the current track, to make room for the notes" : "Show all tracks")
                     .accessibilityLabel(open ? "Collapse the mixer" : "Expand the mixer")
                 Text("").gridCellColumns(2); Text("Sound"); Text("Recorded in").help("The key and chord this track was played in. Set the same Key/Chord on the keyboard.")
-                Text("Volume").help("Heard here and listed in the keyboard notes. Set it by hand on the keyboard."); Text("Expression"); Text(""); Text(model.cv?.tracks.contains { !Self.settings($0).isEmpty } == true ? "On the keyboard" : "").help(Self.settingsHelp)
+                Text("Volume").help("Heard here and listed in the keyboard notes. Set it by hand on the keyboard."); Text("Expression"); Text(""); Text(hasSettings ? "On the keyboard" : "").help(Self.settingsHelp)
             }.font(.caption).foregroundStyle(.secondary)
             ForEach(StyleTrack.allCases.filter { open || $0 == model.track }) { row($0) }
+            if hasSettings { TrackSettings(track: model.track, data: model.cv?.tracks[model.track.rawValue] ?? TrackData()).gridCellColumns(9) }
         }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
     }
+    private var hasSettings: Bool { model.cv?.tracks.contains { !Self.settings($0).isEmpty } == true }
 
     private func row(_ t: StyleTrack) -> some View {
         let d = model.cv?.tracks[t.rawValue] ?? TrackData(), on = model.track == t
@@ -211,17 +251,44 @@ struct MixerView: View {
     static let settingsHelp = "Track settings of the original that a MIDI file cannot carry: the Track Type, the Note Transposition Table (NTT) and the key range. Set them on the keyboard."
     /// What stands out comes first, because the column may be narrow.
     static func settings(_ d: TrackData) -> [String] {
-        guard !d.notes.isEmpty else { return [] }
+        guard !d.notes.isEmpty else { return d.isGuitar ? ["Guitar track, empty"] : [] }
         let usual = d.ntt == TrackData.usualNTT
         return [d.trackType.map { "\($0) track" }, usual ? nil : d.nttName, d.keyRange, d.unknownSettings == true ? "unknown settings" : nil, usual ? d.nttName : nil].compactMap { $0 }
+    }
+    /// The same settings with their names, each with what it means.
+    static func explained(_ d: TrackData) -> [(text: String, help: String)] {
+        guard !d.notes.isEmpty else { return d.isGuitar ? [("Guitar track, empty", "Track Type Guitar: the keyboard would play notes here as strumming commands for its virtual guitar.")] : [] }
+        return [d.trackType.map { ("\($0) track", d.isGuitar ? "Track Type Guitar: the notes are strumming commands for the keyboard's virtual guitar." : "Track Type Drum: the track plays a drum pattern, which must not follow the chords.") },
+                d.nttName.map { ("NTT \($0)", nttHelp(d.ntt)) },
+                d.keyRange.map { ("key range \($0)", "Key range: the keyboard moves notes that would fall outside these keys back into the range.") },
+                d.unknownSettings == true ? ("unknown settings", "The file holds settings of this track that nobody has identified. Compare it with the original.") : nil].compactMap { $0 }
+    }
+    /// After the table in the Pa5X manual, in plain words.
+    static func nttHelp(_ n: Int?) -> String {
+        let made = "Parallel: all notes move with the chord. "
+        let what = switch n {
+        case 0: made + "Root: a note the pattern lacks, such as the 7th of C7, is made from the root."
+        case 1: made + "Fifth: a note the pattern lacks, such as the 7th of C7, is made from the fifth."
+        case 2: made + "i-Series: for patterns recorded on a Maj7 or min7 chord, as in old Korg i-Series styles."
+        case 3: made + "No Transpose: the pattern keeps its shape and moves to the new key as it is. Usual for Intro 1 and Ending 1."
+        case 32: "Fixed/Chord: notes move as little as possible when the chord changes. Meant for chord parts, such as piano and strings."
+        case 35: "Fixed/No Transpose: the notes stay as they are when the chord changes."
+        default: "This one is not known. Compare the track with the original."
+        }
+        return "Note Transposition Table (NTT): how the notes follow the chord you play. " + what
+    }
+    /// Whole values only: all of them, or the first and how many more, or just how many.
+    static func fits(_ all: [String]) -> [String] {
+        guard all.count > 1 else { return all.isEmpty ? [""] : [all[0], "1 setting"] }
+        return [all.joined(separator: ", "), "\(all[0]) + \(all.count - 1) more", "\(all.count) settings"]
     }
     private func settings(_ t: StyleTrack, _ d: TrackData) -> some View {
         let all = Self.settings(d), plain = all == [d.nttName] && d.ntt == TrackData.usualNTT, text = all.joined(separator: ", ")
         return HStack(spacing: 4) {
-            if d.isGuitar, !d.notes.isEmpty { Image(systemName: "guitars.fill").accessibilityHidden(true) }
-            Text(text).lineLimit(1).truncationMode(.tail)
+            if d.isGuitar { Image(systemName: "guitars.fill").accessibilityHidden(true) }
+            ViewThatFits(in: .horizontal) { ForEach(Self.fits(all), id: \.self) { Text($0).lineLimit(1) } }
         }.font(.caption).foregroundStyle(plain ? .secondary : .primary).frame(minWidth: 88, maxWidth: .infinity, alignment: .leading)
-            .help(text.isEmpty ? Self.settingsHelp : "\(t.title): \(text)").accessibilityElement(children: .ignore).accessibilityLabel(text.isEmpty ? "" : "\(t.title) on the keyboard: \(text)").accessibilityHidden(text.isEmpty)
+            .help(text.isEmpty ? Self.settingsHelp : "\(t.title): " + Self.explained(d).map { "\($0.text)\n\($0.help)" }.joined(separator: "\n\n")).accessibilityElement(children: .ignore).accessibilityLabel(text.isEmpty ? "" : "\(t.title) on the keyboard: \(text)").accessibilityHidden(text.isEmpty)
     }
 
     @ViewBuilder private func sourceMenu(_ t: StyleTrack, _ d: TrackData) -> some View {
@@ -275,6 +342,23 @@ struct MixerView: View {
         model.editPart("Choose Sound") { $0.tracks[t.rawValue].bankMSB = msb; $0.tracks[t.rawValue].bankLSB = 0; $0.tracks[t.rawValue].program = p }
     }
     private func number(_ label: String, _ v: Int?, _ t: StyleTrack, _ key: WritableKeyPath<TrackData, Int?>) -> some View { NumberEntry(label: label, value: v, track: t, key: key).frame(width: 40) }
+}
+
+/// The settings of one track in full, because the mixer's column has room for little.
+struct TrackSettings: View {
+    let track: StyleTrack, data: TrackData
+    /// Volume and Key/Chord are set by hand too. They have columns of their own.
+    private static let none = "no Track Type, NTT or key range to set"
+    var body: some View {
+        let all = MixerView.explained(data)
+        HStack(spacing: 4) {
+            Text("\(track.title) on the keyboard:").foregroundStyle(Color.quiet)
+            if all.isEmpty { Text(Self.none) }
+            ForEach(all, id: \.text) { i in Text(i.text + (i.text == all.last?.text ? "" : ",")).help(i.help) }
+            if !all.isEmpty { Image(systemName: "info.circle").foregroundStyle(Color.quiet).help(all.map(\.help).joined(separator: "\n\n")) }
+        }.font(.caption).lineLimit(1).padding(.leading, 6).padding(.top, 4)
+            .accessibilityElement(children: .ignore).accessibilityLabel("Selected track, \(track.title): \(all.isEmpty ? "\(Self.none) on the keyboard" : all.map(\.text).joined(separator: ", "))").accessibilityHint(all.map(\.help).joined(separator: " "))
+    }
 }
 
 /// One number of a track, from 0 to 127, or none.

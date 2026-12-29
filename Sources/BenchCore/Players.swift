@@ -127,13 +127,16 @@ public final class SamplePlayer: @unchecked Sendable {
     }
 }
 
-/// Loops one chord variation on the General MIDI synth built into macOS.
+/// Loops one chord variation on the General MIDI synth built into macOS, or some of its tracks on samplers with a set's own sounds.
 public final class StylePlayer: @unchecked Sendable {
     let queue = DispatchQueue(label: "bench.style-player", qos: .userInteractive)
     let engine = AVAudioEngine()
     private let synth = AVAudioUnitMIDIInstrument(audioComponentDescription: AudioComponentDescription(
         componentType: kAudioUnitType_MusicDevice, componentSubType: kAudioUnitSubType_DLSSynth,
         componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
+    private final class Voice { let sampler = AVAudioUnitSampler(); var holds: SetSounds.Instrument? }
+    /// By track, made when first needed. Only the keys of what a voice holds go to it.
+    private var voices: [Int: Voice] = [:]
     private var connected = false
     private var sequencer: AVAudioSequencer?
     /// Every key the running loop can be holding, by channel.
@@ -155,39 +158,56 @@ public final class StylePlayer: @unchecked Sendable {
     }
 
     /// Restarts at the same place in the loop if already playing, so edits are heard at once.
-    public func play(_ style: Style, part: PartID, muted: Set<Int> = [], click: Bool = false, done: @escaping @Sendable (Error?) -> Void) {
+    public func play(_ style: Style, part: PartID, muted: Set<Int> = [], click: Bool = false, sounds: [Int: SetSounds.Instrument] = [:], done: @escaping @Sendable (Error?) -> Void) {
         queue.async { [self] in
-            do { try start(style, part, muted, click); done(nil) } catch { halt(); done(error) }
+            do { try start(style, part, muted, click, sounds); done(nil) } catch { halt(); done(error) }
         }
     }
 
-    private func start(_ style: Style, _ part: PartID, _ muted: Set<Int>, _ click: Bool) throws {
+    private func start(_ style: Style, _ part: PartID, _ muted: Set<Int>, _ click: Bool, _ sounds: [Int: SetSounds.Instrument]) throws {
         // RX noises and guitar commands would be wrong notes on the Mac's instruments. Without them here, no later step can play one.
         // Of two hits on one key at one moment one is enough: stopping a key once must be sure to silence it.
         var style = style
         for t in StyleTrack.allCases { if let d = style.parts[part]?.tracks[t.rawValue] { style.parts[part]!.tracks[t.rawValue].notes = Style.tidied(d.notes.filter(d.isHeard)) } }
         guard let cv = style.parts[part] else { return }
         try prepare()
+        // The old loop goes on while new sounds are loaded.
+        load(sounds)
         let resume = progress ?? 0
         halt(keepClock: true)
+        let own = voices.keys.sorted().filter { voices[$0]!.holds != nil && !muted.contains($0) }
         let beats = Double(cv.length(style.ppq)) / Double(style.ppq)
         let s = AVAudioSequencer(audioEngine: engine)
-        try s.load(from: Self.preview(style, part, muted, click).data(), options: [])
-        for t in s.tracks {
-            t.destinationAudioUnit = synth
+        // One MIDI track for the Mac's synth, then one for each sampler.
+        var rest = style
+        for i in own { rest.parts[part]!.tracks[i].notes.removeAll { plays(i, $0.key) } }
+        let files = [Self.preview(rest, part, muted, click)] + own.map { i in
+            var one = style; one.parts[part]!.tracks[i].notes.removeAll { !plays(i, $0.key) }
+            var f = Self.preview(one, part, Set(0..<8).subtracting([i]), false)
+            // The tempo is in the first track. A sampler holds one sound and needs no choice of program or channel.
+            f.events.removeAll { if case let .channel(st, a, _) = $0.kind { st & 0xF0 == 0xC0 || st & 0xF0 == 0xB0 && (a == 0 || a == 32) } else { true } }
+            f.events = f.events.map { if case let .channel(st, a, b) = $0.kind { MIDIEvent($0.tick, .channel(status: st & 0xF0, d1: a, d2: b)) } else { $0 } }
+            return f
+        }
+        try s.load(from: MIDIFile.data(files), options: [])
+        guard s.tracks.count == files.count else { throw FormatError("The preview could not be prepared.") }
+        for (n, t) in s.tracks.enumerated() {
+            t.destinationAudioUnit = n == 0 ? synth : voices[own[n - 1]]!.sampler
             t.loopRange = AVBeatRange(start: 0, length: beats)
             t.isLoopingEnabled = true
             t.numberOfLoops = AVMusicTrackLoopCount.forever.rawValue
         }
         // Starting mid-loop skips the sound choices at tick 0, so send them directly.
         for t in StyleTrack.allCases {
-            let d = cv.tracks[t.rawValue], ch = UInt8(t.channel)
-            // Clear what the previous section left behind: modulation, pan, pedal, bend.
-            synth.sendController(121, withValue: 0, onChannel: ch)
-            synth.sendController(10, withValue: 64, onChannel: ch)
-            synth.sendController(7, withValue: UInt8(clamp(d.volume ?? 100, 0, 127)), onChannel: ch)
-            synth.sendProgramChange(UInt8(clamp(d.program ?? 0, 0, 127)), bankMSB: t.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch)
-            synth.sendController(11, withValue: UInt8(clamp(d.expression ?? 127, 0, 127)), onChannel: ch)
+            let d = cv.tracks[t.rawValue]
+            for (unit, ch) in outs(t) {
+                // Clear what the previous section left behind: modulation, pan, pedal, bend.
+                unit.sendController(121, withValue: 0, onChannel: ch)
+                unit.sendController(10, withValue: 64, onChannel: ch)
+                unit.sendController(7, withValue: UInt8(clamp(d.volume ?? 100, 0, 127)), onChannel: ch)
+                if unit === synth { unit.sendProgramChange(UInt8(clamp(d.program ?? 0, 0, 127)), bankMSB: t.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
+                unit.sendController(11, withValue: UInt8(clamp(d.expression ?? 127, 0, 127)), onChannel: ch)
+            }
         }
         s.currentPositionInBeats = resume * beats
         s.prepareToPlay()
@@ -203,15 +223,16 @@ public final class StylePlayer: @unchecked Sendable {
             var last: [Int: (UInt8, UInt8, UInt8)] = [:]
             for e in cv.tracks[t.rawValue].controls where e.tick < now {
                 guard case let .channel(st, a, b) = e.kind, [0xB0, 0xD0, 0xE0].contains(st & 0xF0), !(st & 0xF0 == 0xB0 && (a == 0 || a == 32)) else { continue }
-                last[Int(st & 0xF0) << 8 | (st & 0xF0 == 0xB0 ? Int(a) : 0)] = (st & 0xF0 | UInt8(t.channel), a, b)
+                last[Int(st & 0xF0) << 8 | (st & 0xF0 == 0xB0 ? Int(a) : 0)] = (st & 0xF0, a, b)
             }
-            for (st, a, b) in last.values { synth.sendMIDIEvent(st, data1: a, data2: b) }
+            for (st, a, b) in last.values { for (unit, ch) in outs(t) { unit.sendMIDIEvent(st | ch, data1: a, data2: b) } }
         }
         // They start a moment after the release above: at the same instant the synth drops them.
         if now > 0 {
             for t in StyleTrack.allCases where !muted.contains(t.rawValue) && !t.isDrums {
                 for n in cv.tracks[t.rawValue].notes where n.tick < now && n.tick + n.length > now + 1 {
-                    MusicDeviceMIDIEvent(synth.audioUnit, UInt32(0x90 | t.channel), UInt32(clamp(n.key, 0, 127)), UInt32(clamp(n.velocity, 1, 127)), 100)
+                    let (unit, ch) = out(t, n.key)
+                    MusicDeviceMIDIEvent(unit.audioUnit, UInt32(0x90 | ch), UInt32(clamp(n.key, 0, 127)), UInt32(clamp(n.velocity, 1, 127)), 100)
                 }
             }
         }
@@ -228,8 +249,38 @@ public final class StylePlayer: @unchecked Sendable {
         sequencer = nil
         // Release each note by name. All Notes Off is handled late by the synth and would also cut the notes that follow it.
         for (ch, keys) in sounding { for k in keys { synth.stopNote(k, onChannel: ch) } }
+        // A drum rings on after its note, and a sampler knows no other way to end it.
+        for v in voices.values { v.sampler.reset() }
         sounding = [:]
     }
+    /// Gives each track its sound. A sampler that has none left, or fails, leaves its track to the synth.
+    private func load(_ sounds: [Int: SetSounds.Instrument]) {
+        var fresh = false
+        for (i, v) in voices where sounds[i] == nil && v.holds != nil { v.sampler.reset(); v.holds = nil }
+        for (i, x) in sounds where voices[i]?.holds != x {
+            let v = voices[i] ?? Voice()
+            if voices[i] == nil { voices[i] = v; engine.attach(v.sampler); engine.connect(v.sampler, to: engine.mainMixerNode, format: nil) }
+            v.holds = nil
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("bench-\(UUID().uuidString).sf2")
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard (try? x.bank.write(to: file)) != nil, (try? v.sampler.loadSoundBankInstrument(at: file, program: 0, bankMSB: 0x79, bankLSB: 0)) != nil else { continue }
+            v.holds = x; fresh = true
+        }
+        guard fresh else { return }
+        // A sampler drops notes that come before it has made sound with the new bank once.
+        func now() -> AVAudioTime? { engine.outputNode.lastRenderTime }
+        var last = now()?.sampleTime, rounds = 0
+        let until = Date() + 0.3
+        while rounds < 3, Date() < until { usleep(500); let t = now()?.sampleTime; if t != last { last = t; rounds += 1 } }
+    }
+    /// A sampler hears its notes on the first channel: on the tenth it stays silent.
+    private typealias Out = (unit: AVAudioUnitMIDIInstrument, ch: UInt8)
+    private func plays(_ track: Int, _ key: Int) -> Bool { voices[track]?.holds?.keys.contains(key) == true }
+    /// Without a loop nobody has said which sounds belong to the style that is open now, so single keys then play the synth.
+    private func out(_ t: StyleTrack, _ key: Int) -> Out { sequencer != nil && plays(t.rawValue, key) ? (voices[t.rawValue]!.sampler, 0) : (synth, UInt8(t.channel)) }
+    /// All that can sound for a track.
+    private func outs(_ t: StyleTrack) -> [Out] { [(synth, UInt8(t.channel))] + (voices[t.rawValue].map { $0.holds == nil ? [] : [($0.sampler, UInt8(0))] } ?? []) }
+
     public func stop() { queue.async { [self] in halt() } }
 
     /// macOS only has the GM bank, so Korg-specific banks fall back to it for listening.
@@ -258,28 +309,31 @@ public final class StylePlayer: @unchecked Sendable {
 
     /// Live playing from a MIDI keyboard.
     public func live(_ key: Int, velocity: Int, track: StyleTrack, program: Int?) {
-        let ch = UInt8(track.channel), k = UInt8(clamp(key, 0, 127))
+        let k = UInt8(clamp(key, 0, 127))
         queue.async { [self] in
             guard (try? prepare()) != nil else { return }
+            // What was held when the sound changed is let go in both places.
             if velocity > 0 {
-                if sequencer == nil { synth.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
-                synth.startNote(k, withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: ch)
-            } else { synth.stopNote(k, onChannel: ch) }
+                let (unit, ch) = out(track, key)
+                if sequencer == nil { unit.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
+                unit.startNote(k, withVelocity: UInt8(clamp(velocity, 1, 127)), onChannel: ch)
+            } else { for (unit, ch) in outs(track) { unit.stopNote(k, onChannel: ch) } }
         }
     }
 
     /// Changes a track's expression at once, without rebuilding the loop.
     public func setExpression(_ value: Int, track: StyleTrack) {
-        queue.async { [self] in if sequencer != nil { synth.sendController(11, withValue: UInt8(clamp(value, 0, 127)), onChannel: UInt8(track.channel)) } }
+        queue.async { [self] in if sequencer != nil { for (unit, ch) in outs(track) { unit.sendController(11, withValue: UInt8(clamp(value, 0, 127)), onChannel: ch) } } }
     }
 
     public func audition(_ key: Int, track: StyleTrack, program: Int?) {
-        let ch = UInt8(track.channel), k = UInt8(clamp(key, 0, 127))
+        let k = UInt8(clamp(key, 0, 127))
         queue.async { [self] in
             guard (try? prepare()) != nil else { return }
-            synth.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch)
-            synth.startNote(k, withVelocity: 96, onChannel: ch)
-            queue.asyncAfter(deadline: .now() + 0.25) { [self] in synth.stopNote(k, onChannel: ch) }
+            let (unit, ch) = out(track, key)
+            if unit === synth { unit.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
+            unit.startNote(k, withVelocity: 96, onChannel: ch)
+            queue.asyncAfter(deadline: .now() + 0.25) { unit.stopNote(k, onChannel: ch) }
         }
     }
 }

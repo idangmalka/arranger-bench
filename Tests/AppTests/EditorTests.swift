@@ -211,23 +211,23 @@ private final class KeyWindow: NSWindow {
     func testCommandsNeverReachSamplesTheFilterHides() {
         let m = filled(), before = m.banks[0], w = host(SamplesView().environmentObject(m), NSSize(width: 1000, height: 648)); defer { w.close() }
         func wait() { RunLoop.main.run(until: Date() + 0.3) }
-        m.sampleFilter = "zither"; wait()
+        m.sampleFilter = "zither"; looped { m.selection.isEmpty }
         XCTAssertTrue(m.selection.isEmpty); XCTAssertTrue(m.targetIDs.isEmpty); XCTAssertEqual(m.scope, "no samples")
         m.process("Normalize", "x") { $0.normalize(); return nil }; m.detect(); wait()
         XCTAssertFalse(m.busy); XCTAssertEqual(m.banks[0], before); XCTAssertFalse(m.canUndo)
-        m.sampleFilter = "g3"; wait()
+        m.sampleFilter = "g3"; looped { !m.selection.isEmpty }
         XCTAssertEqual(m.selectedZones.map(\.name), ["Soft Tine G3"]); XCTAssertEqual(m.scope, "1 selected")
         // Choosing nothing by hand means the rows on screen, not the hidden ones.
         m.selection = []
         XCTAssertEqual(m.targetIDs, [before.zones[1].id]); XCTAssertEqual(m.scope, "the 1 shown")
         // Leaving the multisample ends the filter.
-        m.showMultisample(1); wait()
+        m.showMultisample(1); looped { m.sampleFilter.isEmpty }
         XCTAssertEqual(m.sampleFilter, ""); m.selection = []; XCTAssertEqual(m.scope, "all 12 samples")
     }
     func testFadeOutSaysWhyItDidNothing() {
         let m = filled(); var z = zone("Held", 0, 127, seconds: 1); z.loop = SampleLoop(start: 1000, end: 44_000)
         m.banks = [Multisample(name: "H", zones: [z])]; m.selection = [z.id]
-        m.fadeOut(); RunLoop.main.run(until: Date() + 0.5)
+        m.fadeOut(); looped { m.notice != nil }
         XCTAssertEqual(m.banks[0].zones[0].channels, z.channels); XCTAssertEqual(m.notice?.lines.count, 1); XCTAssertTrue(m.notice?.lines[0].contains("Held") == true)
     }
     func testDraggedSampleIsARealWavFile() throws {
@@ -269,11 +269,10 @@ private final class KeyWindow: NSWindow {
         /// The slider for the velocity of the chosen notes is there only while some are chosen.
         func quantize() throws -> NSObject { try XCTUnwrap(tree(w).first { $0.role == "AXButton" && $0.label == "Quantize" }).element }
         XCTAssertTrue(tree(w).contains { $0.role == "AXSlider" && $0.label == "Velocity" })
-        m.undo(); RunLoop.main.run(until: Date() + 0.3)
-        XCTAssertFalse(tree(w).contains { $0.role == "AXSlider" && $0.label == "Velocity" })
+        m.undo(); looped { !tree(w).contains { $0.role == "AXSlider" && $0.label == "Velocity" } }
         // Nothing is chosen now, so commands reach every note again.
         m.editPart("Move") { $0.tracks[1].notes[1].tick += 7 }; RunLoop.main.run(until: Date() + 0.3)
-        _ = try quantize().perform(NSSelectorFromString("accessibilityPerformPress")); RunLoop.main.run(until: Date() + 0.3)
+        _ = try quantize().perform(NSSelectorFromString("accessibilityPerformPress")); looped { m.cv?.tracks[1].notes[1].tick == 240 }
         XCTAssertEqual(m.cv?.tracks[1].notes[1].tick, 240)
     }
     func testRemapWarnsWhenDrumsMeet() {
@@ -318,13 +317,18 @@ private final class KeyWindow: NSWindow {
 
     func testAKorgStyleOpensWithOneLine() throws {
         let m = korg(), s = m.style
-        m.show(s, notes: []); m.showsDetails = false
+        m.strums = false; m.show(s, notes: []); m.showsDetails = false
         let n = try XCTUnwrap(m.notice)
         XCTAssertEqual(n.summary, "1 of 8 tracks is a guitar track, silent here. 1 of 8 tracks needs the set's own sounds. 3 things to set on the keyboard.")
         XCTAssertEqual(n.warning, true); XCTAssertEqual(n.action?.title, "Show Checklist")
         XCTAssertFalse(n.lines.contains { $0.contains("cv1") || $0.contains("Acc 1") }, "\(n.lines)")
         let w = host(MessageBar(notice: n).environmentObject(m), NSSize(width: 1000, height: 200)); defer { w.close() }
         XCTAssertTrue(said(w).contains(n.summary!), "the line is on screen without opening anything")
+        m.strums = true; m.notice = nil; m.show(s, notes: [])
+        XCTAssertEqual(m.notice?.summary?.hasPrefix("1 of 8 tracks is a guitar track, strummed only roughly here."), true)
+        // The strum is heard on the chosen chord, and the style stays as it is.
+        m.select(PartID(.variation, 1)); XCTAssertTrue(m.hasStrumming); XCTAssertNotEqual(m.heardStyle, m.style); XCTAssertEqual(m.style, s)
+        m.strums = false; XCTAssertEqual(m.heardStyle, m.style); m.strums = true
         // A plain style has nothing to say.
         m.notice = nil; m.show(filled().style, notes: []); XCTAssertNil(m.notice?.summary)
     }
@@ -347,7 +351,7 @@ private final class KeyWindow: NSWindow {
         let m = korg(); m.select(PartID(.fill, 1)); m.track = .drum
         let w = host(ChecklistPanel(open: [.guitar]).environmentObject(m), NSSize(width: 280, height: 700)); defer { w.close() }
         let row = try XCTUnwrap(tree(w).first { $0.label == "Variation 1, Chord variations 1, 2: Acc 1" }, tree(w).map(\.label).joined(separator: "|"))
-        _ = row.element.perform(NSSelectorFromString("accessibilityPerformPress")); RunLoop.main.run(until: Date() + 0.2)
+        _ = row.element.perform(NSSelectorFromString("accessibilityPerformPress")); looped { m.track == .acc1 }
         XCTAssertEqual(m.part, PartID(.variation, 1)); XCTAssertEqual(m.track, .acc1)
     }
     func testSectionsAreMarked() {
@@ -441,7 +445,7 @@ private final class KeyWindow: NSWindow {
         for (tag, width, dark) in [("light", 1240.0, false), ("dark", 1240, true), ("small", 1000, false)] {
             let m = korg(), u = FileManager.default.temporaryDirectory.appendingPathComponent("Modern Pop V1cv1.mid"); defer { try? FileManager.default.removeItem(at: u) }
             m.workspace = .styles; m.pickPartURL = { u }; m.notice = nil; m.exportPart(); m.showsDetails = true
-            try shot("exported-part-\(tag)", MessageBar(notice: XCTUnwrap(m.notice)).environmentObject(m), NSSize(width: width, height: 260), dark: dark)
+            try shot("exported-part-\(tag)", VStack(spacing: 0) { MessageBar(notice: try! XCTUnwrap(m.notice)); MessageDetails(notice: try! XCTUnwrap(m.notice)) }.environmentObject(m), NSSize(width: width, height: 260), dark: dark)
         }
         try shot("sound-numbers", SoundNumbers(track: .bass).environmentObject(korg()), NSSize(width: 280, height: 200))
         let one = filled(); one.banks.removeLast()

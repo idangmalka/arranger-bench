@@ -39,7 +39,13 @@ enum DebugSnapshot {
                     model.open(files); await wait(1)
                     print("opened to:", model.workspace.rawValue, "bars:", model.notice == nil ? 0 : 1, "earlier:", model.notice?.earlier.count ?? 0, "sheets:", NSApp.windows.filter { $0.sheetParent != nil }.count)
                 }
+                // A bank with several styles asks which one to open. Only the chooser's own picture wants that question, and one that looks for a style itself.
+                var first = model.styleChoice?.entries.first; let set = model.styleChoice?.set
                 for s in list.split(separator: ",") {
+                    if s != "chooser", s != "set-sounds", let e = first {
+                        first = nil; model.styleChoice = nil; await wait(0.6)
+                        model.openStyle(e, set: set); await wait(0.6)
+                    }
                     await state(String(s), model); try? await Task.sleep(for: .seconds(0.8))
                     if NSApp.windows.contains(where: { $0.sheetParent != nil }) { await sheet(String(s)) } else { await shot(String(s)) }
                     model.progress = nil; model.styleChoice = nil; model.export = nil; model.library.proposal = nil; await wait(0.6)
@@ -89,13 +95,19 @@ enum DebugSnapshot {
 
     /// One screen that is hard to reach by hand.
     @MainActor private static func state(_ name: String, _ model: AppModel) async {
-        model.notice = nil
+        let said = model.notice
+        if name != "opened" { model.notice = nil }
         let lines = (1...12).map { "Recording \($0).wav: The file is damaged." } + ["Check the root by ear for “Low string”. The pitch was hard to read."]
         switch name {
         case "welcome": model.showWelcome()
         case "bar": model.endWelcome(); model.announce("Opened 88 of 100 files", lines)
         case "bar-details": model.endWelcome(); model.announce("Opened 88 of 100 files", lines); try? await Task.sleep(for: .seconds(0.1)); model.showsDetails = true
         case "bar-steps": model.endWelcome(); model.announce("Exported “Grand Piano”", ["1. Copy the folder to a USB stick.", "2. Plug it into the keyboard."], reveal: URL(fileURLWithPath: "/")); try? await Task.sleep(for: .seconds(0.1)); model.showsDetails = true
+        // What was said about the files given on the command line.
+        case "report", "report-details": model.notice = said; model.showsDetails = name == "report-details"
+        case "styles-details", "samples-details", "library-details":
+            model.workspace = name == "styles-details" ? .styles : name == "samples-details" ? .samples : .library
+            model.announce("Opened 1 of 26 files", (0..<26).map { "Reason \(Character(UnicodeScalar(65 + $0)!))." }); try? await Task.sleep(for: .seconds(0.1)); model.showsDetails = true
         case "bar-line": model.endWelcome(); model.announce("Nothing to match", ["Select at least two samples, or none to match them all."], warning: true)
         case "progress": model.endWelcome(); model.progress = .init(text: "Reading and detecting pitch…", done: 40, total: 214, cancel: {})
         case "library": model.workspace = .library
@@ -103,10 +115,21 @@ enum DebugSnapshot {
         case "library-check", "library-check-many", "library-kept":
             let l = model.library
             model.workspace = .library
+            for _ in 0..<600 where l.state != .ready { try? await Task.sleep(for: .seconds(0.1)) }
             for _ in 0..<600 where l.side.work != nil && l.side.checks < 20 { try? await Task.sleep(for: .seconds(0.1)) }
             if !l.isChecking { l.side.places = [.check]; try? await Task.sleep(for: .seconds(0.5)) }
             if name == "library-kept" { l.keepBestGuesses(); try? await Task.sleep(for: .seconds(0.5)) } else { l.list.table.selectRowIndexes(name == "library-check" ? [0] : IndexSet(0..<min(8, l.shownCount)), byExtendingSelection: false) }
             for _ in 0..<50 where l.focus?.answers.isEmpty != false { try? await Task.sleep(for: .seconds(0.1)) }
+        // The same list with its explanation folded away.
+        case "library-check-short": model.workspace = .library; model.library.explainsChecks = false; model.library.side.places = [.check]; try? await Task.sleep(for: .seconds(1)); model.library.explainsChecks = false
+        // Waveforms that are still to come, and one that can't be drawn.
+        case "library-waiting":
+            model.workspace = .library; model.library.side.places = [.all]; try? await Task.sleep(for: .seconds(4))
+            model.library.list.table.selectRowIndexes([0], byExtendingSelection: false); try? await Task.sleep(for: .seconds(2)); model.library.showWaiting()
+        // The list to check by name and not by doubt.
+        case "library-check-sorted": await state("library-check", model); model.library.sort = (.name, true)
+        // The disk is gone before all waveforms were made.
+        case "library-away": await state("library-waiting", model); model.library.lost()
         case "library-open": model.workspace = .library; model.library.side.open = [.instruments, .loops, .folders]
         case "samples": model.workspace = .samples
         case "samples-new", "samples-all":
@@ -128,14 +151,50 @@ enum DebugSnapshot {
         case "guitar":
             model.endWelcome(); model.workspace = .styles
             if let p = model.checks.first(where: { $0.kind == .guitar })?.places.first { model.select(p.part); if let t = p.track { model.track = t } }
-        case "opened":
-            // The first style of the set in the chooser.
-            if let c = model.styleChoice { model.styleChoice = nil; try? await Task.sleep(for: .seconds(0.6)); model.openStyle(c.entries[0]); repeat { try? await Task.sleep(for: .seconds(0.1)) } while model.busy }
+        case "set-sounds":
+            // The first style in the chooser that plays with the set's recordings. A snapshot makes no sound.
+            guard let c = model.styleChoice else { break }
+            model.styleChoice = nil; try? await Task.sleep(for: .seconds(0.6))
+            for e in c.entries.prefix(40) where model.setTracks.isEmpty {
+                model.openStyle(e, set: c.set); repeat { try? await Task.sleep(for: .seconds(0.05)) } while model.busy
+                for p in model.style.parts.keys.sorted() where model.setTracks.isEmpty { model.stop(); model.select(p); model.togglePlay(); try? await Task.sleep(for: .seconds(0.1)) }
+            }
+        // What the files opened to, with the notice that came with it.
+        case "opened": break
         case "export-samples": model.workspace = .samples; model.export = .samples
         case "export-style": model.workspace = .styles; model.export = .style
+        case "export-many":
+            // A long list: samples too loud and at a rate no keyboard loads, some of them on keys that are taken.
+            model.workspace = .samples
+            model.addFromLibrary((0..<14).map { i in var z = Zone(name: "Loud \(i)", sampleRate: 96000, channels: [(0..<4000).map { Float(sin(Double($0) * 0.03)) * 1.5 }]); z.root = 40 + i / 2 * 5; return z }, AddRequest(place: .newMultisample, name: "Loud"))
+            try? await Task.sleep(for: .seconds(1)); model.export = .samples
+        case "export-overlap", "export-opening":
+            // Two velocity layers that sound together, and a style with music before its first section marker.
+            model.endWelcome(); model.workspace = name == "export-overlap" ? .samples : .styles
+            model.editSamples("t") { $0.zones = [1...80, 60...127].map { v in var z = Zone(name: "Layer \(v.lowerBound)", sampleRate: 44100, channels: [(0..<4000).map { Float(sin(Double($0) * 0.03)) * 0.3 }]); z.low = 0; z.high = 127; z.velLow = v.lowerBound; z.velHigh = v.upperBound; return z } }
+            var f = MIDIFile(); f.endTick = 9600
+            f.events = [(0, "Opening"), (7680, "v1cv1")].flatMap { t, s in [MIDIEvent(t, .meta(type: 6, data: Array(s.utf8))), MIDIEvent(t, .channel(status: 0x99, d1: 36, d2: 90)), MIDIEvent(t + 60, .channel(status: 0x89, d1: 36, d2: 0))] }
+            if let r = try? Style.read(f.data(), name: "Opening") { model.editStyle("t") { $0 = r.style; $0.fileNotes = r.notes } }
+            model.export = name == "export-overlap" ? .samples : .style
+        case "mixer-settings", "mixer-none", "export-full", "export-more", "export-steps":
+            // Every kind of setting and note a Korg style can come with.
+            model.endWelcome(); model.workspace = .styles; model.track = name == "mixer-none" ? .drum : .acc1
+            model.editStyle("t") { s in
+                var p = s.parts[PartID(.variation, 1)]!
+                for (n, ntt) in [3, nil, nil, 0, 1, 2, 32, 35].enumerated() {
+                    p.tracks[n].notes = [StyleNote(tick: n * 480, length: 480, key: 48 + n, velocity: 90)]; p.tracks[n].ntt = ntt
+                    if ntt != nil { p.tracks[n].lowKey = 28; p.tracks[n].highKey = 51; p.tracks[n].source = SourceChord(root: 0, type: "Maj"); if n != 4 { p.tracks[n].unknownSettings = true } }
+                }
+                p.tracks[5].isGuitar = true; p.tracks[6].isDrumPattern = true; p.tracks[7].bankMSB = 121; p.tracks[7].bankLSB = 64; p.tracks[7].program = 5; p.chords = ["m", "m7"]; p.changesTempo = true; p.bars = 40
+                s.parts[PartID(.variation, 1)] = p; s.parts[PartID(.variation, 1, 2)] = p
+                s.fileNotes = ["Left out, because Korg styles have no such section: Fill In BA.", "Ignored other markers: fn:x."]
+            }
+            // More notes than the smallest window has room for.
+            if name == "export-more" { model.editStyle("t") { $0.fileNotes! += (1...9).map { "Left out, because Korg styles have no such section: Part \($0)." } } }
+            if !name.hasPrefix("mixer") { model.export = .style }
+            if name == "export-steps" { NSApp.windows.first { $0.isVisible }?.contentView = NSHostingView(rootView: ExportSheet(kind: .style, showsSteps: true).environmentObject(model)); model.export = nil }
         case "export-bank", "export-bank-refused":
             // For a .STY bank given on the command line: its first style, with a new tempo and one note moved, and a section too long.
-            if let e = model.styleChoice?.entries.first { model.styleChoice = nil; model.openStyle(e); repeat { try? await Task.sleep(for: .seconds(0.3)) } while model.busy }
             model.editStyle("t") { s in
                 s.bpm = 104.5
                 if let p = s.exportedParts.first, let t = s.parts[p]!.tracks.firstIndex(where: { !$0.notes.isEmpty }) { s.parts[p]!.tracks[t].notes[0].key = 60; if name != "export-bank" { s.parts[p]!.bars = 40 } }

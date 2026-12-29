@@ -114,7 +114,10 @@ struct PianoRoll: View {
                     }
                 }.frame(width: 110).accessibilityLabel("Velocity")
                 Button("Delete") { deleteSelected() }
-            } else { Text(guitar ? "Strumming commands. Silent here, played by the keyboard's guitar." : "Click to add. Shift-drag to select, Option-drag to copy.").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            } else {
+                let hint = guitar && notes.isEmpty ? "An empty guitar track. The keyboard plays notes here as strumming." : guitar ? model.strums ? "Strumming commands, heard here only as a rough guess." : "Strumming commands. Silent here, played by the keyboard's guitar." : "Click to add. Shift-drag to select, Option-drag to copy."
+                Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(hint)
+            }
             Spacer(minLength: 0)
             Toggle(isOn: $showVelocity) { Image(systemName: "chart.bar.fill") }.toggleStyle(.button).help("Show the velocity of each note below the roll").accessibilityLabel("Show velocity")
             Button { view.zoom(1.5, total: Double(length), minSpan: Double(ppq)) } label: { Image(systemName: "minus.magnifyingglass") }.accessibilityLabel("Zoom out")

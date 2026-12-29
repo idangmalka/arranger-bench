@@ -38,6 +38,8 @@ struct LibraryRows: Sendable {
     private(set) var spare = (count: 0, bytes: 0)
     /// The first group a row belongs to.
     private(set) var groupOf: [Int32: Int] = [:]
+    /// What tells each group from others of its name, in the order of the groups, and whether its own name says nothing: a number, or only its keys.
+    private(set) var details: [(text: String, isBare: Bool)] = []
     var count: Int { catalog.recordings.count }
 
     init() {}
@@ -66,6 +68,33 @@ struct LibraryRows: Sendable {
             groupAt[x.id] = g
             for m in x.members where groupOf[Int32(m)] == nil { groupOf[Int32(m)] = g }
         }
+        details = Self.details(catalog, bankNames)
+    }
+
+    /// A recording's name where the group's own says nothing, the keys or the length, and the bank it begins in. No two groups
+    /// of one name and one place in the sidebar get the same.
+    private static func details(_ c: Catalog, _ bankNames: [String]) -> [(text: String, isBare: Bool)] {
+        struct Line: Hashable { var place: LibraryPlace, name: String, text: String }
+        let groups = c.groups.map { g in (group: g, all: g.members.filter(c.recordings.indices.contains).map { c.recordings[$0] }) }
+        let ranges = c.groups.map { g in c.keyRange(of: g).map { $0.count == 1 ? noteName($0.lowerBound) : "\(noteName($0.lowerBound)) to \(noteName($0.upperBound))" } }
+        func says(_ s: String) -> Bool { s.filter(\.isLetter).count >= 3 }
+        func make(_ i: Int, exact: Bool) -> String {
+            let (g, all) = groups[i]
+            guard let first = all.first else { return "" }
+            var parts: [String] = []
+            if !says(g.name) || g.name == ranges[i], let n = all.first(where: { says($0.name) })?.name { parts.append("“\(n)”") }
+            if let k = ranges[i] { if k != g.name { parts.append(k) } } else if g.kind == .slices { parts.append(seconds(all.reduce(0) { $0 + $1.duration })) }
+            if bankNames.indices.contains(first.left.bank) { parts.append(bankNames[first.left.bank] + (exact ? " no. \(first.left.sample + 1)" : "")) }
+            return parts.joined(separator: " · ")
+        }
+        func line(_ i: Int, _ text: String) -> Line { Line(place: place(of: groups[i].group.kind), name: groups[i].group.name, text: text) }
+        var out = groups.indices.map { make($0, exact: false) }
+        let often = Dictionary(grouping: groups.indices) { line($0, out[$0]) }.values.filter { $0.count > 1 }
+        for i in often.joined() { out[i] = make(i, exact: true) }
+        // Two multisamples of a key map can hold the very same recordings.
+        var seen: [Line: Int] = [:]
+        for i in groups.indices { let l = line(i, out[i]), n = seen[l, default: 0] + 1; seen[l] = n; if n > 1 { out[i] += " (\(n))" } }
+        return groups.indices.map { (out[$0], !groups[$0].group.name.contains(where: \.isLetter) || groups[$0].group.name == ranges[$0]) }
     }
 
     /// Nil for a recording whose bank has given its names but not its headers yet.

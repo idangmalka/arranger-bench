@@ -212,7 +212,7 @@ final class KorgStyleWriterTests: XCTestCase {
         // The original strumming plays on under new music.
         s = try open(d)
         s.parts[v1]!.tracks[StyleTrack.drum.rawValue].notes = [StyleNote(tick: 0, length: 20, key: 36, velocity: 90)]
-        XCTAssertEqual(try guitar(s), ["Guitar Mode tracks keep their original strumming, which is not heard here: Variation 1, chord variation 1, Acc 2. Check on the keyboard that it fits what you changed around it."])
+        XCTAssertEqual(try guitar(s), ["Guitar Mode tracks keep their original strumming: Variation 1, chord variation 1, Acc 2. The strum heard here is only a rough guess, so check on the keyboard that it fits what you changed around it."])
         XCTAssertEqual(keys(try written(s).style, v1, .acc2), [[1536, 100, 24, 90]])
         // A section that already had music, but no guitar.
         s = try open(d); let sounds = s.parts[v3]!.tracks; s.parts[v3] = s.parts[v1]
@@ -243,6 +243,133 @@ final class KorgStyleWriterTests: XCTestCase {
             let t = try KorgStyleTree(raw(o.bank, 2)), slot = try XCTUnwrap(t.elements[0].variations[0].slots.first { $0.kind == 3 }), p = t.phrases[slot.phrase]
             XCTAssertEqual(slot.track, 4); XCTAssertEqual(p.tag, 0x0501_0008); XCTAssertEqual(p.body, Bank.stream(3072, [], tail: [0, 0]))
         }
+    }
+
+    /// Variation 1 with one accompaniment pattern on Acc 1, chord variations that play it, and what the arrangements hold beside it.
+    private func small(_ ph: [UInt8], kind: UInt8 = 2, table: [UInt8] = [UInt8](repeating: 0, count: 24), ranges: [Int: UInt8] = [:], _ extra: [[(Int, [UInt8])]] = [[]]) -> Data {
+        let cvs = extra.map { Bank.stream(1536, [Bank.start(0, 0)] + $0, tail: [1, kind, 3]) }
+        return bank(Bank.style("Old", version: 0, present: 1, list: [Int](repeating: 1, count: cvs.count), phrases: [ph], elements: [Bank.element(UInt8(1 << cvs.count - 1), 0x22, old: true, table: table, ranges: ranges, cvs)]))
+    }
+
+    /// The mark can be set by hand on a track of ordinary notes. It must not cost any of them.
+    func testTheGuitarMarkDropsOnlyStrumming() throws {
+        let acc1 = StyleTrack.acc1.rawValue, acc2 = StyleTrack.acc2.rawValue, place = "Variation 1, chord variation 1, Acc 1"
+        let d = small(Bank.phrase(2, 1536, Bank.note(0, 100, 40, 90) + Bank.note(400, 100, 60, 90)))
+        // Marked, and one velocity changed. The low note could be a command, but it was there before.
+        var s = try open(d); s.parts[v1]!.tracks[acc1].isGuitar = true; s.parts[v1]!.tracks[acc1].notes[1].velocity = 50
+        var (o, r) = try written(s)
+        XCTAssertEqual(keys(r, v1, .acc1), [[0, 100, 40, 90], [400, 100, 60, 50]]); XCTAssertFalse(o.notes.contains { $0.contains("missing") })
+        // A new low note could be either, so nothing is saved.
+        s.parts[v1]!.tracks[acc1].notes.append(StyleNote(tick: 800, length: 50, key: 24, velocity: 90))
+        XCTAssertEqual(try KorgStyleWriter.write(s).problems, ["\(place) is marked as a Guitar Mode track here, but it plays ordinary notes in the original. 1 of its notes would count as strumming commands, which this app can't save there. Turn off Guitar Mode Track in the Track menu, or clear the track."])
+        // Strumming in place of the original part: the part is gone, and that is said.
+        s = try open(d); s.parts[v1]!.tracks[acc1].isGuitar = true; s.parts[v1]!.tracks[acc1].notes = [StyleNote(tick: 10, length: 50, key: 24, velocity: 90)]
+        (o, r) = try written(s)
+        XCTAssertEqual(keys(r, v1, .acc1), []); XCTAssertTrue(o.notes.contains { $0.hasPrefix("The original part is no longer in the bank on \(place)") }); XCTAssertTrue(o.notes[0].contains("turn off Guitar Mode Track"))
+        // Melody beside strumming is kept.
+        s.parts[v1]!.tracks[acc1].notes.append(StyleNote(tick: 20, length: 50, key: 64, velocity: 90))
+        (o, r) = try written(s)
+        XCTAssertEqual(keys(r, v1, .acc1), [[20, 50, 64, 90]]); XCTAssertTrue(o.notes[0].hasPrefix("Only the ordinary notes are saved on \(place) (1 left out)."))
+        // The same on a track that was empty, with a melody alone.
+        s = try open(bank()); s.parts[v3]!.tracks[acc2].isGuitar = true; s.parts[v3]!.tracks[acc2].notes = [StyleNote(tick: 0, length: 50, key: 64, velocity: 90)]; s.parts[v3]!.tracks[acc2].source = SourceChord(root: 0, type: "Maj")
+        XCTAssertEqual(keys(try written(s).style, v3, .acc2), [[0, 50, 64, 90]])
+    }
+
+    /// Korg's own files hold guitar tracks without notes, some with controllers.
+    func testGuitarTracksWithoutNotes() throws {
+        let acc1 = StyleTrack.acc1.rawValue, cc: (Int, [UInt8]) = (0, [3, 11, 0x80 | 90]), late: (Int, [UInt8]) = (1000, [3, 11, 0x80 | 20])
+        // Clear Track takes the notes and leaves the controllers.
+        var s = try open(small(Bank.phrase(3, 1536, [cc] + Bank.note(0, 48, 24, 90) + [late], type: 7, key: 9), kind: 3))
+        XCTAssertTrue(s.parts[v1]!.tracks[acc1].isGuitar)
+        s.parts[v1]!.tracks[acc1].notes = []
+        var (o, r) = try written(s)
+        XCTAssertEqual(keys(r, v1, .acc1), []); XCTAssertEqual(r.parts[v1]!.tracks[acc1].controls, s.parts[v1]!.tracks[acc1].controls); XCTAssertEqual(r.parts[v1]!.tracks[acc1].controls.count, 2)
+        let p = try KorgStyleTree(raw(o.bank, 2)).phrases[0]
+        XCTAssertEqual(p.tag, 0x0501_0008); XCTAssertEqual(p.body, Bank.stream(1536, [cc, late], tail: [7, 9]))
+
+        // One that never had notes is marked, takes a new length and refuses new notes.
+        let d = small(Bank.phrase(3, 1536, [cc, late], type: 7, key: 9), kind: 3)
+        s = try open(d)
+        XCTAssertTrue(s.parts[v1]!.tracks[acc1].isGuitar); XCTAssertEqual(s.korg!.guitarTracks, [v1: [.acc1]]); XCTAssertEqual(s.checks.filter { $0.kind == .guitar }, [])
+        XCTAssertEqual(try raw(written(s).out.bank, 2), try raw(d, 2))
+        for (bars, events) in [(2, [cc, late]), (1, [cc, late])] {
+            s.parts[v1]!.bars = bars
+            (o, r) = try written(s)
+            XCTAssertEqual(r.parts[v1]!.bars, bars); XCTAssertEqual(try KorgStyleTree(raw(o.bank, 2)).phrases[0].body, Bank.stream(1536 * bars, events, tail: [7, 9]))
+        }
+        s.parts[v1]!.tracks[acc1].notes = [StyleNote(tick: 0, length: 50, key: 60, velocity: 90)]
+        XCTAssertEqual(try KorgStyleWriter.write(s).problems, ["Variation 1, chord variation 1, Acc 1 is a Guitar Mode track on the keyboard, though it has no notes in the original. New notes there would play as strumming, so this app can't save them. Move them to another track."])
+    }
+
+    func testSaysWhereTheChordTableStays() throws {
+        let ph = Bank.phrase(2, 1536, Bank.note(0, 100, 60, 90)), cv2 = PartID(.variation, 1, 2), acc1 = StyleTrack.acc1.rawValue
+        func said(_ s: Style) throws -> [String] { try written(s).out.notes.filter { $0.contains("Chord Table") } }
+        // Every chord plays the first one, so what is copied onto the second may stay silent.
+        var s = try open(small(ph, [[], []]))
+        XCTAssertEqual(s.parts[cv2]!.neverChosen, true)
+        s.parts[cv2]!.tracks[acc1].notes[0].key = 64; XCTAssertEqual(try said(s), [], "an edit in place says nothing new")
+        s.parts[cv2] = s.parts[v1]
+        XCTAssertEqual(try said(s), ["The bank's Chord Table may never choose Variation 1, chord variation 2, so it may stay silent. On the keyboard, choose the chords that play it in the Chord Table."])
+        // A table that knows both.
+        s = try open(small(ph, table: [UInt8](repeating: 0, count: 22) .enumerated().map { [7, 9].contains($0.offset) ? 1 : 0 }, [[], []])); s.parts[v1] = s.parts[cv2]
+        XCTAssertEqual(try said(s).count, 1); XCTAssertTrue(try said(s)[0].hasPrefix("The bank keeps its own Chord Table, which differs from what is shown here: Variation 1, chord variation 1 plays on Maj, Maj6,"))
+    }
+
+    func testSaysWhatBecomesOfTempoChanges() throws {
+        let ph = Bank.phrase(2, 1536, Bank.note(0, 100, 60, 90)), cv2 = PartID(.variation, 1, 2), tempo: (Int, [UInt8]) = (800, [9, 0x7E, 0, 2, 2, 80])
+        func said(_ s: Style) throws -> [String] { try written(s).out.notes.filter { $0.contains("empo changes") } }
+        let d = small(ph, [[tempo], []]), lost = "Tempo changes inside a section are not all saved in ", kept = "The bank keeps the original tempo changes inside "
+        var s = try open(d); XCTAssertEqual(s.parts[v1]!.changesTempo, true); XCTAssertEqual(try said(s), [])
+        s.parts[v1]!.tracks[StyleTrack.drum.rawValue].notes = [StyleNote(tick: 0, length: 20, key: 36, velocity: 90)]; XCTAssertEqual(try said(s), [], "an added track plays along")
+        s = try open(d); s.parts[cv2] = s.parts[v1]
+        XCTAssertEqual(try said(s).count, 1); XCTAssertTrue(try said(s)[0].hasPrefix(lost + "Variation 1, chord variation 2,"))
+        s = try open(d); s.parts[v1] = s.parts[cv2]
+        XCTAssertEqual(try said(s).count, 1); XCTAssertTrue(try said(s)[0].hasPrefix(kept + "Variation 1, chord variation 1,"))
+        // Both have some, but not the same ones.
+        s = try open(small(ph, [[tempo], [(100, tempo.1)]])); s.parts[cv2]!.tracks[StyleTrack.acc1.rawValue].notes[0].key = 72
+        XCTAssertTrue(try said(s)[0].hasPrefix(kept + "Variation 1, chord variation 2,"))
+        // A shorter section loses the later ones.
+        s = try open(d); s.parts[v1]!.beats = 1; s.parts[cv2]!.beats = 1
+        XCTAssertTrue(try said(s)[0].hasPrefix(lost + "Variation 1, chord variation 1,"))
+    }
+
+    /// Only where such a sound is heard.
+    func testATrackWithoutNotesNeedsNoSoundOfTheSet() throws {
+        var s = try open(small(Bank.phrase(2, 1536, Bank.note(0, 100, 60, 90)), ranges: [3 * 6 + 2: 64]))
+        XCTAssertEqual(try written(s).out.notes.count, 1); XCTAssertTrue(try written(s).out.notes[0].contains("not in this folder"))
+        s.parts[v1]!.tracks[StyleTrack.acc1.rawValue].notes = []
+        s.parts[v1]!.tracks[StyleTrack.drum.rawValue].notes = [StyleNote(tick: 0, length: 20, key: 36, velocity: 90)]
+        XCTAssertEqual(try written(s).out.notes, [])
+    }
+
+    /// The bank's name is said whenever it is not the one on screen, also when the cut leaves the old name.
+    func testSaysTheNameWheneverItDiffers() throws {
+        var s = try open(bank()); s.name = "Slów Waltz"
+        var o = try written(s).out
+        XCTAssertEqual(o.name, "Slow Waltz"); XCTAssertEqual(o.changed, []); XCTAssertEqual(o.notes, ["The style is named “Slow Waltz” in the bank, which has room for 16 plain letters."])
+        s = try open(bank(room: 6)); XCTAssertEqual(s.name, "Slow"); s.name = "Slow Waltz"; o = try written(s).out
+        XCTAssertEqual(o.changed, []); XCTAssertEqual(o.notes.count, 1)
+    }
+
+    /// Two hits of one key at one moment: the first in the file ends first, so an edit must keep the longer one second.
+    func testDoubledHitsKeepTheirLengths() throws {
+        let acc1 = StyleTrack.acc1.rawValue
+        let ph = Bank.phrase(2, 1536, [(0, [1, 69, 0x80 | 100]), (0, [1, 69, 0x80 | 90]), (0, [3, 11, 0x80 | 90]), (135, [0, 69, 0xC0]), (184, [0, 69, 0xC0]), (400, [1, 50, 0x80 | 90]), (500, [0, 50, 0xC0])])
+        let d = small(ph)
+        XCTAssertEqual(keys(try open(d), v1, .acc1), [[0, 135, 69, 100], [0, 184, 69, 90], [400, 100, 50, 90]])
+        for i in 0..<3 { for v in [1, 70, 127] {
+            var s = try open(d); s.parts[v1]!.tracks[acc1].notes[i].velocity = v
+            let (o, r) = try written(s)
+            XCTAssertEqual(keys(r, v1, .acc1), keys(s, v1, .acc1), "note \(i), velocity \(v)"); XCTAssertEqual(o.notes, [])
+        } }
+        // A third hit between them, and one without length before them.
+        for n in [150, 1] {
+            var s = try open(d); s.parts[v1]!.tracks[acc1].notes.append(StyleNote(tick: 0, length: n, key: 69, velocity: 60))
+            XCTAssertEqual(keys(try written(s).style, v1, .acc1), keys(s, v1, .acc1))
+        }
+        // Where the later one ends first, the file has no way to say so.
+        var s = try open(d); s.parts[v1]!.tracks[acc1].notes.append(StyleNote(tick: 20, length: 30, key: 69, velocity: 60))
+        XCTAssertTrue(try written(s).out.notes[0].contains("overlap another note of the same key"))
     }
 
     /// The mixer shows settings of a copied track that the bank keeps in its own way.
@@ -398,6 +525,9 @@ final class KorgStyleWriterTests: XCTestCase {
         // Variation 1 holds a guitar pattern, whose commands are not understood well enough to fit them to another length.
         s = try open(bank()); s.parts[v1]!.bars = 4
         XCTAssertTrue(try KorgStyleWriter.write(s).problems[0].contains("Guitar Mode"))
+        // Without its notes only a length is left.
+        s.parts[v1]!.tracks[StyleTrack.acc2.rawValue].notes = []
+        XCTAssertEqual(try written(s).style.parts[v1]!.bars, 4)
         s = try open(bank()); s.parts[v3]!.beats = 3
         XCTAssertTrue(try KorgStyleWriter.write(s).problems[0].contains("same time signature"))
         s = try open(bank()); s.parts[brk]!.bars = 33
@@ -560,6 +690,40 @@ final class KorgStyleWriterTests: XCTestCase {
         }
         print("REAL ORDER compared \(compared) events \(events) moved \(moved) guitar notes \(guitars)")
         XCTAssertGreaterThan(compared, 0); XCTAssertEqual(moved, 0)
+    }
+
+    /// One velocity of a doubled hit changes in each style that has one, and every note keeps its length and velocity.
+    func testRealBanksKeepDoubledHits() throws {
+        guard let path = ProcessInfo.processInfo.environment["KORG_BANKS"] else { throw XCTSkip("KORG_BANKS names no folder") }
+        var styles = 0, doubled = 0, tried = 0, refused = 0, differ = 0, said = 0, rng = Seeded()
+        for u in FileManager.default.enumerator(at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil)!.compactMap({ $0 as? URL }).filter({ $0.pathExtension.lowercased() == "sty" }).sorted(by: { $0.path < $1.path }) {
+            let d = try Data(contentsOf: u)
+            for (i, x) in try KorgSet.readStyles(d).enumerated() where !x.style.parts.isEmpty {
+                var s = x.style; styles += 1
+                s.korg = try KorgStyleSource(bank: d, file: u.lastPathComponent, index: i)
+                var hits: [(p: PartID, t: Int, n: Int)] = [], others: [(p: PartID, t: Int, n: Int)] = []
+                for p in s.parts.keys.sorted() { for t in 0..<8 where !s.parts[p]!.tracks[t].isGuitar {
+                    let notes = s.parts[p]!.tracks[t].notes, twins = Dictionary(grouping: notes.indices) { [notes[$0].tick, notes[$0].key, notes[$0].isNoise ? 1 : 0] }.values.filter { g in Set(g.map { notes[$0].length }).count > 1 }
+                    hits += twins.flatMap { $0 }.sorted().map { (p, t, $0) }
+                    others += notes.indices.map { (p, t, $0) }
+                } }
+                if !hits.isEmpty { doubled += 1 }
+                for list in [hits, others] {
+                    guard let h = list.randomElement(using: &rng) else { continue }
+                    var c = s; c.parts[h.p]!.tracks[h.t].notes[h.n].velocity = c.parts[h.p]!.tracks[h.t].notes[h.n].velocity % 127 + 1
+                    let o = try KorgStyleWriter.write(c)
+                    guard o.isReady else { refused += 1; continue }
+                    tried += 1
+                    let r = try KorgSet.readStyles(o.bank)[0].style, t = StyleTrack(rawValue: h.t)!
+                    if keys(r, h.p, t) != keys(c, h.p, t) {
+                        differ += 1; if o.notes.contains(where: { $0.contains("another note of the same key") }) { said += 1 }
+                        if differ < 6 { let a = keys(c, h.p, t), b = keys(r, h.p, t); print("DIFFERS", u.lastPathComponent, i, h.p.marker, t.title, "lost", a.filter { !b.contains($0) }.prefix(4), "gained", b.filter { !a.contains($0) }.prefix(4)) }
+                    }
+                }
+            }
+        }
+        print("DOUBLED styles \(styles) with doubled hits \(doubled) edits \(tried) refused \(refused) differ \(differ) of which said \(said)")
+        XCTAssertGreaterThan(styles, 0); XCTAssertEqual(differ, 0)
     }
 
     /// `KORG_BANKS=<folder>` runs every style there, untouched and with random edits. No bank is kept with the tests.

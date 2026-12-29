@@ -15,7 +15,7 @@ public enum TXProgram {
         out.notes += Korg.oscillatorNote(m.name, layers: layers.count, sides: 1, for: .pa5x).map { [$0] } ?? []
         // Korg's guide wants velocity ranges to meet without a gap, and to overlap only on purpose.
         let faults = m.velocityFaults()
-        out.notes += faults.silent.map { [$0] } ?? []; out.info += faults.doubled.map { [$0] } ?? []
+        out.notes += [faults.silent, faults.doubled].compactMap { $0 }
         func write(_ z: Zone) -> String {
             let base = clean(z.name, 40)
             var file = base, n = 2

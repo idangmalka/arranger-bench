@@ -2,6 +2,7 @@ import BenchCore
 import SwiftUI
 
 struct LibraryView: View {
+    @Environment(\.isShort) private var isShort
     @ObservedObject var library: LibraryModel
     @AppStorage("librarySidebar") private var sidebar = LibrarySidebar.widths.lowerBound
 
@@ -17,10 +18,11 @@ struct LibraryView: View {
                     LibrarySidebar(side: library.side, library: library).frame(width: LibrarySidebar.width(sidebar))
                     SidebarEdge(width: $sidebar)
                     VStack(spacing: 0) {
-                        bars
+                        LibraryBars(library: library, side: library.side)
                         filters
                         Divider()
-                        LibraryListHost(list: library.list).overlay { if library.shownCount == 0 { nothing } }.frame(minHeight: 200)
+                        // Message details and the explanation of the list to check can both be open.
+                        LibraryListHost(list: library.list).overlay { if library.shownCount == 0 { nothing } }.frame(minHeight: isShort ? 110 : 200)
                         Divider()
                         LibraryPreview(library: library, auditioner: library.auditioner).frame(height: 128)
                         Divider()
@@ -32,31 +34,6 @@ struct LibraryView: View {
         .sheet(item: $library.proposal) { LibraryProposalSheet(library: library, proposal: $0) }
         .sheet(item: $library.export) { LibraryExportSheet(library: library, request: $0) }
         .onDisappear { library.auditioner.stop() }
-    }
-
-    @ViewBuilder private var bars: some View {
-        if case .unavailable(let name) = library.state {
-            bar("exclamationmark.triangle.fill", "“\(name)” is not connected. Reconnect it to listen or export.") {
-                Button("Try Again") { library.reconnect() }
-                Button("Locate…") { library.chooseFolder() }
-            }
-        } else if library.asksForSet {
-            bar("info.circle", "Open the whole .KST or .SET folder, not only its samples: it also holds the exact sound of compressed recordings and the real key maps.") {
-                Button("Open Folder…") { library.chooseFolder() }
-                Button { library.stopAsking() } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).help("Dismiss").accessibilityLabel("Dismiss")
-            }
-        }
-    }
-    private func bar(_ symbol: String, _ text: String, @ViewBuilder _ buttons: () -> some View) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol).accessibilityHidden(true)
-                // Not a free height: asked for its narrowest shape the text would be a thousand points high, and the window would grow to that.
-                Text(text).lineLimit(2).frame(minWidth: 400, maxWidth: .infinity, alignment: .leading).layoutPriority(1)
-                HStack(spacing: 8) { buttons() }.fixedSize().layoutPriority(2)
-            }.controlSize(.small).padding(.horizontal, 12).padding(.vertical, 7).background(Color.secondary.opacity(0.1))
-            Divider()
-        }
     }
 
     private var filters: some View {
@@ -122,6 +99,82 @@ struct LibraryView: View {
             Button("New Drum Kit") { library.make(.newDrumKit) }.disabled(!ready || none && group == nil).fixedSize().help("One recording per key")
             Button("New Multisample") { library.make(.newMultisample) }.buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command).disabled(!ready || none && group == nil).fixedSize()
         }.padding(.horizontal, 12).frame(height: 44)
+    }
+}
+
+/// One line above the list at most: what is wrong, what the list is, or what is missing. Both objects decide which.
+private struct LibraryBars: View {
+    @ObservedObject var library: LibraryModel
+    @ObservedObject var side: LibrarySide
+    @ViewBuilder var body: some View {
+        if case .unavailable(let name) = library.state {
+            bar("exclamationmark.triangle.fill", "“\(name)” is not connected. Reconnect it to listen or export.") {
+                Button("Try Again") { library.reconnect() }
+                Button("Locate…") { library.chooseFolder() }
+            }
+        } else if library.isChecking, side.checks > 0 {
+            LibraryCheckIntro(library: library, side: side)
+        } else if library.asksForSet {
+            bar("info.circle", "Open the whole .KST or .SET folder, not only its samples: it also holds the exact sound of compressed recordings and the real key maps.") {
+                Button("Open Folder…") { library.chooseFolder() }
+                Button { library.stopAsking() } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).help("Dismiss").accessibilityLabel("Dismiss")
+            }
+        }
+    }
+    private func bar(_ symbol: String, _ text: String, @ViewBuilder _ buttons: () -> some View) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).accessibilityHidden(true)
+                // Not a free height: asked for its narrowest shape the text would be a thousand points high, and the window would grow to that.
+                Text(text).lineLimit(2).frame(minWidth: 400, maxWidth: .infinity, alignment: .leading).layoutPriority(1)
+                HStack(spacing: 8) { buttons() }.fixedSize().layoutPriority(2)
+            }.controlSize(.small).padding(.horizontal, 12).padding(.vertical, 7).background(Color.secondary.opacity(0.1))
+            Divider()
+        }
+    }
+}
+
+private extension Text { func room() -> some View { lineLimit(3).frame(minWidth: 400, maxWidth: .infinity, alignment: .leading) } }
+/// What the list to check is, before anyone starts on thousands of recordings.
+struct LibraryCheckIntro: View {
+    @ObservedObject var library: LibraryModel
+    @ObservedObject var side: LibrarySide
+    /// The numbers are from made-up sounds, see `testWhatABestGuessIsWorth`.
+    static func worth(byDoubt: Bool) -> String { "Sound 1 is the best guess.\(byDoubt ? " The most doubtful come first." : "") With made-up sounds it was right about 2 times in 3: 4 in 10 of the most doubtful fifth, 9 in 10 of the least doubtful two fifths." }
+    static let lead = "**You can use them all without checking, but some will be wrong.**"
+    static func settling(_ s: LibraryModel.KeyMapState) -> String {
+        switch s {
+        case .missing: "**To settle them without listening,** open the whole set with its RAM.KMP. That file holds the exact numbers. Not yet tried with one from a real keyboard."
+        case .waiting: "The key map of this set is still being read."
+        case .read: "The key map of this set does not settle these."
+        case .broken: "This set's RAM.KMP, which holds the exact numbers, could not be read. These sounds are worked out from the audio alone."
+        }
+    }
+    var body: some View {
+        let map = library.keyMapState, goesOn = side.work != nil || side.paused
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Image(systemName: "questionmark.circle").accessibilityHidden(true)
+                    Text("\(many(side.checks, "recording"))\(goesOn ? " so far" : "") with a sound that is not certain").fontWeight(.semibold).monospacedDigit().lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button(library.explainsChecks ? "Hide" : "What Is This?") { library.explainsChecks.toggle() }.buttonStyle(.link).fixedSize()
+                        .accessibilityLabel(library.explainsChecks ? "Hide the explanation" : "Explain this list")
+                }
+                if library.explainsChecks {
+                    // No free height here either, see `bar`.
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(Text(.init(Self.lead))) Each one plays and exports with its best guess, and the list that comes with an export marks it.").room()
+                        Text("**What the guess is worth:** \(Self.worth(byDoubt: library.isByDoubt)) Listen to those you need, and stop when you like. Each answer settles that recording and its exact copies, no others.").room()
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(.init(Self.settling(map))).room()
+                            if map == .missing { Button("Open Whole Set…") { library.chooseFolder() }.fixedSize() }
+                        }
+                    }.padding(.leading, 21)
+                }
+            }.controlSize(.small).padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).background(Color.secondary.opacity(0.1))
+            Divider()
+        }
     }
 }
 
@@ -225,7 +278,7 @@ struct LibraryPreview: View {
         case .recovered where s.pick == .byEar: ("Chosen by ear", "You chose this sound.")
         case .recovered where s.pick == .unheard: ("Best guess kept", "You kept the best guess without listening. It can be wrong.")
         case .recovered: ("Recovered sound", "Decoded from the audio alone. One answer fits. It is seldom wrong, but nothing proves it. Listen before you rely on it.")
-        case .check: ("Check by ear", "Decoded from the audio alone, and not certain. It is right more often than not. Listen before you use it.")
+        case .check: ("Check by ear", "Decoded from the audio alone, and not certain. It is right more often than not. You can use it as it is, but it can be wrong. Listen first where it matters.")
         }
     }
     private var keepAll: some View {
@@ -297,15 +350,19 @@ private struct LibraryWave: View {
                             Rectangle().fill(Color.primary).frame(width: 1).offset(x: g.size.width * min(1, (auditioner.position ?? 0) / max(z.duration, 0.001)))
                         }
                     }
-                } else { Rectangle().fill(Color.quiet.opacity(0.4)).frame(height: 1) }
+                } else { WaitingWave() }
             }
             .contentShape(Rectangle())
             .onTapGesture { p in if let z = focus.zone { library.play(from: z.duration * p.x / max(g.size.width, 1)) } }
         }
         .clipShape(RoundedRectangle(cornerRadius: 6)).overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)) }
         .help(focus.problem == nil ? "Click to play from there" : "")
-        .accessibilityElement(children: .ignore).accessibilityLabel(focus.problem ?? "Waveform\(focus.zone?.validLoop == nil ? "" : ", with a loop")")
+        .accessibilityElement(children: .ignore).accessibilityLabel(focus.problem ?? (focus.peaks.isEmpty ? "Waveform, still being read" : nil) ?? "Waveform\(focus.zone?.validLoop == nil ? "" : ", with a loop")")
     }
+}
+/// Not a line, which would look like silence.
+private struct WaitingWave: View {
+    var body: some View { HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Reading the sound…").foregroundStyle(Color.quiet) }.frame(maxWidth: .infinity, maxHeight: .infinity) }
 }
 /// AppKit, because a SwiftUI canvas keeps some 200 MB of graphics memory while recordings change quickly.
 private struct LibraryWaveShape: NSViewRepresentable, Equatable {

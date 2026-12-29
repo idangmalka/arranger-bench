@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SamplesView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.isShort) private var isShort
     @State private var finding = false
 
     var body: some View {
@@ -34,8 +35,10 @@ struct SamplesView: View {
                     SampleTable(finding: $finding).frame(minHeight: 130, idealHeight: 260)
                     detail.frame(minHeight: 300, idealHeight: 360)
                 }
-                Divider()
-                KeyboardStrip().frame(height: 100)
+                if !isShort {
+                    Divider()
+                    KeyboardStrip().frame(height: 100)
+                }
             }
         }
     }

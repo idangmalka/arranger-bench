@@ -119,6 +119,33 @@ import XCTest
         l.close()
     }
 
+    /// BENCH_BANKS again: how long the waveforms on screen take while everything is still being checked in the background.
+    func testWaveformsOnScreenInTheOwnersFolder() async throws {
+        guard let path = env["BENCH_BANKS"] else { throw XCTSkip("needs BENCH_BANKS") }
+        var f = KorgFolder()
+        f.banks = try FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil).filter { $0.pathExtension.uppercased() == "PCM" }
+        let l = model(); l.playOnSelect = false
+        let w = offscreen(NSSize(width: 1240, height: 760), LibraryView(library: l)); defer { w.close() }
+        l.open(f, title: "Folder"); await until(120) { l.state == .ready }; settle(w)
+        func blank() -> Int { l.list.visibleRows.filter { let r = l.rows.catalog.recordings[Int($0)]; return r.frames > 0 && l.outlines[r.left] == nil }.count }
+        await until(60) { blank() == 0 }
+        await until(120) { l.side.work?.text.hasPrefix("Checking") == true }
+        for (what, places) in [("all recordings", Set([LibraryPlace.all])), ("the list to check", [.check])] {
+            if places == [.check] { await until(120) { l.side.checks > 400 } }
+            l.side.places = places; settle(w)
+            var t: [Double] = [], late = 0
+            for i in 0..<20 {
+                autoreleasepool { l.list.table.scroll(NSPoint(x: 0, y: l.list.table.rect(ofRow: (i * 7919 + 211) % max(1, l.shownCount - 40)).minY)); settle(w) }
+                let a = ContinuousClock.now
+                while blank() > 0, milliseconds(.now - a) < 5000 { try await Task.sleep(for: .milliseconds(5)) }
+                if blank() > 0 { late += 1 }; t.append(milliseconds(.now - a))
+            }
+            t.sort()
+            print("MEASURE waveforms, \(what): a screen is complete after \(Int(t[10])) ms (median), \(Int(t[17])) ms (9 in 10), \(late) of 20 not within 5 s; background \(l.side.work.map { "\($0.done)/\($0.total)" } ?? "done")")
+        }
+        l.close()
+    }
+
     /// BENCH_BANKS again, as a slow stick would give it: the headers come one bank at a time, long after the names.
     func testTheOwnersFolderFromASlowStick() async throws {
         guard let path = env["BENCH_BANKS"] else { throw XCTSkip("needs BENCH_BANKS") }

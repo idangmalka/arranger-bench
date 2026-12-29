@@ -105,24 +105,23 @@ final class CoreFaultTests: XCTestCase {
         setenv("BENCH_SNAPSHOT", dir.path, 1)
     }
     override func tearDown() async throws { try? FileManager.default.removeItem(at: dir) }
-    func pause(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
     func exists(_ m: AppModel) -> Bool { FileManager.default.fileExists(atPath: m.recovery!.url.path) }
 
     func testASecondCopyQuittingKeepsTheFirstCopysRecovery() async throws {
         let a = AppModel(); a.editSamples("t") { _ = $0.add([smallZone("a")]); $0.name = "Hours of work" }
-        a.autosaveNow(); await pause(1)
+        a.autosaveNow(); await settled { !a.autosaving }
         XCTAssertTrue(exists(a))
         let b = AppModel(); XCTAssertFalse(b.isDirty)
         b.finish()                                   // what quitting an untouched copy does
         XCTAssertTrue(exists(a), "B deleted A's only safety copy")
-        a.autosaveNow(); await pause(1)
+        a.autosaveNow(); await settled { !a.autosaving }
         XCTAssertTrue(exists(a), "and A does not write it again, because nothing changed")
     }
     func testASecondCopysAutosaveDoesNotReplaceTheFirst() async throws {
         let a = AppModel(); a.editSamples("t") { _ = $0.add([smallZone("a")]); $0.name = "Work of A" }
-        a.autosaveNow(); await pause(1)
+        a.autosaveNow(); await settled { !a.autosaving }
         let b = AppModel(); b.editSamples("t") { _ = $0.add([smallZone("b")]); $0.name = "B" }
-        b.autosaveNow(); await pause(1)
+        b.autosaveNow(); await settled { !b.autosaving }
         XCTAssertEqual(try Project.open(a.recovery!.url).project.banks[0].name, "Work of A")
     }
     func testUnreadableRecoverySurvivesQuitting() async throws {
@@ -145,7 +144,7 @@ final class CoreFaultTests: XCTestCase {
         let audio = u.appendingPathComponent("Audio")
         let f = try FileManager.default.contentsOfDirectory(at: audio, includingPropertiesForKeys: nil).first { try Data(contentsOf: $0).count == 2100 * 4 }!
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: f.path)   // a passing read error
-        let m = AppModel(); m.open([u]); await pause(1)
+        let m = AppModel(); m.open([u]); await settled { !m.busy && m.notice != nil }
         XCTAssertEqual(m.current.zones.count, 1)
         XCTAssertNil(m.projectURL, "Save would replace the original and delete the audio it could not read")
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.path))
@@ -153,16 +152,16 @@ final class CoreFaultTests: XCTestCase {
     func testOpeningABankKeepsANamedEmptyMultisample() async throws {
         let m = AppModel(); m.editSamples("t") { $0.name = "My plan" }
         let sf = dir.appendingPathComponent("a.sf2"); try SoundFont.write(Multisample(name: "s", zones: [smallZone("a")])).write(to: sf)
-        m.open([sf]); await pause(1)
+        m.open([sf]); await settled { !m.busy && m.hasSamples }
         XCTAssertTrue(m.banks.contains { $0.name == "My plan" }, "\(m.banks.map(\.name))")
     }
     func testOpeningAMissingProjectSaysWhy() async throws {
-        let m = AppModel(); m.open([dir.appendingPathComponent("Unplugged/song.abench")]); await pause(1)
+        let m = AppModel(); m.open([dir.appendingPathComponent("Unplugged/song.abench")]); await settled { m.notice != nil }
         XCTAssertFalse(m.notice?.lines.first?.contains("is not an Arranger Bench project") ?? true, "\(m.notice?.lines ?? [])")
     }
     func testAFailedProjectStillOpensTheOtherFiles() async throws {
         let m = AppModel(), sf = dir.appendingPathComponent("a.sf2"); try SoundFont.write(Multisample(name: "s", zones: [smallZone("a")])).write(to: sf)
-        m.open([dir.appendingPathComponent("none.abench"), sf]); await pause(1.5)
+        m.open([dir.appendingPathComponent("none.abench"), sf]); await settled { m.hasSamples }
         XCTAssertTrue(m.hasSamples)
     }
 }

@@ -153,6 +153,10 @@ struct LibraryProposal: Identifiable {
     }
 }
 
+extension LibraryProposal {
+    static func doubtfulTitle(_ n: Int, leaveOut: Bool) -> String { "\(leaveOut ? "Leave Out" : "Include") \(n) Doubtful" }
+}
+
 struct LibraryProposalSheet: View {
     @ObservedObject var library: LibraryModel
     @State var proposal: LibraryProposal
@@ -196,7 +200,7 @@ struct LibraryProposalSheet: View {
             HStack {
                 let on = p.lines.contains { !$0.doubts.isEmpty && $0.included }
                 if doubtful > 0, !on || p.canLeaveOutDoubtful {
-                    Button(on ? "Leave Out the \(doubtful) to Check" : "Use the \(doubtful) to Check") { proposal.includeDoubtful(!on) }
+                    Button(LibraryProposal.doubtfulTitle(doubtful, leaveOut: on)) { proposal.includeDoubtful(!on) }.help("The recordings with a note under “Please check”")
                 }
                 Text("\(p.includedCount.formatted()) of \(many(p.lines.count, "recording"))\(p.zoneCount > 128 ? ". A multisample holds 128, so this makes several." : "")").foregroundStyle(Color.quiet).monospacedDigit()
                 Spacer()

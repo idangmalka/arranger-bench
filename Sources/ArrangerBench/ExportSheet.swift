@@ -69,7 +69,7 @@ struct SamplePlan: Sendable {
             var out: [Multisample] = [], names = Set<String>()
             for m in list {
                 let layers = m.layers(), faults = m.velocityFaults()
-                p.notes += faults.silent.map { [$0] } ?? []; p.info += faults.doubled.map { [$0] } ?? []
+                p.notes += [faults.silent, faults.doubled].compactMap { $0 }
                 if model.isPa, layers.contains(where: { l in
                     var taken = Set<Int>()
                     return l.indices.contains { i in let z = m.zones[i], keys = z.low...max(z.low, z.high); defer { taken.formUnion(keys) }; return !taken.isDisjoint(with: keys) }
@@ -194,7 +194,10 @@ struct ExportSheet: View {
     @State private var everything = true
     @State private var plan: Result<SamplePlan, Error>?
     @State private var showsContents = false
-    @State private var showsSteps = false
+    /// The steps on the keyboard, in place of what to check first.
+    @State var showsSteps = false
+    @State private var showsSettings = false
+    @State private var showsFacts = false
     /// Off, the style goes out as a MIDI file. Only a style from a .STY bank has the choice.
     @State var asBank = false
     @State private var bank: Result<KorgStyleWriter.Output, Error>?
@@ -206,7 +209,7 @@ struct ExportSheet: View {
     private var name: String { everything && model.banks.count > 1 ? model.projectURL?.deletingPathExtension().lastPathComponent ?? model.current.name : model.current.name }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        FitSheet(page: showsSteps ? 1 : 0) {
             Text(kind == .style ? "Export Style" : "Export Samples").font(.title2.bold())
             Form {
                 Picker("Keyboard", selection: Binding(get: { target }, set: { model.choose($0) })) {
@@ -227,17 +230,24 @@ struct ExportSheet: View {
             }
             if kind == .samples { Text(active.about).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             Divider()
-            ScrollView { VStack(alignment: .leading, spacing: 10) { details }.frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 250)
-            HStack {
-                Spacer()
-                Button("Cancel") { model.export = nil }.keyboardShortcut(.cancelAction)
-                Button("Export…") { go() }.keyboardShortcut(.defaultAction).disabled(!ready)
+            if hasSteps {
+                Picker("Show", selection: $showsSteps) { Text("Before You Export").tag(false); Text("\(steps.count) Steps on the Keyboard").tag(true) }.pickerStyle(.segmented).labelsHidden()
             }
+        } content: {
+            if hasSteps, showsSteps {
+                SheetLines(steps.enumerated().map { "\($0 + 1). \($1)" })
+                Text("The steps appear again after the export, and are saved as a text file beside it.").font(.callout).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true)
+            } else { details }
+        } bottom: {
+            Button("Cancel") { model.export = nil }.keyboardShortcut(.cancelAction)
+            Button("Export…") { go() }.keyboardShortcut(.defaultAction).disabled(!ready)
         }
-        .padding(20).frame(width: 560)
-        .task(id: "\(target.rawValue)\(active.rawValue)\(everything)\(asBank)") { await prepare() }
+        .task(id: choice) { await prepare() }
+        // Another choice has warnings of its own, so they come first again.
+        .onChange(of: choice) { showsSteps = false }
     }
 
+    private var choice: String { "\(target.rawValue)\(active.rawValue)\(everything)\(asBank)" }
     private var ready: Bool {
         if asBank { return (try? bank?.get())?.isReady == true }
         if kind == .style { return !model.style.exportedParts.isEmpty }
@@ -250,74 +260,88 @@ struct ExportSheet: View {
         return []
     }
 
-    /// Problems first, then one line on what is written. The rest opens on request.
+    private var hasSteps: Bool { ready && !steps.isEmpty }
+    private var steps: [String] { asBank ? target.styleBankSteps(file: model.style.korg?.file ?? "") : kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
+
+    /// What an import can do to what is already in the keyboard.
+    static func caveat(_ kind: AppModel.ExportKind, _ m: KeyboardModel) -> String {
+        guard m.isPa else { return "Not yet tried on a real keyboard. If it asks where the samples go, choose Append, because Clear deletes the samples now in memory. " + KeyboardModel.powerOffWarning }
+        return "Not yet tried on a real \(m.rawValue). Make a backup first. " + (kind == .style ? "The import replaces these sections in the style you import into." : "Save to an empty location on the keyboard, because anything already there is deleted.")
+    }
+    /// Notes from opening the file that tell of nothing lost, or that repeat a warning of the export. Any other note stays in sight, also one with new words.
+    static func canWait(_ note: String, beside checks: [String]) -> Bool {
+        ["The style has no channel table (CASM)", "The Chord Table gives some chords to chord variations that have no notes here"].contains { note.hasPrefix($0) }
+            || note.contains(" is longer than 32 bars") && checks.contains { $0.hasPrefix("Longer than the 32 bars allowed") }
+    }
+
+    /// What is written, the caution for this keyboard, then every warning. Only settings, facts and lists wait behind a click.
     @ViewBuilder private var details: some View {
         if asBank { bankDetails } else if kind == .samples, plan == nil {
             ProgressView("Preparing…").controlSize(.small)
         } else if case .failure(let e) = plan, kind == .samples {
             Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
         } else {
-            let done = try? plan?.get()
-            ForEach(checks.prefix(most), id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-            if checks.count > most { Text("and \(checks.count - most) more, listed in the text file").foregroundStyle(.secondary) }
-            if checks.isEmpty { Label("No problems found for the \(target.rawValue).", systemImage: "checkmark.circle").symbolRenderingMode(.multicolor) }
-            if let done { Text(done.summary(list.filter { !$0.zones.isEmpty }.count)) }
-            if kind == .style, !model.style.exportedParts.isEmpty {
-                Text("1 MIDI file and a text file: \(model.style.exportedSections.joined(separator: ", ")). Any other section already in the style on the keyboard stays as it is.").fixedSize(horizontal: false, vertical: true)
+            let done = try? plan?.get(), list = kind == .style ? model.checks : [], sections = kind == .style ? model.style.exportedSections : []
+            let checks = checks, opened = kind == .style ? model.style.fileNotes ?? [] : [], byHand = list.filter { $0.kind.group == .byHand && $0.kind != .sounds }
+            // Sounds that are missing and what the export leaves out are more than a setting.
+            let differs = list.filter { $0.kind == .sounds || $0.kind.group == .lost && $0.kind != .neverChosen }
+            let facts = (done?.info ?? []) + list.filter { $0.kind == .neverChosen }.map { "\($0.title). \($0.advice)" } + opened.filter { Self.canWait($0, beside: checks) }
+            let lost = opened.filter { !Self.canWait($0, beside: checks) }, isFine = checks.isEmpty && differs.isEmpty && lost.isEmpty
+            if let done { summary(done.summary(self.list.filter { !$0.zones.isEmpty }.count) + ".", isFine) } else if !sections.isEmpty {
+                summary("1 MIDI file and a text file, with \(sections.count) section\(sections.count == 1 ? "" : "s").", isFine)
             }
-            ForEach(done?.info ?? [], id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
-            let list = kind == .style ? model.checks : [], fileNotes = kind == .style ? model.style.fileNotes ?? [] : []
-            // Guitar tracks are named among the problems above.
-            ForEach([StyleCheck.Group.byHand, .lost], id: \.self) { g in
-                let here = list.filter { $0.kind.group == g }
-                if !here.isEmpty {
-                    Text(g.rawValue).font(.headline).padding(.top, 4)
-                    ForEach(here) { c in (Text(c.title).fontWeight(.medium) + Text("  \(c.advice)").foregroundStyle(.secondary)).fixedSize(horizontal: false, vertical: true) }
+            if hasSteps { WarningLine(Self.caveat(kind, target)) }
+            ForEach(WarningGroup.together(checks), id: \.text) { WarningLine($0) }
+            ForEach(differs) { WarningLine("\($0.title). \($0.advice)") }
+            if !lost.isEmpty {
+                Text("From the original file").font(.headline).padding(.top, 4)
+                ForEach(lost, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
+            }
+            if !sections.isEmpty {
+                fold("Set by hand, because the import leaves them out: \((["tempo", "track volumes"] + byHand.map(Self.short)).joined(separator: ", "))", $showsSettings) {
+                    ForEach(byHand) { c in (Text(c.title).fontWeight(.medium) + Text("  \(c.advice)").foregroundStyle(Color.quiet)).fixedSize(horizontal: false, vertical: true) }
+                    Text("The text file lists every section and track.").foregroundStyle(Color.quiet)
+                }
+                fold("Sections", $showsContents) {
+                    Text("\(sections.joined(separator: ", ")). Any other section already in the style on the keyboard stays as it is.").fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if !list.isEmpty { Text("The text file lists every section and track.").font(.callout).foregroundStyle(.secondary) }
-            if !fileNotes.isEmpty {
-                Text("From the original file").font(.headline).padding(.top, 4)
-                ForEach(fileNotes, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
-            }
+            if !facts.isEmpty { fold("Good to know (\(facts.count))", $showsFacts) { SheetLines(facts) } }
             let items = done?.items ?? []
             if !items.isEmpty {
-                DisclosureGroup("Contents", isExpanded: $showsContents) {
-                    lines(items.prefix(40).map { $0 })
-                    if items.count > 40 { Text("and \(items.count - 40) more, listed in the text file").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
+                fold("Contents", $showsContents) {
+                    SheetLines(items.prefix(40).map { $0 })
+                    if items.count > 40 { Text("and \(items.count - 40) more, listed in the text file").foregroundStyle(Color.quiet) }
                 }
-            }
-            if !steps.isEmpty {
-                DisclosureGroup("On the keyboard", isExpanded: $showsSteps) { lines(steps.enumerated().map { "\($0 + 1). \($1)" }) }
-                Text("The steps appear again after the export, and are saved as a text file beside it.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
     @ViewBuilder private var bankDetails: some View {
-        Label(KorgStyleWriter.warning, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true)
         switch bank {
         case nil: ProgressView("Preparing…").controlSize(.small)
         case .failure(let e): Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
         case .success(let b):
             ForEach(b.problems, id: \.self) { Label($0, systemImage: "xmark.octagon").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-            ForEach(b.notes, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-            ForEach(target.styleBankFacts(model.style.korg), id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
             if b.isReady {
                 Text("A new .SET folder with only this style, and a text file. " + (b.changed.isEmpty ? "Nothing was changed, so it is the original style, byte for byte." : "Everything not changed here stays as it was in the original file."))
-                    .fixedSize(horizontal: false, vertical: true)
-                if !b.changed.isEmpty { DisclosureGroup("Changed", isExpanded: $showsContents) { lines(b.changed) } }
-                DisclosureGroup("On the keyboard", isExpanded: $showsSteps) { lines(steps.enumerated().map { "\($0 + 1). \($1)" }) }
-                Text("The steps appear again after the export, and are saved as a text file beside it.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
             }
+            WarningLine(KorgStyleWriter.warning)
+            WarningLine(target.styleBankFacts(model.style.korg).joined(separator: " "))
+            ForEach(b.notes, id: \.self) { WarningLine($0) }
+            if b.isReady, !b.changed.isEmpty { fold("Changed (\(b.changed.count))", $showsContents) { SheetLines(b.changed) } }
         }
     }
-    /// Without steps there is no text file, so nothing may be left out here.
-    private var most: Int { steps.isEmpty ? .max : 12 }
-    private var steps: [String] { asBank ? target.styleBankSteps(file: model.style.korg?.file ?? "") : kind == .style ? model.style.exportedParts.isEmpty ? [] : model.style.importSteps(for: target) : (try? plan?.get())?.steps ?? [] }
-    private func lines(_ text: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(text.enumerated()), id: \.offset) { Text($0.element).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
+    private func summary(_ text: String, _ isFine: Bool) -> some View {
+        Label { Text(text + (isFine ? " No problems found for the \(target.rawValue)." : "")).fontWeight(.medium).fixedSize(horizontal: false, vertical: true) }
+            icon: { Image(systemName: isFine ? "checkmark.circle" : "square.and.arrow.up").symbolRenderingMode(.multicolor) }
+    }
+    private static func short(_ c: StyleCheck) -> String {
+        switch c.kind { case .keyChord: "Key/Chord"; case .trackType: "Track Type"; case .chordTable: "Chord Table"; case .ntt: "NTT"; case .keyRange: "key range"; default: c.title }
+    }
+    private func fold(_ title: String, _ open: Binding<Bool>, @ViewBuilder _ content: @escaping () -> some View) -> some View {
+        DisclosureGroup(isExpanded: open) { VStack(alignment: .leading, spacing: 6, content: content).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4) }
+            label: { Text(title).fixedSize(horizontal: false, vertical: true) }
     }
 
     private func prepare() async {
@@ -363,6 +387,8 @@ enum Exporter {
     /// Writes files whose paths share one top-level name. If that name is taken, a number is added, so nothing is replaced.
     static func write(_ files: [(path: String, data: Data)], sheet: String?, into folder: URL) throws -> URL {
         let fm = FileManager.default
+        // A link that leads nowhere is somebody's too, so the name itself is looked up, not what it points to.
+        func isTaken(_ u: URL) -> Bool { var s = stat(); return lstat(u.path, &s) == 0 }
         // Only the first name is checked against what is there, so no path may climb out from under it.
         guard files.allSatisfy({ f in let p = f.path.split(separator: "/"); return !p.isEmpty && !p.contains { $0 == ".." || $0 == "." } }) else { throw FormatError("A file name in this export is not safe, so nothing was written.") }
         let tops = Set(files.map { $0.path.split(separator: "/").first.map(String.init) ?? $0.path })
@@ -374,29 +400,34 @@ enum Exporter {
             let isKorg = stem(t) == stem(t).uppercased() && stem(t).count <= 8
             return (isKorg && !mark.isEmpty ? String(stem(t).prefix(8 - mark.count)) + mark : stem(t) + (mark.isEmpty ? "" : " " + mark)) + ext(t)
         }
-        while tops.contains(where: { fm.fileExists(atPath: folder.appendingPathComponent(renamed($0)).path) }) { mark = "\(n)"; n += 1 }
-        var main = folder, made: [URL] = [], folders = Set<String>()
-        // These names were free, so everything under them is ours. Half an export must not pass for a whole one.
+        while tops.contains(where: { isTaken(folder.appendingPathComponent(renamed($0))) }) { mark = "\(n)"; n += 1 }
+        var main = folder, made: [URL] = [], tried = Set<String>(), folders = Set<String>()
+        // Half an export must not pass for a whole one. Only what was made here is taken away again: a name joins the list once it is ours.
         do {
         for f in files {
             var parts = f.path.split(separator: "/").map(String.init)
             parts[0] = renamed(parts[0])
             let top = folder.appendingPathComponent(parts[0])
-            if !made.contains(top) { made.append(top) }
+            if parts.count > 1, tried.insert(parts[0]).inserted {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                // Fails if something of that name came in between.
+                try fm.createDirectory(at: top, withIntermediateDirectories: false); made.append(top)
+            }
             let u = folder.appendingPathComponent(parts.joined(separator: "/"))
             try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
             for i in parts.indices.dropLast() { let d = parts[...i].joined(separator: "/"); if folders.insert(d).inserted { Companion.remove(for: folder.appendingPathComponent(d)) } }
             try f.data.write(to: u, options: .atomic)
+            if parts.count == 1 { made.append(top) }
             Companion.remove(for: u)
             main = folder.appendingPathComponent(parts[0])
         }
         if let sheet {
             var u = folder.appendingPathComponent("\(stem(main.lastPathComponent)) - keyboard notes.txt"), k = 2
-            while fm.fileExists(atPath: u.path) { u = folder.appendingPathComponent("\(stem(main.lastPathComponent)) - keyboard notes \(k).txt"); k += 1 }
-                        // A changed folder name has to be right in the notes too.
+            while isTaken(u) { u = folder.appendingPathComponent("\(stem(main.lastPathComponent)) - keyboard notes \(k).txt"); k += 1 }
+            // A changed folder name has to be right in the notes too.
             let text = tops.reduce(sheet) { $0.replacingOccurrences(of: "- \($1)/", with: "- \(renamed($1))/") }
-            made.append(u)
             try Data(text.utf8).write(to: u, options: .atomic)
+            made.append(u)
             Companion.remove(for: u)
         }
         } catch { for u in made { try? fm.removeItem(at: u); Companion.remove(for: u) }; throw error }

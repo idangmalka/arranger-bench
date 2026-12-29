@@ -61,7 +61,7 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
     /// A Pa keeps imported samples in its internal memory. A KRONOS or Triton holds them only until it is switched off.
     public var losesSamplesAtPowerOff: Bool { !isPa }
     /// To be said wherever samples are loaded, because the silence afterwards looks like a bad export.
-    static let powerOffWarning = "The keyboard forgets loaded samples when you switch it off. Finish before you do, or load the files again afterwards."
+    public static let powerOffWarning = "The keyboard forgets loaded samples when you switch it off. Finish before you do, or load the files again afterwards."
 
     /// How to keep a copy first. No copy holds everything, so what it leaves out is named, and so is the price of loading it.
     public func backupSteps() -> [String] {

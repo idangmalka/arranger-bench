@@ -102,10 +102,128 @@ import XCTest
         for i in 0..<5 { all.append(try put([1, 2, 3], "bad\(i).wav")) }
         all += [try put([1], "notes.txt"), dir.appendingPathComponent("gone.wav")]
         m.open(all); await idle(m)
-        XCTAssertEqual(m.notice?.title, "Opened 1 of 6 files"); XCTAssertEqual(m.notice?.isWarning, true)
+        XCTAssertEqual(m.notice?.title, "Opened 1 of 8 files", "the text file and the missing one count too"); XCTAssertEqual(m.notice?.isWarning, true)
         let causes = AppModel.Cause.group(m.notice?.lines ?? [])
         XCTAssertEqual(causes.count, 3, "\(causes.map(\.text))"); XCTAssertEqual(causes.first { $0.lines.count > 1 }?.lines.count, 5)
         XCTAssertEqual(m.current.zones.count, 1)
+    }
+    /// Styles, recordings and other files opened together once gave two messages, and blamed a text file for not being a style.
+    func testMixedFilesGiveOneReport() async throws {
+        let (m, _) = model(), wavs = [try wav("a.wav"), try wav("b.wav")]
+        let bad = [try put([], "empty.wav"), try put([1], "note.txt"), try put([1, 2, 3], "broken.wav"), try put([1, 2, 3], "broken.mid")]
+        m.announce("Older news", ["x.wav: y"])
+        m.open(wavs + bad); await idle(m); await idle(m)
+        var n = try XCTUnwrap(m.notice)
+        XCTAssertEqual(n.title, "Opened 2 of 6 files"); XCTAssertNil(n.summary); XCTAssertTrue(n.isWarning); XCTAssertEqual(m.workspace, .samples)
+        for u in bad { XCTAssertEqual(n.lines.filter { $0.contains(u.lastPathComponent) }.count, 1, u.lastPathComponent) }
+        XCTAssertEqual(n.earlier.map(\.title), ["Older news"], "nothing of this action is among the older messages")
+        // With a style that does open, it is named, and the count stands beside it.
+        m.notice = nil; m.open(wavs + bad + [try put(Self.pa5xStyle(), "g.stg")]); await idle(m); await idle(m)
+        n = try XCTUnwrap(m.notice)
+        XCTAssertEqual(n.title, "Opened “Groove” and 2 sample files"); XCTAssertTrue(n.summary?.hasPrefix("4 of 7 files could not be opened.") == true, n.summary ?? "none")
+        for u in bad { XCTAssertEqual(n.lines.filter { $0.contains(u.lastPathComponent) }.count, 1, u.lastPathComponent) }
+        XCTAssertEqual(n.earlier.count, 0); XCTAssertEqual(m.workspace, .styles); XCTAssertEqual(n.action?.title, "Show Samples")
+        // Nothing opens: no kind of file is named that was not meant.
+        m.notice = nil; m.open(Array(bad.suffix(1)) + [bad[0]]); await idle(m)
+        XCTAssertEqual(m.notice?.title, "None of the 2 files could be opened")
+        m.notice = nil; m.open([bad[3]]); await idle(m); XCTAssertEqual(m.notice?.title, "The file could not be opened")
+    }
+    func testAProjectAndOtherFilesGiveOneReport() async throws {
+        let (m, _) = model()
+        m.open([try project("One", "1.abench"), try project("Two", "2.abench"), try wav("extra.wav"), try put([1], "note.txt")]); await idle(m); await idle(m)
+        let n = try XCTUnwrap(m.notice)
+        XCTAssertEqual(n.title, "Only one project was opened"); XCTAssertEqual(n.summary, "1 of 4 files could not be opened, and 1 was left out.", "nothing is wrong with the second project"); XCTAssertEqual(n.lines.count, 2); XCTAssertEqual(n.earlier.count, 0)
+    }
+    func testBanksOpenedWithRecordingsJoinTheReport() async throws {
+        let (m, _) = model(), pcm = try set(styles: 0).appendingPathComponent("PCM"), cut = pcm.appendingPathComponent("RAM02.PCM")
+        // Still a bank by its front, but cut off inside its table of contents.
+        try Data(contentsOf: cut).prefix(60).write(to: cut)
+        m.open([pcm, try wav("a.wav"), try put([1], "note.txt")]); await idle(m)
+        while m.library.state != .ready { try await Task.sleep(for: .seconds(0.02)) }
+        let n = try XCTUnwrap(m.notice)
+        XCTAssertEqual(n.earlier.count, 0, "\(n.earlier.map(\.title))"); XCTAssertEqual(n.title, "Opened 3 of 5 files"); XCTAssertEqual(n.lines.filter { $0.contains("RAM02.PCM") }.count, 1, "\(n.lines)")
+    }
+    /// A bank that is still one by its front, but cut off inside its table of contents.
+    private func cutOff(_ bank: Int...) throws { for i in bank { let u = dir.appendingPathComponent("Gig.KST/PCM/RAM0\(i).PCM"); try Data(contentsOf: u).prefix(60).write(to: u) } }
+    /// They take longer than three small banks.
+    private func longWavs() throws -> [URL] {
+        let d = try AudioFiles.wav(smallZone("x", frames: 44100 * 20))
+        return try (0..<40).map { let u = dir.appendingPathComponent("long\($0).wav"); try d.write(to: u); return u }
+    }
+    func testBanksThatAreDoneFirstJoinTheReport() async throws {
+        let (m, _) = model(), gig = try set(styles: 0), wavs = try longWavs(); try cutOff(2)
+        m.open([gig] + wavs); await settled { m.library.state == .ready }
+        XCTAssertTrue(m.busy, "the recordings take longer"); XCTAssertNil(m.notice, "there is more to come")
+        await settled { !m.busy }; await idle(m)
+        var n = try XCTUnwrap(m.notice)
+        XCTAssertEqual(n.title, "Opened 42 of 43 files"); XCTAssertTrue(n.isWarning); XCTAssertEqual(n.lines.filter { $0.contains("RAM02.PCM") }.count, 1, "\(n.lines)"); XCTAssertEqual(n.earlier.count, 0)
+        // With nothing wrong the banks are named as well.
+        m.notice = nil; _ = try set(styles: 0); m.open([gig, wavs[0]]); await idle(m); await settled { m.library.state == .ready }
+        XCTAssertEqual(m.notice?.title, "Opened 1 sample file and 3 sample banks"); XCTAssertEqual(m.notice?.isWarning, false)
+        // Whoever cancels the recordings still hears of the banks.
+        m.notice = nil; try cutOff(3); m.open([gig] + wavs); await settled { m.library.state == .ready && m.progress?.total != nil }
+        try XCTUnwrap(m.progress?.cancel)(); await settled { m.notice != nil }
+        n = m.notice!; XCTAssertEqual(n.title, "Opened 2 sample banks in the Library"); XCTAssertEqual(n.summary, "1 of 43 files could not be opened."); XCTAssertEqual(n.lines.count, 2, "\(n.lines)"); XCTAssertTrue(n.lines.contains("40 sample files were not opened."))
+    }
+    func testALaterOpeningLeavesTheEarlierReport() async throws {
+        let (m, _) = model(), gig = try set(styles: 0)
+        m.open([gig, try wav("a.wav"), try put([1], "note.txt")]); await idle(m); await settled { m.library.state == .ready }
+        let first = try XCTUnwrap(m.notice); XCTAssertEqual(first.title, "Opened 4 of 5 files")
+        // Its banks are slow this time, so that both reports are there when they come.
+        try cutOff(1, 2); var isHeld = true; let read = m.library.readBanks
+        m.library.readBanks = { while isHeld { try await Task.sleep(for: .milliseconds(10)) }; return try await read($0, $1, $2) }
+        m.open([gig, try wav("b.wav")]); await idle(m); XCTAssertEqual(m.notice?.title, "Opened 1 sample file and 3 sample banks")
+        m.announce("Something else", ["x"]); isHeld = false; await settled { m.library.state == .ready }
+        let n = try XCTUnwrap(m.notice)
+        XCTAssertEqual(n.title, "Opened 2 of 4 files"); XCTAssertEqual(n.lines.count, 1, "\(n.lines)")
+        XCTAssertEqual(n.earlier.map(\.title), ["Something else", first.title], "each report once"); XCTAssertEqual(n.earlier.last?.lines, first.lines)
+    }
+    func testNotesOnTheKeyMapAreInTheReport() async throws {
+        let (m, _) = model(), gig = try set(styles: 0)
+        // A key table that disagrees with the zones.
+        var map = MadeUp.keyMap([.init(name: "Hit 1", id: 1 << 32 | 1)], [.init(name: "M", zones: [(0, 127, 60)])])
+        let i = try XCTUnwrap(map.indices.first { $0 + 128 < map.count && map[$0..<$0 + 128].allSatisfy { $0 == 0 } }); map[i + 60] = 9
+        _ = try put(map, "Gig.KST/MULTISMP/RAM.KMP")
+        m.open([gig, try wav("a.wav")]); await idle(m); await settled { m.library.state == .ready }
+        let notes = try XCTUnwrap(m.library.keyMap?.notes); XCTAssertEqual(notes.count, 1)
+        XCTAssertEqual(m.notice?.title, "Opened 1 sample file and 3 sample banks"); XCTAssertEqual(m.notice?.lines, notes); XCTAssertEqual(m.notice?.earlier.count, 0)
+        m.notice = nil; try cutOff(2); m.open([gig, try wav("a.wav")]); await idle(m); await settled { m.library.state == .ready }
+        XCTAssertEqual(m.notice?.lines.count, 2); XCTAssertEqual(m.notice?.lines.last, notes[0])
+        // The Library alone says the same.
+        m.notice = nil; m.open([gig]); await idle(m); await settled { m.library.state == .ready }
+        XCTAssertEqual(m.notice?.title, "Opened 2 of 3 banks"); XCTAssertEqual(m.notice?.lines.last, notes[0])
+    }
+    func testAFileLeftOutOnPurposeIsNoFailure() async throws {
+        let (m, _) = model([0, 0]), long = dir.appendingPathComponent("long.wav"), all = [try put(Self.pa5xStyle(), "g.stg"), try wav("a.wav"), long]
+        try AudioFiles.wav(Zone(name: "x", sampleRate: 8000, channels: [[Float](repeating: 0.1, count: 8000 * 310)])).write(to: long)
+        m.open(all); await idle(m); await idle(m)
+        XCTAssertEqual(m.notice?.title, "Opened “Groove” and 1 sample file"); XCTAssertTrue(m.notice?.summary?.hasPrefix("1 of 3 files was left out.") == true, m.notice?.summary ?? "none")
+        m.notice = nil; m.open([long, try put([1, 2, 3], "broken.wav")]); await idle(m); XCTAssertEqual(m.notice?.title, "No files were opened")
+    }
+    /// The real screens, in the usual window and in the smallest one, less the title bar.
+    func testTheDetailsLeaveTheScreenBelowUsable() throws {
+        let (m, _) = model(); m.endWelcome(); m.editSamples("t") { _ = $0.add([smallZone("Low E")]) }; m.selection = Set(m.current.zones.map(\.id))
+        for size in [NSSize(width: 1240, height: 748), NSSize(width: 1000, height: 628)] {
+            for (w, words) in [(Workspace.styles, ["Hear on chord", "Variation 2", "Click to add", "Velocity"]), (.samples, ["Multisample", "Low E", "Root key", "Peak"])] {
+                m.workspace = w; m.notice = nil; m.announce("Opened 1 of 26 files", (0..<26).map { "Reason \(Character(UnicodeScalar(65 + $0)!))." }); m.showsDetails = true
+                let seen = try wordsOn(ContentView().environmentObject(m), size)
+                for t in ["Reason B."] + words { XCTAssertTrue(seen.contains(t), "\(w) at \(size): \(t) is not in: \(seen)") }
+            }
+        }
+    }
+    /// A scroll view that was taller than its frame covered the buttons of the workspace below.
+    func testTheDetailsNeverCoverHalfARow() throws {
+        let (m, _) = model()
+        m.announce("Opened 1 of 90 files", (0..<30).map { "Reason \(Character(UnicodeScalar(65 + $0 % 26)!))\($0 < 26 ? "" : "x")." }); m.showsDetails = true
+        var top: CGFloat = 0, inside: CGFloat = 0
+        for (size, pushed) in [(NSSize(width: 1000, height: 628), false), (NSSize(width: 1000, height: 1000), true)] {
+            let v = NewsArea { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity).onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { top = $0.minY; inside = $0.height } }.environmentObject(m)
+            let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false); w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: v); w.orderFrontRegardless(); defer { w.close() }
+            RunLoop.main.run(until: Date() + 0.3)
+            XCTAssertEqual(top, pushed ? 37 + 240 : 37, accuracy: 1); XCTAssertGreaterThanOrEqual(inside, NewsArea<Color>.least, "the workspace keeps the room it needs")
+        }
+        XCTAssertEqual(NewsArea<Color>.panel(20), 44); XCTAssertEqual(NewsArea<Color>.panel(900), 240)
     }
     func testNothingToOpenSaysSo() async throws {
         let (m, _) = model(); try FileManager.default.createDirectory(at: dir.appendingPathComponent("Empty"), withIntermediateDirectories: true)
@@ -216,7 +334,7 @@ import XCTest
         try Project(banks: [Multisample(name: "Work", zones: [smallZone("a", frames: 3000), smallZone("b")])], style: .template(), model: .pa5x).save(to: u)
         let audio = u.appendingPathComponent("Audio"); try FileManager.default.removeItem(at: audio.appendingPathComponent(try FileManager.default.contentsOfDirectory(atPath: audio.path)[0]))
         let (m, asked) = model([0])
-        m.offerRecovery(); try await Task.sleep(for: .seconds(0.6))
+        m.offerRecovery(); try await written(m)
         XCTAssertEqual(m.current.zones.count, 1); XCTAssertTrue(m.isDirty); XCTAssertNil(m.projectURL)
         let kept = try XCTUnwrap(m.notice?.reveal); XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path)); XCTAssertTrue(m.notice?.isWarning == true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: m.recovery!.url.path), "what was read has a safety copy at once")
@@ -254,6 +372,39 @@ import XCTest
         let end = Date() + 30
         while m.autosaving, Date() < end { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(m.autosaving)
+    }
+    /// BENCH_COPY_MB=<megabytes of 32-bit audio> prints what a safety copy costs in a project of that size.
+    func testWhatASafetyCopyCosts() async throws {
+        guard let mb = ProcessInfo.processInfo.environment["BENCH_COPY_MB"].flatMap(Int.init) else { throw XCTSkip("needs BENCH_COPY_MB") }
+        let (m, _) = model(), each = 1 << 18
+        let zones = (0..<mb).map { i in Zone(name: "s\(i)", sampleRate: 44100, channels: [(0..<each).map { Float(($0 &* 7919 &+ i &* 31) % 4001 - 2000) / 32768 }]) }
+        m.editBanks("t") { $0 = [Multisample(name: "a", zones: zones)] }
+        func cpu() -> Double { var u = rusage(); getrusage(RUSAGE_SELF, &u); return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6 }
+        for what in ["first copy", "copy after one edit", "copy after another", "one more"] {
+            m.editSamples("t") { $0.zones[3].root += 1 }
+            let c = cpu(), t = Date(); m.autosaveNow(); let main = -t.timeIntervalSinceNow
+            var worst = 0.0
+            while m.autosaving { let a = Date(); try await Task.sleep(for: .milliseconds(2)); m.editSamples("drag", merge: "x") { $0.zones[5].tune = ($0.zones[5].tune + 1) % 50 }; worst = max(worst, -a.timeIntervalSinceNow - 0.002) }
+            print(String(format: "MEASURE \(mb) MB, \(what): main thread %.1f ms, whole copy %.2f s, processor %.2f s, longest wait of an edit meanwhile %.0f ms", main * 1000, -t.timeIntervalSinceNow, cpu() - c, worst * 1000))
+        }
+    }
+    /// The copy once came only every 30 seconds, so a crash could cost that much work.
+    func testACopyFollowsSoonAfterAnEdit() async throws {
+        let (m, _) = model()
+        func name() -> String? { (try? Project.open(m.recovery!.url))?.project.banks[0].name }
+        func wait(for want: String) async throws { let end = Date() + 20; while name() != want, Date() < end { try await Task.sleep(for: .milliseconds(20)) }; XCTAssertEqual(name(), want) }
+        m.editSamples("t") { $0.name = "Before" }
+        XCTAssertNil(m.copyDelay, "nothing is copied before the app has started")
+        m.copyDelay = 0.2
+        m.editSamples("t") { $0.name = "One" }; try await wait(for: "One")
+        // An edit made while a copy is being written gets the next one, undo counts as an edit, and so does the keyboard.
+        m.editSamples("t") { $0.name = "Two" }; m.autosaveNow(); m.editSamples("t") { $0.name = "Three" }; try await wait(for: "Three")
+        m.undo(); try await wait(for: "Two")
+        m.choose(.pa700); let end = Date() + 20
+        while (try? Project.open(m.recovery!.url))?.project.model != .pa700, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(try Project.open(m.recovery!.url).project.model, .pa700)
+        // While someone keeps editing it waits.
+        try await written(m); m.copyDelay = 5; m.editSamples("t") { $0.name = "Late" }; try await Task.sleep(for: .seconds(0.3)); XCTAssertFalse(m.autosaving); XCTAssertEqual(name(), "Two")
     }
     func testFailedCopiesCountWhileSomeoneKeepsEditing() async throws {
         let (m, _) = model(); m.editSamples("t") { _ = $0.add([smallZone("a")]) }

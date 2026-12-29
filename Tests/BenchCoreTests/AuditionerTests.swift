@@ -71,6 +71,8 @@ import XCTest
         let out = try a.output.render(48_000)
         XCTAssertEqual(a.playing, last.id); XCTAssertEqual(crossings(out[0].suffix(24_000)), 50, accuracy: 1)
     }
+    /// A fixed time is too short on a Mac that is busy enough.
+    private func until(_ ok: () -> Bool) async throws { let end = Date() + 30; while !ok(), Date() < end { try await Task.sleep(for: .milliseconds(10)) }; XCTAssertTrue(ok()) }
     func testLetsTheDeviceRestAfterAWhile() async throws {
         let a = Auditioner(silent: true, rest: 0.1), z = tone(200, 2)
         a.play(z); _ = try a.output.render(960)
@@ -78,16 +80,15 @@ import XCTest
         // A new start within the pause keeps it going.
         a.stop(); a.play(z); _ = try a.output.render(960)
         try await Task.sleep(for: .milliseconds(300)); XCTAssertTrue(a.output.engine.isRunning)
-        a.stop(); try await Task.sleep(for: .milliseconds(400)); XCTAssertFalse(a.output.engine.isRunning)
+        a.stop(); try await until { !a.output.engine.isRunning }
         a.play(z); XCTAssertGreaterThan(try a.output.render(4_800)[0].map(abs).max()!, 0.4)
         a.play(tone(300, 0.05)); _ = try a.output.render(9_600)
-        try await Task.sleep(for: .milliseconds(500)); XCTAssertNil(a.playing); XCTAssertFalse(a.output.engine.isRunning, "also after the end")
+        try await until { a.playing == nil && !a.output.engine.isRunning } // Also after the end.
     }
     func testSaysWhenItHasEnded() async throws {
         let a = Auditioner(silent: true)
         a.play(tone(300, 0.05)); _ = try a.output.render(9_600)
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertNil(a.playing)
+        try await until { a.playing == nil }
         // A recording with wild values stays within full scale.
         a.play(tone(300, 0.2, level: 7))
         XCTAssertLessThanOrEqual(try a.output.render(9_600)[0].map(abs).max()!, 1.001)

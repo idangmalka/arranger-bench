@@ -187,35 +187,36 @@ struct KeyboardTestKitSheet: View {
     @State private var kit: Result<KeyboardTestKit, Error>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        FitSheet {
             Text("Try It on Your Keyboard").font(.title2.bold())
             Text("No export of this app has been tried on a real keyboard yet. This makes a small folder with sounds\(model.keyboard.isPa ? " and a style" : "") of its own, and a one-page checklist that says what you should see and hear.").fixedSize(horizontal: false, vertical: true)
             Picker("Keyboard", selection: Binding(get: { model.keyboard }, set: { model.choose($0) })) { ForEach(KeyboardModel.allCases) { Text($0.rawValue).tag($0) } }.fixedSize()
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch kit {
-                    case .success(let k):
-                        ForEach(Array(k.items.enumerated()), id: \.offset) { n, i in
-                            VStack(alignment: .leading, spacing: 2) { Text("\(n + 1). \(i.title)").fontWeight(.semibold); Text(i.hear).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true) }
-                        }
-                    case .failure(let e): Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red)
-                    case nil: ProgressView("Preparing…").controlSize(.small)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(height: 230)
-            Label("Back up the keyboard first. The checklist says how. Its steps only add new things, as long as you save to empty locations.", systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Spacer()
-                Button("Cancel") { model.export = nil }.keyboardShortcut(.cancelAction)
-                Button("Make the Test Kit…") { go() }.keyboardShortcut(.defaultAction).disabled((try? kit?.get()) == nil)
+            WarningLine("Back up the keyboard first. The checklist says how. Its steps only add new things, as long as you save to empty locations.")
+        } content: {
+            switch kit {
+            case .success(let k):
+                ForEach(Array(zip(k.items, Self.heard(k.items.map(\.hear))).enumerated()), id: \.offset) { n, i in
+                    VStack(alignment: .leading, spacing: 2) { Text("\(n + 1). \(i.0.title)").fontWeight(.semibold); Text(i.1).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true) }
+                }
+            case .failure(let e): Label(e.localizedDescription, systemImage: "xmark.octagon").foregroundStyle(.red)
+            case nil: ProgressView("Preparing…").controlSize(.small)
             }
+        } bottom: {
+            Button("Cancel") { model.export = nil }.keyboardShortcut(.cancelAction)
+            Button("Make the Test Kit…") { go() }.keyboardShortcut(.defaultAction).disabled((try? kit?.get()) == nil)
         }
-        .padding(20).frame(width: 560)
         .task(id: model.keyboard) {
             kit = nil
             let m = model.keyboard, r = await Task.detached(priority: .userInitiated) { Result { try KeyboardTestKit(for: m) } }.value
             if !Task.isCancelled { kit = r }
+        }
+    }
+    /// What a test repeats from an earlier one is said once.
+    static func heard(_ all: [String]) -> [String] {
+        all.enumerated().map { n, s in
+            guard let same = all[..<n].firstIndex(where: s.hasPrefix) else { return s }
+            return "The same as test \(same + 1)." + s.dropFirst(all[same].count)
         }
     }
     private func go() {

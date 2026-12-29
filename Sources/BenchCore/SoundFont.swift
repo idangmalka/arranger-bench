@@ -62,7 +62,12 @@ public enum SoundFont {
         return try write([Multisample(name: ms.name, zones: ms.zones.filter { keys[$0.id] != nil })], ms.name, keys: keys)
     }
 
-    private static func write(_ list: [Multisample], _ title: String, keys: [UUID: [ClosedRange<Int>]]?) throws -> Data {
+    /// For `SetSounds`: every zone sounds, also where several lie on one key. `release` is in timecents, for 100 dB.
+    static func layered(_ ms: Multisample, release: Int? = nil) throws -> Data {
+        let keys = Dictionary(uniqueKeysWithValues: ms.zones.map { z in (z.id, z.low > previewTop ? (z.low...z.high).map { $0...$0 } : (z.high <= previewTop ? [z.low...z.high] : [z.low...previewTop] + (previewTop + 1...z.high).map { $0...$0 })) })
+        return try write([ms], ms.name, keys: keys, release: release ?? -3986)
+    }
+    private static func write(_ list: [Multisample], _ title: String, keys: [UUID: [ClosedRange<Int>]]?, release: Int = -3986) throws -> Data {
         let list = list.filter { !$0.zones.isEmpty }
         guard !list.isEmpty else { throw FormatError("There are no samples to export.") }
         guard list.count <= 128 else { throw FormatError("A SoundFont bank holds 128 instruments; this would need \(list.count).") }
@@ -93,7 +98,7 @@ public enum SoundFont {
                     igen.le16(Gen.keyRange); igen.u8(r.lowerBound); igen.u8(r.upperBound)
                     igen.le16(Gen.velRange); igen.u8(z.velLow); igen.u8(z.velHigh)
                     // The default release of 1 ms cuts a low note off with a click. This one takes 0.1 s to fall by 100 dB.
-                    var gens = [(Gen.release, -3986), (Gen.rootKey, root), (Gen.coarse, z.tune / 100), (Gen.fine, z.tune % 100),
+                    var gens = [(Gen.release, release), (Gen.rootKey, root), (Gen.coarse, z.tune / 100), (Gen.fine, z.tune % 100),
                                 (Gen.sampleModes, z.validLoop == nil ? 0 : 1)]
                     if z.fixedPitch, !own { gens.append((Gen.scaleTuning, 0)) }
                     if z.isStereo { gens.append((Gen.pan, side == 0 ? -500 : 500)) }

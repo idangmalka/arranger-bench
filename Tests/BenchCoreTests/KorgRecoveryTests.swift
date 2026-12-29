@@ -319,6 +319,27 @@ final class KorgRecoveryTests: XCTestCase {
         }
     }
 
+    /// What the app says above the list to check: a best guess is right about 2 times in 3, 9 in 10 near its end and 4 in 10 at its top.
+    /// Asked for like the one below. On 10,318 of 14,000 clips that came on the list, 7,042 were right (68%): 89% of the least doubtful two fifths, 39% of the most doubtful fifth.
+    func testWhatABestGuessIsWorth() throws {
+        guard ProcessInfo.processInfo.environment["BENCH_DECODER"] != nil else { throw XCTSkip("Set BENCH_DECODER=1, in a release build") }
+        let kinds = FakeKorg.Signal.allCases, others = FakeKorg.Other.allCases, lock = NSLock()
+        var seen: [(doubt: Double, right: Bool)] = []
+        DispatchQueue.concurrentPerform(iterations: 14_000) { i in
+            var g = FakeKorg.Random(1_700_000 + (i < 6000 ? i : 94_000 + i))
+            let x = i >= 6000 ? FakeKorg.other(others[i % 8], &g) : i % 2 == 0 ? FakeKorg.note(&g, peak: [300.0, 1000, 3000, 10000, 30000][i / 2 % 5]) : i % 4 == 1 ? FakeKorg.burst(&g, silence: false) : FakeKorg.signal(kinds[i / 4 % 5], &g)
+            let codes = FakeKorg.encode(x)
+            guard let r = self.recover(codes), r.certainty == .check else { return }
+            let right = FakeKorg.quality(x, self.decode(codes, r.coefficients)) > min(20, FakeKorg.quality(x, self.decode(codes, FakeKorg.numbers(x))) - 3)
+            lock.withLock { seen.append((r.doubt, right)) }
+        }
+        seen.sort { $0.doubt < $1.doubt }
+        func share(_ s: ArraySlice<(doubt: Double, right: Bool)>) -> Double { Double(s.filter(\.right).count) / Double(s.count) }
+        let n = seen.count, all = share(seen[...]), low = share(seen[..<(n * 2 / 5)]), high = share(seen[(n * 4 / 5)...])
+        print("DECODER best guesses to check: \(n), right \(all), least doubtful \(low), most doubtful \(high)")
+        XCTAssertEqual(all, 0.68, accuracy: 0.03); XCTAssertEqual(low, 0.89, accuracy: 0.03); XCTAssertEqual(high, 0.39, accuracy: 0.04)
+    }
+
     /// Many clips. Too slow without the optimiser, so only on request: BENCH_DECODER=1 swift test -c release -Xswiftc -enable-testing
     func testManyMadeUpClips() throws {
         guard ProcessInfo.processInfo.environment["BENCH_DECODER"] != nil else { throw XCTSkip("Set BENCH_DECODER=1, in a release build") }

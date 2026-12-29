@@ -187,12 +187,13 @@ struct ProcessItems: View {
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var drop: String?
+    @State private var height: CGFloat = 680
 
     private var title: String { model.projectURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let n = model.notice { MessageBar(notice: n); Divider() }
+        // Samples gives up its keyboard while the details are open in a small window.
+        NewsArea(least: model.workspace == .samples ? 475 : 500) {
             Group {
                 if model.welcoming { WelcomeView() } else {
                     switch model.workspace {
@@ -205,6 +206,7 @@ struct ContentView: View {
         }
         .navigationTitle(title)
         .navigationSubtitle(model.isDirty ? "Edited" : "")
+        .background(GeometryReader { g in Color.clear.onAppear { height = g.size.height }.onChange(of: g.size.height) { height = g.size.height } })
         .background(WindowMark(edited: model.isDirty, url: model.projectURL))
         .toolbar {
             ToolbarItem(placement: .navigation) {
@@ -230,7 +232,7 @@ struct ContentView: View {
         }
         .disabled(model.busy)
         .overlay { if let p = model.progress { ProgressCard(progress: p) } }
-        .sheet(item: $model.export) { k in Group { if k == .testKit { KeyboardTestKitSheet() } else { ExportSheet(kind: k) } }.environmentObject(model) }
+        .sheet(item: $model.export) { k in Group { if k == .testKit { KeyboardTestKitSheet() } else { ExportSheet(kind: k) } }.environmentObject(model).environment(\.sheetRoom, height) }
         .sheet(item: $model.styleChoice) { StyleChooser(choice: $0).environmentObject(model) }
     }
 }
@@ -287,7 +289,7 @@ struct StyleChooser: View {
         // Busy until then, so that nothing else starts in between. The sheet must close before a question can open.
         model.progress = .init(text: "Opening “\(e.name)”…")
         model.styleChoice = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.progress = nil; model.openStyle(e, choice.skipped, set: choice.set) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.progress = nil; model.openStyle(e, set: choice.set) }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

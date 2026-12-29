@@ -14,12 +14,12 @@ The app is not notarized by Apple, so macOS blocks it once. Open it, dismiss the
 
 ## Library
 
-Open a whole `.KST` or `.SET` folder, or only its `PCM` folder, and every recording in it is listed. Nothing on the disk is changed.
+Open a whole `.KST` or `.SET` folder, or only its `PCM` folder, and every recording in it is listed with its waveform. Nothing on the disk is changed.
 
 - **Search** by name, and filter by length, loop, and mono or stereo. Press Space to listen.
 - **Stereo** recordings are put back together, also when left and right lie in different banks. Where only the names suggest it, the app says "Stereo?".
-- **Compressed recordings** need numbers from the set's `RAM.KMP`. The app uses that file when it is there, but this has not been tried with one from a real keyboard. Without it the app works the sound out, and lists the ones it is not sure of under **Check by Ear**. The most doubtful come first. There you can compare the possible sounds with the keys 1 to 4, keep one and go on with Return, or keep the best guess for all selected at once, and undo it. A best guess that you kept without listening stays marked, and gives way when an uncompressed copy or a better search settles the sound. Expect a long list: on one large set half of the compressed recordings were on it, and most of those already had the right sound. A recording that is not on the list can still be wrong. How often is only an observed rate: in that set, 822 recordings that were not listed could be compared with an uncompressed copy, and none was wrong. That fits any rate up to about 1 in 270. Of 28,000 made-up sounds that were not listed, about 1 in 500 was wrong, and of plucked strings, the hardest kind, about 1 in 50.
-- **Instruments** come from the key maps of the set. Without them, the app suggests groups by name, and you check the proposal before it is made.
+- **Compressed recordings** need numbers from the set's `RAM.KMP`. The app uses that file when it is there, but this has not been tried with one from a real keyboard. Without it the app works the sound out, and lists the ones it is not sure of under **Check by Ear**. The most doubtful come first. There you can compare the possible sounds with the keys 1 to 4, keep one and go on with Return, or keep the best guess for all selected at once, and undo it. A best guess that you kept without listening stays marked, and gives way when an uncompressed copy or a better search settles the sound. Expect a long list: on one large set half of the compressed recordings were on it, and most of those already had the right sound. You can use all of them without checking, but some will be wrong. With made-up sounds the best guess was right about 2 times in 3: 4 in 10 of the most doubtful fifth, 9 in 10 of the least doubtful two fifths. Listening to one settles only that recording and its exact copies. Others of the same instrument are not settled with it, because that would not prove them right. A recording that is not on the list can still be wrong. How often is only an observed rate: in that set, 822 recordings that were not listed could be compared with an uncompressed copy, and none was wrong. That fits any rate up to about 1 in 270. Of 28,000 made-up sounds that were not listed, about 1 in 500 was wrong, and of plucked strings, the hardest kind, about 1 in 50.
+- **Instruments** come from the key maps of the set. Without them, the app suggests groups by name, and you check the proposal before it is made. Under each name stands the bank it begins in, because many have the same name. Before it stand its keys, if the key map or the names of all its recordings give them, or the length of a sliced loop.
 - **Make** a multisample or a drum kit from any selection. If nothing in it has a clear pitch, the app offers a drum kit instead. You can also put a sliced loop back together, or export everything as WAV files with a list.
 
 ## Samples
@@ -53,12 +53,13 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 - **Record** from a MIDI keyboard over the loop, with metronome and quantize.
 - **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
 - **Sound names** come from the set's own `.PCG` files when you open the whole folder.
-- **Checklist:** what is silent here, what to set on the keyboard, and what differs from the original. Click a place to go there. The mixer shows the NTT, key range and Track Type of each track.
-- **Guitar Mode** tracks of a Korg style show their strumming commands by name, such as Full Down or String 5.
+- **Checklist:** what is silent or only roughly played here, what to set on the keyboard, and what differs from the original. Click a place to go there. The mixer shows the NTT, key range and Track Type of each track.
+- **Guitar Mode** tracks of a Korg style show their strumming commands by name, such as Full Down or String 5. **Strum** plays them as plain chords, on the chord they were recorded in or the one you choose. It is a guess for the ear only, marked *approximate*, and it can be switched off. It is never saved or exported.
+- **Set's sounds:** open a style from a whole `.SET` folder, and the user sounds of that set are played with its own recordings while the style runs. The app says how many tracks that is, and also when it cannot read the set's sounds. It follows keys, velocities and tuning, but not filters, envelopes, effects or pan, so it is a rough picture too. A sound that also uses the keyboard's built-in samples, or a bank that is missing, stays with the Mac's sounds. A drum kit is taken key by key. This is only for listening, and a saved project does not keep it. If a sound is louder in the set than a file can hold, the whole sound is played a little softer, so that nothing is cut off.
 - **Export** a MIDI file with Korg's section markers, plus a text file listing what to set on the keyboard.
 - **Save as a Korg style bank (experimental).** A style you opened from a `.STY` bank can go back into that format, with everything you did not change kept as it was. Nobody has loaded one on a keyboard yet. See [below](#a-style-as-a-korg-bank-experimental).
 
-Playback uses the Mac's built-in General MIDI sounds, so a style will sound different on the keyboard.
+All other playback uses the Mac's built-in General MIDI sounds, so a style will sound different on the keyboard.
 
 ## Getting files onto the keyboard
 
@@ -89,7 +90,7 @@ Then open the whole folder, not single files from it. The parts of one recording
 
 > **Before you load a whole `.KST` that holds samples: it deletes every user sample already in the keyboard.** This is how the Pa5X works, not something this app does. Save your own samples first, or load single Sounds from the folder instead. Arranger Bench never writes a `.KST`. Its files are *imported*, which adds to what is there. The one exception is the experimental style bank below, a `.SET` folder from which you load a single style.
 
-Click **Export** and choose your model. The app names the problems first, then what it will write, then the import steps for that model. The steps are saved beside the export as a text file. No hidden “._” files are left on a USB stick, unless one holds something of yours, such as a Finder tag. The app covers the Pa5X, Pa4X, Pa1000, Pa700, Pa3X, Pa900, Pa600 and Pa300, plus KRONOS and Triton for samples. A KRONOS forgets loaded samples when you switch it off.
+Click **Export** and choose your model. The app says what it will write, then what to be careful about on that model, then every warning. **Steps on the Keyboard** shows the import steps for that model. The steps are saved beside the export as a text file. No hidden “._” files are left on a USB stick, unless one holds something of yours, such as a Finder tag. The app covers the Pa5X, Pa4X, Pa1000, Pa700, Pa3X, Pa900, Pa600 and Pa300, plus KRONOS and Triton for samples. A KRONOS forgets loaded samples when you switch it off.
 
 A style's tempo, track volumes, chord table and Key/Chord do not travel in a whole-style import. The text file lists the ones the app knows, so you can set them by hand. For a Korg style it also repeats what the original file asked for, such as NTT, key ranges and sounds that come from the set.
 
@@ -106,9 +107,9 @@ If the style came from a `.STY` bank, choose **Korg style bank** under Format in
 - **Saved:** notes, controllers, sounds, expression, bars, time signature, tempo, name, and the key and chord of a track.
 - **Kept as it was:** everything else, also what the app does not show, such as effects. That includes strumming on Guitar Mode tracks, the Chord Table, and the Track Type, NTT and key range of each track.
 - **Not saved:** mixer volumes. The app says so.
-- **Not copied:** strumming commands, when you copy a section to a place where the original has no Guitar Mode track. The app names the tracks where the guitar is missing.
+- **Not copied:** strumming commands, when you copy a section to a place where the original has no Guitar Mode track. Tempo changes inside a section and the Chord Table are not copied either. The app names the places.
 - **Not in the folder:** user sounds and samples that the style plays. They must already be on the keyboard.
-- **Refused, with the reason:** what the app can't do safely. For example, changed strumming commands, or a new length for a section that has a Guitar Mode track. Clearing such a track works.
+- **Refused, with the reason:** what the app can't do safely. For example, changed strumming commands, new notes on an empty Guitar Mode track, or a new length for a section with strumming. You can clear a Guitar Mode track, and then change the length too.
 
 | Keyboard | What Korg's manual says about loading such a folder |
 |---|---|
@@ -123,8 +124,8 @@ If the style came from a `.STY` bank, choose **Korg style bank** under Format in
 ## What it cannot do
 
 - Save a style that did not come from a `.STY` bank in Korg's own format, or save `.STG` or `.KST` files. Those styles go back to the keyboard as MIDI files.
-- Play a Korg style's Guitar Mode tracks. They hold strumming commands, and Korg does not publish how its virtual guitar turns them into notes. They are shown, kept and exported as the notes that record them. Set the Track Type to Guitar on the keyboard. Nobody has tried that import on a keyboard yet.
-- Open the Sounds and Drum Kits in Korg `.PCG` files. Only their names are read.
+- Play a Korg style's Guitar Mode tracks as the keyboard does. They hold strumming commands, and Korg does not publish how its virtual guitar turns them into notes. The app's own strum takes simple fingerings and leaves out what Korg does not describe: Mute Body, the double strums, chord shapes and RX noises. The commands are shown, kept and exported as the notes that record them. Set the Track Type to Guitar on the keyboard. Nobody has tried that import on a keyboard yet.
+- Open the Sounds and Drum Kits in Korg `.PCG` files. Their names are read, and with a whole set the app follows them to the recordings for the preview. It does not show or change them. Sounds saved by a Pa5X are not understood: only their names.
 - Play RX noises, such as string squeaks. They are kept and exported, but only the keyboard has their sounds.
 - Read compressed KSF files, or samples split across disks.
 - Use SF2 envelopes, filters and modulators.

@@ -414,6 +414,10 @@ public extension Style {
         // One line per problem, however many sections share it.
         for (n, parts) in planNotes.sorted(by: { ($0.value[0], $0.key) < ($1.value[0], $1.key) }) { notes.append("\(parts.joined(separator: ", ")): \(n)") }
         if !unusable.isEmpty { notes.append("Left out, because Korg styles have no such section: \(list(unusable)).") }
+        // Music that belongs to no section would otherwise go without a word.
+        if let from = sections.first?.from, case let n = raw.filter({ $0.tick < from }).count, n > 0 {
+            notes.append("\(n.formatted()) note\(n == 1 ? "" : "s") before the first section marker \(n == 1 ? "was" : "were") left out." + (isYamaha ? "" : " To keep \(n == 1 ? "it, give it a section marker of its own" : "them, give them a section marker of their own"), such as i1cv1 for Intro 1."))
+        }
         if !otherText.isEmpty { notes.append("Ignored other markers: \(list(otherText)).") }
         if !ignored.isEmpty { notes.append("Ignored MIDI channels \(ignored.sorted().map(String.init).joined(separator: ", ")): styles use channels 9–16 only.") }
         if !meterChange.isEmpty { notes.append("The time signature changes inside \(list(meterChange)). Only the first was kept, so bar lines may be off.") }

@@ -62,47 +62,91 @@ final class Job: @unchecked Sendable {
 struct MessageBar: View {
     @EnvironmentObject var model: AppModel
     let notice: AppModel.Notice
-
     private var isAlone: Bool { notice.lines.count == 1 && notice.summary == nil && notice.earlier.isEmpty }
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: notice.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(notice.isWarning ? .orange : .green).accessibilityLabel(notice.isWarning ? "Needs a look" : "Done")
-                // A single short line needs no details to open.
-                if isAlone, let l = notice.lines.first {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { title; Text(l).lineLimit(1).fixedSize(); Spacer(minLength: 0) }
-                        HStack(spacing: 10) { title; Spacer(minLength: 0); details }
-                    }
-                } else { title; if let s = notice.summary { Text(s).lineLimit(1).help(s) }; Spacer(minLength: 0); if !notice.lines.isEmpty || !notice.earlier.isEmpty { details } }
-                if let a = notice.action { Button(a.title) { model.act(on: notice) } }
-                if let u = notice.reveal { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u]) } }
-                Button { model.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).help("Close this message").accessibilityLabel("Close message")
-            }.controlSize(.small).padding(.horizontal, 12).frame(height: 36)
-            if model.showsDetails {
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        // The bar may be too narrow for the whole line.
-                        if let s = notice.summary { Text(s) }
-                        NoticeDetails(notice: notice)
-                        ForEach(notice.earlier) { n in
-                            VStack(alignment: .leading, spacing: 6) { Text("Earlier: \(n.title)").font(.headline); NoticeDetails(notice: n)
-                                if let a = n.action { Button(a.title) { model.act(on: n) }.controlSize(.small) }
-                            }
-                        }
-                        if notice.older > 0 { Text("\(notice.older) older message\(notice.older == 1 ? " is" : "s are") no longer shown.").foregroundStyle(.secondary) }
-                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 220).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .background(.bar)
-        .accessibilityElement(children: .contain).accessibilityLabel("Message")
+        HStack(spacing: 10) {
+            Image(systemName: notice.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(notice.isWarning ? .orange : .green).accessibilityLabel(notice.isWarning ? "Needs a look" : "Done")
+            // A single short line needs no details to open.
+            if isAlone, let l = notice.lines.first {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { title; Text(l).lineLimit(1).fixedSize(); Spacer(minLength: 0) }
+                    HStack(spacing: 10) { title; Spacer(minLength: 0); details }
+                }
+            } else { title; if let s = notice.summary { Text(s).lineLimit(1).help(s) }; Spacer(minLength: 0); if !notice.lines.isEmpty || !notice.earlier.isEmpty { details } }
+            if let a = notice.action { Button(a.title) { model.act(on: notice) } }
+            if let u = notice.reveal { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u]) } }
+            Button { model.notice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).help("Close this message").accessibilityLabel("Close message")
+        }.controlSize(.small).padding(.horizontal, 12).frame(height: 36)
+            .background(.bar)
+            .accessibilityElement(children: .contain).accessibilityLabel("Message")
     }
     private var title: some View { Text(notice.title).fontWeight(.semibold).lineLimit(1).truncationMode(.middle).layoutPriority(1).help(notice.title) }
     private var details: some View {
         Button(model.showsDetails ? "Hide \(notice.areSteps ? "Steps" : "Details")" : notice.areSteps ? "Import Steps" : "Show Details") { model.showsDetails.toggle() }
+    }
+}
+
+extension EnvironmentValues {
+    /// Open details have left the workspace less than it needs to show everything.
+    @Entry var isShort = false
+}
+
+/// The message bar, its details, and the workspace below. The details take what the workspace can spare and push it down. Where that is
+/// too little, they lie over it, because a workspace squeezed below its smallest height would slide under them with half of its buttons.
+struct NewsArea<Workspace: View>: View {
+    @EnvironmentObject var model: AppModel
+    /// The least height that the workspace can live with while the details are open.
+    var least = NewsArea.least
+    @ViewBuilder let workspace: Workspace
+    /// What the details need. A scroll view does not say so itself.
+    @State private var height: CGFloat = 0
+    /// The tallest workspace, Samples, needs this much to show everything.
+    static var least: CGFloat { 575 }
+    var body: some View {
+        VStack(spacing: 0) {
+            if let n = model.notice { MessageBar(notice: n); Divider() }
+            GeometryReader { g in
+                let shown = model.showsDetails && model.notice != nil, room = g.size.height - least, pushes = room >= Self.lowest, tall = min(Self.panel(height), pushes ? room : .infinity)
+                workspace.environment(\.isShort, g.size.height - (shown && pushes ? tall : 0) < Self.least).padding(.top, shown && pushes ? tall : 0).frame(width: g.size.width, height: g.size.height)
+                if shown, let n = model.notice {
+                    VStack(spacing: 0) {
+                        ScrollView { MessageDetails(notice: n).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 } }
+                        Divider()
+                    }.frame(width: g.size.width, height: tall).background(Color(nsColor: .windowBackgroundColor)).shadow(color: .black.opacity(pushes ? 0 : 0.25), radius: 8, y: 3)
+                }
+            }
+        }
+    }
+    /// Lower than this, too little can be read at once. Longer details scroll.
+    static var lowest: CGFloat { 80 }
+    /// At least the height of a row of buttons, so that none is covered by half.
+    static func panel(_ needed: CGFloat) -> CGFloat { min(max(needed + 1, 44), 240) }
+}
+
+/// Everything a message has to say.
+struct MessageDetails: View {
+    @EnvironmentObject var model: AppModel
+    let notice: AppModel.Notice
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // The bar may be too narrow for the whole line.
+            if let s = notice.summary { Text(s) }
+            NoticeDetails(notice: notice)
+            // Older news is about other files, so it is kept apart and closed.
+            if !notice.earlier.isEmpty || notice.older > 0 {
+                DisclosureGroup("Earlier messages (\(notice.earlier.count + notice.older))") {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(notice.earlier) { n in
+                            VStack(alignment: .leading, spacing: 6) { Text(n.title).font(.headline); if let s = n.summary { Text(s) }; NoticeDetails(notice: n)
+                                if let a = n.action { Button(a.title) { model.act(on: n) }.controlSize(.small) }
+                            }
+                        }
+                        if notice.older > 0 { Text("\(notice.older) older message\(notice.older == 1 ? " is" : "s are") no longer shown.").foregroundStyle(.secondary) }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 18).padding(.top, 6)
+                }
+            }
+        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

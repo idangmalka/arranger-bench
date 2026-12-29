@@ -202,7 +202,13 @@ guitar phrases with 18,250 events, and every command falls where the list has on
 The chord roots occur only in Intro 1 and Ending 1, as the manual says. So the meaning of the keys is **strongly supported**.
 What notes a strum gives is **not known**: Korg publishes neither the fingerings of its virtual guitar nor their timing, and the Pa600 manual says
 these keys play "fast strumming samples". The app therefore names the commands, keeps them and exports them as notes, and never
-turns them into notes of its own. Whether a keyboard takes them back from a MIDI file has not been tried.
+puts notes of its own in their place. Whether a keyboard takes them back from a MIDI file has not been tried.
+
+For listening only, `Strum.swift` makes notes from what the names do say: the direction, the number of strings, slow, muted, a single string,
+the chord's root and fifth, a power chord, and Mute All Strings as an end to what rings. The **guesses** are the fingering (the lowest frets 0 to 4 that
+hold a tone of the chord, with the root as the lowest string), the four highest strings for the 4-string strums, 8 ms from string to string and 30 ms for
+the slow ones, 40 ms for a muted stroke, and the recorded length for all others. Full Down Mute Body, the two double strums, Chord Shape and RX noises play
+nothing. In the 367 slots of these styles, 11,703 of the 12,211 strums and strings are heard.
 
 ## Notes that start together
 
@@ -228,7 +234,7 @@ and placed per bank. A block's stated size counts before it is unpacked, so dama
 
 ## Result
 
-505 of 506 styles are read. 16 of those have Guitar Mode tracks (367 slots that hold commands), which are shown and not heard. The last one (`NGMADEN` in `USER02.STY`) has overwritten bytes inside its phrase pool although
+505 of 506 styles are read. 16 of those have Guitar Mode tracks (367 slots that hold commands), which are shown, and heard only as a rough strum. The last one (`NGMADEN` in `USER02.STY`) has overwritten bytes inside its phrase pool although
 its checksum is right, so it was damaged before it was saved. The importer returns it without patterns, but with its name and tempo (98).
 
 A separately written Python decoder gave the same notes, controllers, sounds, bars and signatures for all 505. It follows

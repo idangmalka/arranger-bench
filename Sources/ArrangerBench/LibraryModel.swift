@@ -53,6 +53,8 @@ struct AddRequest {
     @Published var filter = LibraryFilter() { didSet { if filter != oldValue { refilter(); announceCount() } } }
     /// The line that asks for the whole set. It goes away for good once dismissed for this folder.
     @Published private(set) var asksForSet = false
+    /// What the list to check is about, above it. Folded away it stays so.
+    @Published var explainsChecks: Bool { didSet { defaults.set(!explainsChecks, forKey: "libraryKnowsChecks") } }
     @Published private(set) var title = ""
     private let defaults: UserDefaults
     @Published var loopOn: Bool { didSet { defaults.set(loopOn, forKey: "libraryLoop"); auditioner.setLooping(loopOn) } }
@@ -66,6 +68,9 @@ struct AddRequest {
     var onAdd: ((_ zones: [Zone], _ request: AddRequest) -> Void)?
     /// Set by `AppModel`. Shows a result or a warning.
     var onMessage: ((_ title: String, _ lines: [String], _ reveal: URL?) -> Void)?
+    /// Hears of banks that could not be read, with the report that `open` was given. True if that report tells it.
+    var onTrouble: ((_ report: UUID, _ unread: Int, _ lines: [String]) -> Bool)?
+    private var reportID: UUID?
     /// May be set by `AppModel`: opens what the person picked here, styles and all. Without it only the banks are opened.
     var onOpen: (([URL]) -> Void)?
 
@@ -85,11 +90,14 @@ struct AddRequest {
     /// Set by `AppModel`, whose menu has the Undo command.
     var onDecision: (() -> Void)?
     private(set) var outlines: [SampleRef: [Int8]] = [:]
-    var sort: (column: LibraryColumn, up: Bool)? { didSet { if isChecking { isSortedHere = true }; refilter() } }
+    var sort: (column: LibraryColumn, up: Bool)? { didSet { if isChecking { isSortedHere = true }; objectWillChange.send(); refilter() } }
     /// The list to check starts with the most doubtful ones, until a column is clicked there.
     private var isSortedHere = false
     var isChecking: Bool { side.places == [.check] }
     var isByDoubt: Bool { isChecking && !isSortedHere }
+    enum KeyMapState { case missing, waiting, read, broken }
+    /// Of the set's RAM.KMP. One that is there but can't be read is not missing.
+    var keyMapState: KeyMapState { folder.keyMap == nil ? .missing : keyMap != nil ? .read : wasRead ? .broken : .waiting }
 
     /// Decoded audio stays in memory up to this much. Whatever is on screen fits many times.
     static let cacheBytes = 64 << 20
@@ -97,7 +105,7 @@ struct AddRequest {
     private var store = SampleStore(limit: LibraryModel.cacheBytes, width: 4)
     private var made: LibraryAudio?, folder = KorgFolder(), generation = 0
     private var opening: Task<Void, Never>?, secondPass: Task<Void, Never>?, listening: Task<Void, Never>?, ahead: Task<Void, Never>?
-    private var drawing: Task<Void, Never>?, action: Task<Void, Never>?, counting: Task<Void, Never>?, correcting: Task<Void, Never>?, exporting: Task<Void, Never>?
+    private var drawing: Task<Void, Never>?, planning: Task<Void, Never>?, action: Task<Void, Never>?, counting: Task<Void, Never>?, correcting: Task<Void, Never>?, exporting: Task<Void, Never>?
     private var lastStart = ContinuousClock.now - .seconds(1), watchers: [NSObjectProtocol] = [], secondDone = false
     /// Every bank has been tried. False if the disk went away before that.
     private var wasRead = false
@@ -116,8 +124,9 @@ struct AddRequest {
 
     /// Tests and screenshot runs give a silent player and settings of their own.
     init(auditioner: Auditioner, defaults: UserDefaults = .standard) {
-        self.auditioner = auditioner; self.defaults = defaults; loopOn = defaults.bool(forKey: "libraryLoop")
-        side.onChange = { [weak self] in self?.isSortedHere = false; self?.refilter() }
+        self.auditioner = auditioner; self.defaults = defaults; loopOn = defaults.bool(forKey: "libraryLoop"); explainsChecks = !defaults.bool(forKey: "libraryKnowsChecks")
+        // The new place can hold just as many rows, and then nothing else tells the window.
+        side.onChange = { [weak self] in self?.isSortedHere = false; self?.objectWillChange.send(); self?.refilter() }
         let center = NSWorkspace.shared.notificationCenter
         for (name, gone) in [(NSWorkspace.didUnmountNotification, true), (NSWorkspace.didMountNotification, false)] {
             watchers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
@@ -132,13 +141,13 @@ struct AddRequest {
 
     // MARK: Opening
 
-    /// Starts reading and returns at once. Replaces the open library.
-    func open(_ folder: KorgFolder, title: String) {
+    /// Starts reading and returns at once. Replaces the open library. `report` is the one that counts files opened with the banks.
+    func open(_ folder: KorgFolder, title: String, report: UUID? = nil) {
         guard !folder.banks.isEmpty else { onMessage?("No sample banks here", ["“\(title)” holds no .PCM sample banks that this app can read."], nil); return }
         stopAll()
         generation += 1
         corrections = 0; wasRead = false; source = nil
-        self.folder = folder; self.title = title
+        self.folder = folder; self.title = title; reportID = report
         self.folder.banks.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         if folder.keyMap == nil { self.folder.keyMap = Self.keyMap(beside: self.folder.banks[0]) }
         rows = LibraryRows(); library = nil; keyMap = nil; made = nil; store = SampleStore(limit: Self.cacheBytes, width: 4)
@@ -155,8 +164,9 @@ struct AddRequest {
     /// All but an export, which has its own copy of what it needs. Opening another folder must not leave it half done.
     private func stopAll() {
         auditioner.stop()
-        for t in [opening, secondPass, listening, ahead, drawing, action, counting] { t?.cancel() }
-        opening = nil; secondPass = nil; listening = nil; ahead = nil; drawing = nil; action = nil; counting = nil
+        toDraw = []
+        for t in [opening, secondPass, listening, ahead, drawing, planning, action, counting] { t?.cancel() }
+        opening = nil; secondPass = nil; listening = nil; ahead = nil; drawing = nil; planning = nil; action = nil; counting = nil
         if work?.kind != .exporting { work = nil }
         side.work = nil
     }
@@ -220,7 +230,7 @@ struct AddRequest {
         switch result {
         case .failure(let e):
             guard !(e is CancellationError) else { return }
-            state = .unavailable(volume); side.work = nil
+            state = .unavailable(volume); side.work = nil; list.refreshMarks()
         case .success(let read):
             let whole = arrivals.library(read.failures)
             let (all, found, mapProblem) = await Self.away { () -> (Catalog, KorgKeyMap?, String?) in
@@ -265,11 +275,13 @@ struct AddRequest {
         let damaged = l.banks.reduce(0) { $0 + $1.missing.count }
         if damaged > 0 { lines.append("\(many(damaged, "recording")) could not be read, because the file is cut off or damaged there: \(Self.some(l.banks.flatMap(\.missing))).") }
         if let mapProblem { lines.append(mapProblem) }
-        guard !lines.isEmpty else {
-            if let notes = keyMap?.notes, !notes.isEmpty { onMessage?("About the key map of “\(title)”", notes, nil) }
-            return
-        }
-        onMessage?("Opened \(l.banks.filter { !$0.samples.isEmpty }.count) of \(many(l.banks.count, "bank"))", lines + (keyMap?.notes ?? []), nil)
+        let notes = keyMap?.notes ?? [], id = reportID
+        // A later look at the same banks is news of its own.
+        reportID = nil
+        guard !lines.isEmpty || !notes.isEmpty else { return }
+        if let id, onTrouble?(id, l.failures.count, lines + notes) == true { return }
+        if lines.isEmpty { onMessage?("About the key map of “\(title)”", notes, nil); return }
+        onMessage?("Opened \(l.banks.filter { !$0.samples.isEmpty }.count) of \(many(l.banks.count, "bank"))", lines + notes, nil)
     }
     private static func some(_ n: [String]) -> String { n.prefix(6).joined(separator: ", ") + (n.count > 6 ? " and \(n.count - 6) more" : "") }
 
@@ -322,6 +334,9 @@ struct AddRequest {
         if !isCompared { side.work = .init(text: comparing, total: total) }
         secondPass = Task(priority: .utility) { [weak self] in
             do {
+                // What is on screen goes first, also on a slow stick, but nothing there may hold this up for long.
+                try await Task.sleep(for: .milliseconds(120))
+                for _ in 0..<150 where self?.isDrawing == true { try await Task.sleep(for: .milliseconds(20)) }
                 // Banks that could not be read, or can't be any more, are passed over.
                 var good = library.banks.indices.filter { !library.banks[$0].samples.isEmpty }
                 if !isCompared {
@@ -440,13 +455,16 @@ struct AddRequest {
         let u = folder.banks.first ?? URL(fileURLWithPath: "/"), p = u.pathComponents
         return p.count > 2 && p[1] == "Volumes" ? p[2] : title
     }
+    private var away: String { "“\(volume)” is not connected." }
     /// The rows stay: names can still be searched while the stick is away.
-    private func lost() {
+    func lost() {
         guard state != .empty, state != .unavailable(volume) else { return }
         auditioner.stop()
-        opening?.cancel(); secondPass?.cancel(); drawing?.cancel(); listening?.cancel(); ahead?.cancel()
+        opening?.cancel(); secondPass?.cancel(); drawing?.cancel(); planning?.cancel(); listening?.cancel(); ahead?.cancel()
         side.work = nil
         state = .unavailable(volume)
+        // Its sound or its waveform was on the way and won't come now.
+        if let f = focus, f.problem == nil, f.peaks.isEmpty { focus?.problem = away }
         let old = store
         Task { await old.removeAll() }
         list.refreshMarks()
@@ -482,6 +500,11 @@ struct AddRequest {
     #if DEBUG
     /// For pictures of a state that lasts only a moment on a fast disk.
     func showReading(_ done: Int, of total: Int) { state = .reading(done: done, total: total) }
+    func showWaiting() {
+        for (n, i) in list.visibleRows.enumerated() where n % 3 != 0 { outlines[rows.catalog.recordings[Int(i)].left] = n == 4 ? [] : nil }
+        if focus != nil { focus!.peaks = [] }
+        list.refreshMarks()
+    }
     #endif
 
     // MARK: Rows
@@ -523,7 +546,7 @@ struct AddRequest {
         if chosenSeconds != s { chosenSeconds = s }
         countDoubts()
         if picked.count > 1 { hurry() }
-        if picked.isEmpty { listening?.cancel(); auditioner.stop(); focus = nil }
+        if picked.isEmpty { listening?.cancel(); auditioner.stop(); focus = nil; drawVisible() }
         if let last { listen(to: last, play: playOnSelect, repeated: repeated) }
     }
     var chosenRecordings: [Recording] { chosen.map { rows.catalog.recordings[Int($0)] } }
@@ -565,14 +588,14 @@ struct AddRequest {
     private var focusRow: Int32? { focus.flatMap { rows.rowOf[$0.recording.id] } }
     var isPlaying: Bool { focus?.zone != nil && auditioner.playing == focus?.zone?.id }
 
-    /// Shows a recording in the preview, and plays it. While a key is held, a new one starts at most every 80 ms, and the last one always does.
+    /// Shows a recording in the preview, and plays it. The small waveforms wait for it, so every way out of here has to start them again. While a key is held, a new one starts at most every 80 ms, and the last one always does.
     func listen(to i: Int32, play: Bool, repeated: Bool = false) {
         let asked = ContinuousClock.now, r = rows.catalog.recordings[Int(i)], mine = generation
-        listening?.cancel(); ahead?.cancel(); drawing?.cancel()
+        listening?.cancel(); ahead?.cancel(); drawing?.cancel(); planning?.cancel()
         if !play { auditioner.stop() }
         focus = Focus(recording: r, standing: standing(of: r), version: (focus?.version ?? 0) + 1)
-        guard isConnected else { focus?.problem = "“\(volume)” is not connected."; return }
-        guard r.frames > 0, let audio else { focus?.problem = "The details of this recording are still being read."; return }
+        guard isConnected else { focus?.problem = away; return }
+        guard r.frames > 0, let audio else { focus?.problem = "The details of this recording are still being read."; return drawVisible() }
         let wait = repeated && play ? max(.zero, .milliseconds(80) - (asked - lastStart)) : .zero
         listening = Task { [weak self] in
             if wait > .zero { do { try await Task.sleep(for: wait) } catch { return } }
@@ -598,7 +621,9 @@ struct AddRequest {
                     self.focus?.answers = all
                 }
             } catch {
-                guard !Task.isCancelled, !(error is CancellationError), let self, mine == self.generation else { return }
+                guard !Task.isCancelled, let self, mine == self.generation else { return }
+                defer { self.drawVisible() }
+                if error is CancellationError { return }
                 self.auditioner.stop()
                 let gone = await self.isGone(error)
                 guard !Task.isCancelled, mine == self.generation else { return }
@@ -626,7 +651,7 @@ struct AddRequest {
     }
     /// The rows below will most likely be asked for next.
     private func readAhead(from i: Int32) {
-        guard let audio, let at = list.position(of: i) else { return }
+        guard let audio, let at = list.position(of: i) else { return drawVisible() }
         let next = (1...2).compactMap { shown.indices.contains(at + $0) ? rows.catalog.recordings[Int(shown[at + $0])] : nil }
         ahead = Task(priority: .utility) { [weak self] in
             for r in next where !Task.isCancelled && r.frames < 2_000_000 { _ = try? await audio.clip(r) }
@@ -727,29 +752,52 @@ struct AddRequest {
             return [Int8(max(-1, min(0, v.map(\.low).min()!)) * 127), Int8(min(1, max(0, v.map(\.high).max()!)) * 127)]
         }
     }
-    /// Makes the waveforms of the rows on screen, once scrolling has paused. Choosing a recording goes first.
+    /// Waveforms still to be made, the most wanted one first, and those being made now.
+    private var toDraw: [Recording] = [], inHand = Set<SampleRef>()
+    /// Something on screen still waits for its waveform.
+    var isDrawing: Bool { list.visibleRows.contains { i in let r = rows.catalog.recordings[Int(i)]; return outlines[r.left] == nil && r.frames > 0 } }
+    static let drawnAtOnce = 4
+
+    /// Makes the waveforms of the rows on screen, once scrolling has paused, and of the next screen. Choosing a recording goes first.
+    /// One already begun is finished: news in the list to check comes faster than some of them take.
     func drawVisible() {
-        drawing?.cancel()
-        guard isConnected, let audio else { return }
+        planning?.cancel()
+        guard isConnected, audio != nil else { return }
         hurry()
-        drawing = Task(priority: .utility) { [weak self] in
+        planning = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(90))
-            guard let self, !Task.isCancelled else { return }
-            for i in self.list.visibleRows {
-                guard !Task.isCancelled, self.rows.catalog.recordings.indices.contains(Int(i)) else { return }
-                let r = self.rows.catalog.recordings[Int(i)]
-                guard self.outlines[r.left] == nil, r.frames > 0 else { continue }
-                do {
-                    let clip = try await audio.clip(r)
-                    let o = await Self.away(.utility) { Self.outline(clip.zone) }
-                    self.outlines[r.left] = o
-                    if let c = clip.standing { self.learn([r.left: c]) }
-                    self.list.refreshWave(r.left)
-                } catch {
-                    if await self.isGone(error) { return self.check(error) }
-                    if !(error is CancellationError), !Task.isCancelled { self.outlines[r.left] = []; self.list.refreshWave(r.left) }
-                }
+            guard let self, !Task.isCancelled, self.isConnected, let audio = self.audio else { return }
+            @MainActor func open(_ all: [Int32]) -> [Recording] { all.map { self.rows.catalog.recordings[Int($0)] }.filter { self.outlines[$0.left] == nil && $0.frames > 0 } }
+            let here = open(self.list.visibleRows), ids = Set(here.map(\.left)), next = open(self.list.rows(ahead: 1)).filter { !ids.contains($0.left) }
+            // Those that were never compressed take no search, so a long one must not keep them waiting.
+            self.toDraw = [here, next].flatMap { $0.filter { !$0.isCompressed } + $0.filter(\.isCompressed) }
+            guard self.drawing?.isCancelled != false, !self.toDraw.isEmpty else { return }
+            self.drawing = Task(priority: .userInitiated) { [weak self] in
+                await withTaskGroup(of: Void.self) { g in for _ in 0..<Self.drawnAtOnce { g.addTask { await self?.drawNext(audio) } } }
+                guard !Task.isCancelled, let self else { return }
+                self.drawing = nil
+                if !self.toDraw.isEmpty { self.drawVisible() }
             }
+        }
+    }
+    private func drawNext(_ audio: LibraryAudio) async {
+        while !Task.isCancelled, !toDraw.isEmpty {
+            // One that is being given up, because a recording was chosen, is taken again after that.
+            guard let at = toDraw.firstIndex(where: { !inHand.contains($0.left) }) else { try? await Task.sleep(for: .milliseconds(20)); continue }
+            let r = toDraw.remove(at: at), mine = generation
+            guard outlines[r.left] == nil else { continue }
+            inHand.insert(r.left); defer { inHand.remove(r.left) }
+            do {
+                let clip = try await audio.clip(r), o = await Self.away { Self.outline(clip.zone) }
+                guard mine == generation else { return }
+                outlines[r.left] = o
+                if let c = clip.standing { learn([r.left: c]) }
+            } catch {
+                guard mine == generation, !(error is CancellationError), !Task.isCancelled else { return }
+                if await isGone(error) { return check(error) }
+                outlines[r.left] = []
+            }
+            list.refreshWave(r.left)
         }
     }
 
@@ -861,7 +909,7 @@ struct AddRequest {
 
 /// What the sidebar shows. Apart from `LibraryModel`, so that moving through the list never lays out hundreds of rows here.
 @MainActor final class LibrarySide: ObservableObject {
-    struct Row: Identifiable { var place: LibraryPlace, name: String, count: Int, problem: String?, isExact = false; var id: LibraryPlace { place } }
+    struct Row: Identifiable { var place: LibraryPlace, name: String, detail = "", isBare = false, count: Int, problem: String?, isExact = false; var id: LibraryPlace { place } }
     @Published var places: Set<LibraryPlace> = [.all] { didSet { if places != oldValue { onChange() } } }
     @Published fileprivate(set) var checks = 0
     /// The groups that are folded out.
@@ -877,10 +925,10 @@ struct AddRequest {
     fileprivate func reset() { places = [.all]; total = 0; checks = 0; copies = 0; copyBytes = 0; instruments = []; loops = []; folders = []; banks = []; missing = []; work = nil; paused = false; open = [] }
     fileprivate func show(_ r: LibraryRows, _ l: BankLibrary) {
         func list(_ p: LibraryPlace) -> [Row] {
-            r.catalog.groups.filter { LibraryRows.place(of: $0.kind) == p }.map { g in
+            r.catalog.groups.enumerated().filter { LibraryRows.place(of: $1.kind) == p }.map { i, g in
                 let lost = r.catalog.missingSamples(in: g), gaps = g.missing.count
-                return Row(place: .group(g.id), name: g.name, count: Set(g.members).count, problem: lost > 0 ? "\(many(lost, "sample")) of this instrument \(lost == 1 ? "is" : "are") in none of the open banks." : gaps > 0 ? "\(many(gaps, "slice")) \(gaps == 1 ? "is" : "are") missing." : nil, isExact: g.kind == .keyMap)
-            }.sorted { ($0.isExact ? 0 : 1, LibraryRows.sortKey($0.name)) < ($1.isExact ? 0 : 1, LibraryRows.sortKey($1.name)) }
+                return Row(place: .group(g.id), name: g.name, detail: r.details[i].text, isBare: r.details[i].isBare, count: Set(g.members).count, problem: lost > 0 ? "\(many(lost, "sample")) of this instrument \(lost == 1 ? "is" : "are") in none of the open banks." : gaps > 0 ? "\(many(gaps, "slice")) \(gaps == 1 ? "is" : "are") missing." : nil, isExact: g.kind == .keyMap)
+            }.map { ($0, ($0.isExact ? 0 : 1, $0.isBare ? 1 : 0, LibraryRows.sortKey($0.name), LibraryRows.sortKey($0.detail))) }.sorted { $0.1 < $1.1 }.map(\.0)
         }
         let bad = Dictionary(l.failures.map { ($0.url, LibraryExport.reason($0.error)) }) { a, _ in a }
         total = r.count; copies = r.spare.count; copyBytes = r.spare.bytes

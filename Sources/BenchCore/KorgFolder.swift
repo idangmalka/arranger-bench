@@ -2,7 +2,7 @@ import Foundation
 
 /// What a .SET or .KST folder, or any folder, holds. Decided by the first bytes of each file, because one extension means
 /// different things on different keyboards: a .KSC is a sample list for a Triton and a Keyboard Set on a Pa5X.
-public struct KorgFolder: Sendable {
+public struct KorgFolder: Sendable, Equatable {
     public enum Kind: Sendable {
         case sampleBank, keyMap, styleBank, padBank, soundBank, pa5xStyle, pa5xPad
         /// Known, and of no use here: global settings, voice presets, Keyboard Sets, SongBook.

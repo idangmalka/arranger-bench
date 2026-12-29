@@ -381,8 +381,9 @@ final class LibraryAudioTests: XCTestCase {
     func testStopsCleanly() async throws {
         let s = (0..<240).map { S(name: "P\($0)", codes: FakeKorg.encode(Self.burst(300 + $0, 9000))) }
         let l = try await library([s]), all = audio(l, cache: true)
-        let job = Task { try await all.prepare((0..<240).map { recording(l, $0) }) { _, _ in } }
-        try await Task.sleep(for: .milliseconds(30))
+        let begun = expectation(description: "begun"); begun.assertForOverFulfill = false
+        let job = Task { try await all.prepare((0..<240).map { recording(l, $0) }) { _, _ in begun.fulfill() } }
+        await fulfillment(of: [begun], timeout: 30)
         let start = Date()
         job.cancel()
         do { try await job.value; XCTFail("It was cancelled") } catch { XCTAssertTrue(error is CancellationError) }

@@ -24,7 +24,7 @@ final class AppModel: ObservableObject {
     enum ExportKind: Identifiable { case samples, style, testKit; var id: Self { self } }
     private struct Snapshot {
         var banks: [Multisample], bank: Int, selection: Set<UUID>, style: Style, part: PartID, track: StyleTrack
-        var workspace: Workspace, revision: Int, name: String
+        var workspace: Workspace, revision: Int, name: String, set: KorgFolder?
     }
 
     @Published var workspace = Workspace.samples {
@@ -55,6 +55,21 @@ final class AppModel: ObservableObject {
     @Published var recordGrid = 4
     @Published var chordRoot = 0 { didSet { refreshPlayback() } }
     @Published var chordType = Style.previewChords[0] { didSet { refreshPlayback() } }
+    /// Whether Guitar Mode tracks are heard as a rough strum. Without it they are silent.
+    @Published var strums: Bool { didSet { defaults.set(!strums, forKey: "strumsOff"); refreshPlayback() } }
+    /// Whether a set's user sounds are heard with its own recordings while a style plays.
+    @Published var playsSet: Bool { didSet { defaults.set(!playsSet, forKey: "setSoundsOff"); refreshPlayback() } }
+    /// The set the open style came from, if it holds all that takes. It goes and comes back with that style on undo and redo.
+    /// Never saved: a project opened later plays the Mac's sounds.
+    @Published private(set) var setSounds: SetSounds?
+    @Published private(set) var fromSet = FromSet()
+    struct FromSet {
+        /// What was asked for: the sound and the keys of each track. The same number can mean another sound, which its name gives away.
+        struct Wish: Equatable { var address: KorgSetIndex.Address, name: String?, keys: Set<Int> }
+        var wishes: [Int: Wish] = [:], sounds: [Int: SetSounds.Instrument] = [:], unread = SetSounds.Unread(), trouble: String?
+    }
+    private var setFolder: KorgFolder?
+    private var soundTask: Task<Void, Never>?
     @Published private(set) var keyboard: KeyboardModel
     /// One job at a time. While it runs the window and the editing commands are off, and files to open wait.
     @Published var progress: Progress? { didSet { if progress == nil, oldValue != nil { idleSoon() } } }
@@ -74,7 +89,7 @@ final class AppModel: ObservableObject {
     @Published var projectURL: URL?
     @Published private var undoStack: [Snapshot] = []
     @Published private var redoStack: [Snapshot] = []
-    @Published private var revision = 0
+    @Published private var revision = 0 { didSet { copySoon() } }
     @Published private var savedRevision = 0
     /// Applies text that is still being typed.
     var pendingEdit: (() -> Bool)?
@@ -83,6 +98,8 @@ final class AppModel: ObservableObject {
     private var savedKeyboard: KeyboardModel
     /// The style as it was opened or last saved, to tell whether opening another would lose work.
     private var keptStyle: Style?
+    /// The latest open actions, newest last.
+    var reports: [OpenReport] = []
     private var waitingFiles: [URL] = [], whenIdle: [() -> Void] = []
     private var lastRevision = 0, autosaved = (revision: -1, keyboard: KeyboardModel?.none)
     private var lastMerge = (key: "", at: Date.distantPast)
@@ -95,7 +112,7 @@ final class AppModel: ObservableObject {
     private var clears = 0, saidUnsafe = false
     private var projectID: UUID?
     private var wantsRefresh = false, lastProgress = 0.0
-    private var ticker: Timer?, autosave: Timer?, midi: MIDIInput?
+    private var ticker: Timer?, autosave: Timer?, soon: Timer?, midi: MIDIInput?
 
     let samplePlayer = SamplePlayer(), stylePlayer = StylePlayer()
     let library: LibraryModel
@@ -116,14 +133,15 @@ final class AppModel: ObservableObject {
         supportFolder = Self.supportFolder(test); isTest = test != nil; isSilent = isTest && ProcessInfo.processInfo.environment["BENCH_PLAY"] == nil
         library = LibraryModel(auditioner: Auditioner(silent: isSilent), defaults: defaults)
         let known = defaults.string(forKey: "keyboard").flatMap(KeyboardModel.init), k = known ?? .pa5x
-        keyboard = k; savedKeyboard = k; welcoming = known == nil; midiOn = !defaults.bool(forKey: "midiOff"); keptStyle = style
+        keyboard = k; savedKeyboard = k; welcoming = known == nil; midiOn = !defaults.bool(forKey: "midiOff"); strums = !defaults.bool(forKey: "strumsOff"); playsSet = !defaults.bool(forKey: "setSoundsOff"); keptStyle = style
         library.cacheFile = supportFolder.map(LibraryModel.cacheFile(in:))
         library.onOpen = { [weak self] in self?.open($0, toLibrary: true) }
         library.onAdd = { [weak self] in self?.addFromLibrary($0, $1) }
         library.onDecision = { [weak self] in self?.objectWillChange.send() }
         library.onMessage = { [weak self] in self?.announce($0, $1, reveal: $2) }
+        library.onTrouble = { [weak self] in self?.addBankTrouble($0, unread: $1, $2) ?? false }
     }
-    func choose(_ k: KeyboardModel) { keyboard = k; defaults.set(k.rawValue, forKey: "keyboard") }
+    func choose(_ k: KeyboardModel) { keyboard = k; defaults.set(k.rawValue, forKey: "keyboard"); copySoon() }
     /// Keeps the keyboard on show, so the question is not asked again.
     func endWelcome() { guard welcoming else { return }; welcoming = false; choose(keyboard) }
     func showWelcome() { welcoming = true }
@@ -182,6 +200,8 @@ final class AppModel: ObservableObject {
         guard midi == nil else { return }
         midi = MIDIInput(onDevices: { [weak self] in self?.devices = $0 }, onNote: { [weak self] in self?.midiNote($0, $1) })
         midi?.start()
+        copyDelay = 3
+        // Still needed for someone who never pauses, and after a copy that failed.
         autosave = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.autosaveNow() } }
         offerRecovery()
         checkSafety()
@@ -214,7 +234,7 @@ final class AppModel: ObservableObject {
     // MARK: Editing and undo
 
     private func snapshot(_ name: String) -> Snapshot {
-        Snapshot(banks: banks, bank: bank, selection: selection, style: style, part: part, track: track, workspace: workspace, revision: revision, name: name)
+        Snapshot(banks: banks, bank: bank, selection: selection, style: style, part: part, track: track, workspace: workspace, revision: revision, name: name, set: setFolder)
     }
     private func commit(_ before: Snapshot, merge: String?) {
         let now = Date()
@@ -322,6 +342,7 @@ final class AppModel: ObservableObject {
         // Show the workspace that changes, so nothing is undone out of sight.
         if s.banks != banks { workspace = .samples } else if s.style != style { workspace = .styles }
         banks = s.banks; bank = s.bank; selection = s.selection; style = s.style; part = s.part; track = s.track; revision = s.revision
+        if s.set != setFolder { useSet(s.set) }
         lastMerge = ("", .distantPast); fieldReset += 1
         if audioChanges { trimHistory() }
         refreshPlayback()
@@ -353,6 +374,7 @@ final class AppModel: ObservableObject {
     }
     private func replaceAll(_ p: Project, url: URL?, keepRecovery: Bool = false) {
         stop(); endWelcome()
+        useSet(nil)
         banks = p.banks; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url; projectID = nil
         keptStyle = keepRecovery ? nil : p.style; opened += 1
         selection = Set(banks[0].zones.prefix(1).map(\.id)); added = []
@@ -411,7 +433,10 @@ final class AppModel: ObservableObject {
     private func openProject(_ url: URL, others: [URL] = [], left: Int = 0) {
         whenSafe { [self] ok in
             guard ok else { return }
-            run("Opening “\(url.deletingPathExtension().lastPathComponent)”…", canStop: true) { _ in Result { try Project.open(url) } } then: { [self] r in
+            let name = url.deletingPathExtension().lastPathComponent
+            run("Opening “\(name)”…", canStop: true) { _ in Result { try Project.open(url) } } then: { [self] r in
+                var news = OpenReport(total: 1 + left, left: left, hasSpareProjects: left > 0)
+                if left > 0 { news.problems.append("\(left) more \(left == 1 ? "project was" : "projects were") left out, because one project can be open at a time.") }
                 switch r {
                 case .success(let x):
                     // With audio missing, a save in place would delete for good what may only have failed to read.
@@ -419,11 +444,13 @@ final class AppModel: ObservableObject {
                     replaceAll(x.project, url: whole ? url : nil); projectID = whole ? x.id : nil
                     if !hasSamples, !style.exportedParts.isEmpty { workspace = .styles }
                     remember(url)
-                    if !whole { announce("Project opened, with problems", x.warnings + ["It was opened as an untitled copy, so the original file stays as it is."]) }
-                case .failure(let e): fail("The project can't be opened", e)
+                    news.project = name
+                    if !whole { news.problems += x.warnings + ["“\(name)” was opened as an untitled copy, so the original file stays as it is."] }
+                case .failure(let e):
+                    news.failed += 1; news.problems.insert("The project “\(name)” can't be opened. \(e.localizedDescription)", at: 0)
                 }
-                if left > 0 { announce("Only one project was opened", ["\(left) more \(left == 1 ? "was" : "were") left out, because one project can be open at a time."]) }
-                if !others.isEmpty { open(others) }
+                if !news.problems.isEmpty { tell(news) }
+                if !others.isEmpty { open(others, after: news) }
             }
         }
     }
@@ -446,16 +473,32 @@ final class AppModel: ObservableObject {
             .appendingPathComponent("Arranger Bench", isDirectory: true)
     }
     private(set) lazy var recovery: RecoveryStore? = supportFolder.map { RecoveryStore(base: $0) }
+    /// Seconds without an edit before the next safety copy. Nil, so never, until the app has started.
+    var copyDelay: Double?
+    private var lastCopy = 0.0
+    private func copySoon() {
+        guard let copyDelay else { return }
+        // Only new audio is written, so most copies take a moment. After one that took long the next waits longer.
+        let wait = min(max(copyDelay, lastCopy * 5), 30)
+        if let soon { soon.fireDate = Date() + wait; return }
+        soon = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in MainActor.assumeIsolated {
+            guard let self else { return }
+            self.soon = nil
+            // A copy that is being written looks again when it is done.
+            if self.busy { self.copySoon() } else { self.autosaveNow() }
+        } }
+    }
     func autosaveNow() {
         guard isDirty, autosaved != (revision, keyboard), !autosaving, !busy else { return }
         // Said again once there is work to lose, because the first warning came before there was any.
         guard let recovery else { if !saidUnsafe { saidUnsafe = true; warnAboutSafety() }; return }
-        let at = revision, model = keyboard, cleared = clears
+        let at = revision, model = keyboard, cleared = clears, start = Date()
         autosaving = true
         recovery.write(project) { ok in
             // A failed copy is tried again on the next tick. A copy dropped because the work was saved has not failed.
             Task { @MainActor in
-                self.autosaving = false
+                self.autosaving = false; self.lastCopy = -start.timeIntervalSinceNow
+                if ok, self.revision != at || self.keyboard != model { self.copySoon() }
                 if ok { self.autosaved = (at, model); self.failedCopies = 0; self.saidUnsafe = false } else if self.clears == cleared {
                     self.failedCopies += 1
                     if !self.saidUnsafe, self.failedCopies > 1 || self.hasNoSafetyFolder { self.saidUnsafe = true; self.warnAboutSafety() }
@@ -538,19 +581,26 @@ final class AppModel: ObservableObject {
         /// From the headers of the recordings.
         var facts: [URL: AudioFiles.Facts] = [:]
         var styles: [URL] = [], skipped: [String] = []
+        /// How many files `skipped` is about, and how many of them were only too many.
+        var missed = 0, left = 0
+        mutating func skip(_ why: String, files: Int = 1) { skipped.append(why); missed += files }
+        /// Everything that was to be opened, readable or not. A set's banks are only offered where it holds styles.
+        var count: Int { missed + styles.count + audio.count + banks.count + (styles.isEmpty ? korg.banks.count : 0) }
         /// The folder of the recordings, which is usually named after the instrument.
         var folder: String?
         var bankCount: String { "\(korg.banks.count) sample bank\(korg.banks.count == 1 ? "" : "s")" }
     }
 
     /// `toLibrary` when the Library asked: then its banks go first, and styles beside them are offered.
-    func open(_ urls: [URL], toLibrary: Bool = false) {
+    func open(_ urls: [URL], toLibrary: Bool = false) { open(urls, toLibrary: toLibrary, after: nil) }
+    /// `news` is about a project that came with the files.
+    private func open(_ urls: [URL], toLibrary: Bool = false, after news: OpenReport?) {
         guard !urls.isEmpty else { return }
         guard isIdle else { waitingFiles += urls; return }
         commitEdits()
         let projects = urls.filter { $0.pathExtension.lowercased() == Project.fileExtension }
         if let p = projects.first { return openProject(p, others: urls.filter { !projects.contains($0) }, left: Set(projects).count - 1) }
-        run(urls.count == 1 ? "Looking in “\(urls[0].lastPathComponent)”…" : "Looking through \(urls.count) files…", canStop: true) { _ in Self.look(in: urls) } then: { self.route($0, toLibrary: toLibrary) }
+        run(urls.count == 1 ? "Looking in “\(urls[0].lastPathComponent)”…" : "Looking through \(urls.count) files…", canStop: true) { _ in Self.look(in: urls) } then: { self.route($0, toLibrary: toLibrary, after: news) }
     }
 
     nonisolated static func look(in urls: [URL]) -> Found {
@@ -565,7 +615,7 @@ final class AppModel: ObservableObject {
         }
         var out = Found()
         let gone = urls.filter { !fm.fileExists(atPath: $0.path) }, direct = Set(urls.map(\.standardizedFileURL))
-        out.skipped = gone.map { "“\($0.lastPathComponent)” can't be found. If it is on another drive, connect it first." }
+        for u in gone { out.skip("“\(u.lastPathComponent)” can't be found. If it is on another drive, connect it first.") }
         out.korg = KorgFolder.scan(urls.filter { !gone.contains($0) })
         out.korg.banks = inOrder(out.korg.banks)
         if let u = out.korg.banks.first {
@@ -580,13 +630,13 @@ final class AppModel: ObservableObject {
         var rest: [URL] = []
         for u in out.korg.other {
             let given = direct.contains(u.standardizedFileURL), t = type(u)
-            if types.contains(t), (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) == 0 { out.skipped.append("“\(u.lastPathComponent)” is empty: the file holds 0 bytes."); continue }
+            if types.contains(t), (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) == 0 { out.skip("“\(u.lastPathComponent)” is empty: the file holds 0 bytes."); continue }
             if types.contains(t), t != "pcg", t != "pcm" { if given || !used.contains(u.standardizedFileURL.path.lowercased()) { rest.append(u) } } else if t == "pcm" || t == "pcg" && given {
-                out.skipped.append("“\(u.lastPathComponent)” can't be read as a Korg \(t == "pcm" ? "sample" : "Sound") bank. Either it is damaged, or it is another kind of file with the same ending. If it came from the keyboard, copy it from there again.")
-            } else if given { out.skipped.append("“\(u.lastPathComponent)” is not a supported format.") }
+                out.skip("“\(u.lastPathComponent)” can't be read as a Korg \(t == "pcm" ? "sample" : "Sound") bank. Either it is damaged, or it is another kind of file with the same ending. If it came from the keyboard, copy it from there again.")
+            } else if given { out.skip("“\(u.lastPathComponent)” is not a supported format.") }
         }
         rest = inOrder(rest)
-        if rest.count > 2000 { out.skipped.append("\((rest.count - 2000).formatted()) more files were left out. At most 2,000 can be opened at once."); rest = Array(rest.prefix(2000)) }
+        if rest.count > 2000 { out.skip("\((rest.count - 2000).formatted()) more files were left out. At most 2,000 can be opened at once.", files: rest.count - 2000); out.left = rest.count - 2000; rest = Array(rest.prefix(2000)) }
         out.styles = inOrder(out.korg.styles) + rest.filter { styleTypes.contains(type($0)) && !out.korg.pads.contains($0) } + inOrder(out.korg.pads)
         out.audio = rest.filter { (audioTypes + ["ksf"]).contains(type($0)) }
         out.banks = rest.filter { ["ksc", "kmp", "sf2"].contains(type($0)) }
@@ -596,30 +646,34 @@ final class AppModel: ObservableObject {
             let homes = Set(out.audio.map { $0.deletingLastPathComponent().lastPathComponent })
             out.folder = homes.count == 1 ? homes.first : urls[0].lastPathComponent
         }
-        for u in out.korg.ignored where direct.contains(u.standardizedFileURL) { out.skipped.append(type(u) == "pdc" ? "“\(u.lastPathComponent)” is a Pa5X pad, which this app cannot read yet." : "“\(u.lastPathComponent)” holds settings of the keyboard, which are of no use here.") }
-        for u in out.korg.sounds where direct.contains(u.standardizedFileURL) { out.skipped.append("“\(u.lastPathComponent)” holds Sounds. They only name what a style plays, so open the whole set folder instead.") }
-        if out.korg.keyMap != nil, out.korg.banks.isEmpty, out.styles.isEmpty { out.skipped.append("“\(out.korg.keyMap!.lastPathComponent)” says which keys play which recordings, and the recordings are in other files. Open the whole set folder.") }
+        for u in out.korg.ignored where direct.contains(u.standardizedFileURL) { out.skip(type(u) == "pdc" ? "“\(u.lastPathComponent)” is a Pa5X pad, which this app cannot read yet." : "“\(u.lastPathComponent)” holds settings of the keyboard, which are of no use here.") }
+        for u in out.korg.sounds where direct.contains(u.standardizedFileURL) { out.skip("“\(u.lastPathComponent)” holds Sounds. They only name what a style plays, so open the whole set folder instead.") }
+        if out.korg.keyMap != nil, out.korg.banks.isEmpty, out.styles.isEmpty { out.skip("“\(out.korg.keyMap!.lastPathComponent)” says which keys play which recordings, and the recordings are in other files. Open the whole set folder.") }
         return out
     }
-    func route(_ f: Found, toLibrary: Bool = false) {
+    func route(_ f: Found, toLibrary: Bool = false, after news: OpenReport? = nil) {
         let hasSamples = !f.audio.isEmpty || !f.banks.isEmpty
-        if f.korg.banks.isEmpty, f.styles.isEmpty, !hasSamples {
+        var r = news ?? OpenReport()
+        r.add(f)
+        if news == nil, f.korg.banks.isEmpty, f.styles.isEmpty, !hasSamples {
             return announce("Nothing to open", f.skipped.isEmpty ? ["The folder holds no files that this app can read."] : f.skipped, warning: true)
         }
         if !f.styles.isEmpty, toLibrary, !f.korg.banks.isEmpty {
             showInLibrary(f)
-            announce("This set also holds styles", f.skipped, warning: !f.skipped.isEmpty, action: .init(title: "Choose a Style…") { [weak self] in self?.findStyles(f) })
+            announce("This set also holds styles", f.skipped, warning: !f.skipped.isEmpty, action: .init(title: "Choose a Style…") { [weak self] in self?.findStyles(f, r) })
             return
         }
         if !f.styles.isEmpty {
             // A set's sample banks can take gigabytes, so they are offered, and do not open just because a style was wanted.
-            return findStyles(f)
+            return findStyles(f, r)
         }
-        if !f.korg.banks.isEmpty { showInLibrary(f) }
-        if hasSamples { openSamples(f, f.skipped, beside: !f.korg.banks.isEmpty) } else if !f.skipped.isEmpty { announce("Opened \(f.bankCount) in the Library", f.skipped, warning: true) }
+        r.banks = f.korg.banks.count; keep(r)
+        // Banks that were opened alone need no report. The Library itself says what is wrong with them.
+        if !f.korg.banks.isEmpty { showInLibrary(f, report: hasSamples || r.total > r.banks ? r.id : nil) }
+        if hasSamples { openSamples(f, r.id, beside: !f.korg.banks.isEmpty) } else if !f.skipped.isEmpty || news != nil && notice?.id == r.id { tell(r) }
     }
     /// Reading goes on in the background, so the window stays free.
-    func showInLibrary(_ f: Found) { workspace = .library; library.open(f.korg, title: f.title) }
+    func showInLibrary(_ f: Found, report: UUID? = nil) { workspace = .library; library.open(f.korg, title: f.title, report: report) }
     private func libraryOffer(_ f: Found?) -> Notice.Action? {
         guard let f, !f.korg.banks.isEmpty else { return nil }
         return .init(title: "Show in Library") { [weak self] in self?.showInLibrary(f) }
@@ -627,7 +681,7 @@ final class AppModel: ObservableObject {
 
     var firstTrack: StyleTrack { StyleTrack.allCases.first { !(cv?.tracks[$0.rawValue].notes.isEmpty ?? true) } ?? .drum }
 
-    private func findStyles(_ f: Found) {
+    private func findStyles(_ f: Found, _ news: OpenReport) {
         let pads = Set(f.korg.pads)
         run("Reading styles…", total: f.styles.count, canStop: true) { job in
             var entries: [StyleChoice.Entry] = [], problems: [String] = []
@@ -648,19 +702,22 @@ final class AppModel: ObservableObject {
             for i in entries.indices { entries[i].sounds = f.korg.sounds }
             return (entries, problems)
         } then: { [self] (r: (entries: [StyleChoice.Entry], problems: [String])) in
-            let skipped = f.skipped + r.problems, set = f.korg.banks.isEmpty ? nil : f
-            if r.entries.count > 1 { styleChoice = StyleChoice(entries: r.entries, skipped: skipped, set: set) } else if let e = r.entries.first { openStyle(e, skipped, set: set) } else {
-                announce("No style could be opened", skipped, warning: true, action: libraryOffer(set))
-            }
-            if !f.audio.isEmpty || !f.banks.isEmpty { afterWork { self.openSamples(f, [], beside: true) } }
+            var news = news
+            news.failed += r.problems.count; news.problems += r.problems
+            let set = f.korg.banks.isEmpty ? nil : f, hasSamples = !f.audio.isEmpty || !f.banks.isEmpty
+            if r.entries.isEmpty { news.action = libraryOffer(set) }
+            keep(news)
+            if r.entries.count > 1 { styleChoice = StyleChoice(entries: r.entries, skipped: news.problems, set: set) } else if let e = r.entries.first { openStyle(e, set: set) } else if !hasSamples { tell(news) }
+            // By then the style is open, or nobody wanted one.
+            if hasSamples { afterWork { let r = self.reports.first { $0.id == news.id } ?? news; self.openSamples(f, r.id, beside: r.style != nil || r.project != nil || set != nil && self.workspace == .library) } }
         }
     }
     /// A project holds one style, so an edited one is offered for saving before another takes its place.
-    func openStyle(_ e: StyleChoice.Entry, _ skipped: [String] = [], set: Found? = nil) {
+    func openStyle(_ e: StyleChoice.Entry, set: Found? = nil) {
         commitEdits()
-        if style != keptStyle, style.hasNotes { whenSafe { ok in if ok { self.readStyle(e, skipped, set) } } } else { readStyle(e, skipped, set) }
+        if style != keptStyle, style.hasNotes { whenSafe { ok in if ok { self.readStyle(e, set) } } } else { readStyle(e, set) }
     }
-    private func readStyle(_ e: StyleChoice.Entry, _ skipped: [String], _ set: Found?) {
+    private func readStyle(_ e: StyleChoice.Entry, _ set: Found?) {
         run("Opening “\(e.name)”…", canStop: true) { _ -> Result<(style: Style, notes: [String]), Error> in
             func read() throws -> (style: Style, notes: [String]) {
                 let data = try Data(contentsOf: e.url)
@@ -689,23 +746,30 @@ final class AppModel: ObservableObject {
                 var s = x.style
                 s.fileNotes = x.notes
                 let old = !style.hasNotes ? [] : ["This took the place of “\(style.name)”, because a project holds one style. Undo brings it back. To keep both, use Save As for this one."]
-                show(s, notes: (s.tempoUnknown == true ? [Style.noTempoNote] : []) + x.notes + skipped, aside: old, set: set)
-            case .failure(let error): announce("“\(e.name)” can't be opened", [error.localizedDescription] + skipped, warning: true, action: libraryOffer(set))
+                show(s, notes: (s.tempoUnknown == true ? [Style.noTempoNote] : []) + x.notes, aside: old, set: set, in: reports.last)
+            case .failure(let error): 
+                var r = reports.last ?? OpenReport(total: 1)
+                r.badStyle = e.name; r.failed += 1; r.problems.insert(r.total > 1 ? "“\(e.name)”: \(error.localizedDescription)" : error.localizedDescription, at: 0); r.action = libraryOffer(set)
+                tell(r)
             }
         }
     }
     /// `aside` is worth saying, but nothing is wrong.
-    func show(_ s: Style, notes: [String], aside: [String] = [], set: Found? = nil) {
+    func show(_ s: Style, notes: [String], aside: [String] = [], set: Found? = nil, in report: OpenReport? = nil) {
         stop(); endWelcome()
         editStyle("Open Style", refresh: false) { $0 = s }
+        useSet(set?.korg)
         part = s.exportedParts.first ?? s.parts.keys.sorted().first ?? PartID(.variation, 1)
         track = firstTrack; muted = []; solo = nil; workspace = .styles
         keptStyle = s; opened += 1
         let offer = libraryOffer(set), more = set.map { ["The set also holds \($0.bankCount)."] } ?? []
-        let list = checks, line = Style.summary(list), serious = !notes.isEmpty || list.contains { $0.kind.needsALook || $0.kind == .sounds || $0.kind == .unknown }
-        guard serious || line != nil || !aside.isEmpty || offer != nil else { return }
+        let list = checks, line = Style.summary(list, strums: strums), serious = !notes.isEmpty || list.contains { $0.kind.needsALook || $0.kind == .sounds || $0.kind == .unknown }
         let checklist = line == nil ? nil : Notice.Action(title: "Show Checklist") { UserDefaults.standard.set(true, forKey: "showChecklist") }
-        announce("Opened “\(s.name)”", keyboard.openingNotes(notes) + aside + more, summary: line, warning: serious, action: offer ?? checklist)
+        var r = report ?? OpenReport(total: 1)
+        r.style = s.name; r.styleLine = line; r.isSerious = serious; r.action = offer ?? checklist
+        r.problems = keyboard.openingNotes(notes) + r.problems; r.aside += aside + more
+        guard serious || line != nil || !r.problems.isEmpty || !r.aside.isEmpty || offer != nil else { return keep(r) }
+        tell(r)
     }
 
     /// Longer than this is hardly a sample, so it opens only if the person says so.
@@ -725,13 +789,19 @@ final class AppModel: ObservableObject {
         default: return nil
         }
     }
-    private func openSamples(_ f: Found, _ skipped: [String], beside: Bool = false) {
-        guard let (audio, left) = askAboutLong(f) else { return }
-        let skipped = skipped + left, facts = f.facts
+    private func openSamples(_ f: Found, _ id: UUID, beside: Bool = false) {
+        let asked = f.audio.count + f.banks.count
+        func change(_ edit: (inout OpenReport) -> Void) { if var r = reports.first(where: { $0.id == id }) { edit(&r); keep(r) } }
+        change { $0.isReading = true }
+        guard let (audio, left) = askAboutLong(f) else {
+            change { $0.isUnsaid = $0.isUnsaid || beside }
+            return endReading(id, unopened: asked)
+        }
+        let facts = f.facts
         if !beside { workspace = .samples }
         let files = audio.count + f.banks.count, room = openLimit - openBytes, isFirst = !self.hasSamples
         run("Reading and detecting pitch…", total: files, canStop: true) { Self.load(audio, f.banks, facts, room: room, isFirst: isFirst, $0) } then: { [self] r in
-            var lines = r.warnings + skipped, aside: [String] = []
+            var lines = r.warnings + left, aside: [String] = []
             let before = current.zones
             var overflow: [Zone] = []
             editBanks("Add Samples") { b in
@@ -751,10 +821,17 @@ final class AppModel: ObservableObject {
             if !doubtful.isEmpty { lines.append("Check the root by ear for \(Self.names(doubtful)). The pitch was hard to read.") }
             let none = r.zones.isEmpty && r.sets.isEmpty
             if !none { endWelcome() }
-            guard !lines.isEmpty || !aside.isEmpty || beside else { return }
-            let title = none ? "No samples were opened" : r.failed > 0 ? "Opened \((files - r.failed).formatted()) of \(files.formatted()) files" : "Opened \(files.formatted()) sample file\(files == 1 ? "" : "s")"
-            announce(title, lines + aside, warning: !lines.isEmpty, action: beside && !none ? .init(title: "Show Samples") { [weak self] in self?.workspace = .samples } : nil)
+            guard var news = reports.first(where: { $0.id == id }) else { return }
+            news.isReading = false; news.isUnsaid = false
+            news.failed += r.failed; news.left += left.count + r.left; news.samples = none ? 0 : files - r.failed - r.left
+            // Reasons that are already there came first, but a reader looks for what is wrong with these files.
+            news.problems = lines + news.problems; news.aside += aside
+            if beside, !none, news.action == nil || news.style != nil && news.action?.title == "Show Checklist" { news.action = .init(title: "Show Samples") { [weak self] in self?.workspace = .samples } }
+            guard !news.problems.isEmpty || !news.aside.isEmpty || beside else { return keep(news) }
+            tell(news)
         }
+        // Comes after the above, or alone if reading was cancelled.
+        afterWork { [weak self] in self?.endReading(id, unopened: asked) }
     }
     /// Puts samples that found no key into multisamples of their own.
     private static func insert(_ zones: [Zone], named name: String, into b: inout [Multisample], at: Int) {
@@ -771,7 +848,7 @@ final class AppModel: ObservableObject {
 
     /// Audio open at once, in bytes. What is already open counts.
     var openLimit = 3 << 30
-    nonisolated private static func load(_ audio: [URL], _ bankFiles: [URL], _ facts: [URL: AudioFiles.Facts], room: Int, isFirst: Bool, _ job: Job) -> (zones: [Zone], sets: [Multisample], warnings: [String], failed: Int) {
+    nonisolated private static func load(_ audio: [URL], _ bankFiles: [URL], _ facts: [URL: AudioFiles.Facts], room: Int, isFirst: Bool, _ job: Job) -> (zones: [Zone], sets: [Multisample], warnings: [String], failed: Int, left: Int) {
         var warnings: [String] = [], sets: [Multisample] = [], failed = 0, over = 0
         // Checked before decoding: a folder of songs would otherwise fill all memory at once.
         var room = room
@@ -812,7 +889,7 @@ final class AppModel: ObservableObject {
             guard let n = facts[u]?.channels, n > 2, case .success = r else { continue }
             warnings.append("“\(u.lastPathComponent)” has \(n) channels. Only the first two were opened, as left and right. To use others, save them as mono or stereo files first.")
         }
-        return (zones, Korg.joinStereo(sets.filter { !$0.zones.isEmpty }), warnings, failed + over)
+        return (zones, Korg.joinStereo(sets.filter { !$0.zones.isEmpty }), warnings, failed, over)
     }
 
     // MARK: Sample actions
@@ -920,10 +997,47 @@ final class AppModel: ObservableObject {
         guard cv != nil else { stop(); return }
         startStyle()
     }
+    /// The style as the preview plays it, on the chosen chord and with the strum. Never saved or exported.
+    var heardStyle: Style {
+        let written = chordType == Style.previewChords[0], s = written ? style : style.following(root: chordRoot, type: chordType, part: part)
+        return strums ? s.strumming(part, on: written ? nil : SourceChord(root: chordRoot, type: chordType)) : s
+    }
+    /// Something in this section is played as a strum.
+    var hasStrumming: Bool { style.hasStrumming(part) }
+    /// The tracks of this section that play with the set's recordings.
+    var setTracks: [Int: SetSounds.Instrument] {
+        guard playsSet, setSounds != nil, let cv else { return [:] }
+        return fromSet.sounds.filter { i, _ in
+            guard let w = fromSet.wishes[i], let a = SetSounds.address(cv.tracks[i]) else { return false }
+            return w.address == a && w.name == style.soundName(a)
+        }
+    }
+    private func useSet(_ folder: KorgFolder?) { soundTask?.cancel(); fromSet = FromSet(); setFolder = folder; setSounds = folder.flatMap { SetSounds($0) } }
+    /// Reads what the section needs. The loop starts with the Mac's sounds and changes over when the others are there.
+    private func fetchSounds() {
+        let heard = heardStyle
+        guard playsSet, let setSounds, let cv = heard.parts[part] else { return }
+        var wishes: [Int: FromSet.Wish] = [:]
+        for (i, t) in cv.tracks.enumerated() { if let a = SetSounds.address(t), !t.notes.isEmpty { wishes[i] = .init(address: a, name: heard.soundName(a), keys: Set(t.notes.map(\.key))) } }
+        guard wishes != fromSet.wishes || fromSet.trouble != nil else { return }
+        soundTask?.cancel()
+        soundTask = Task { [weak self, part] in
+            let r: Result<([Int: SetSounds.Instrument], SetSounds.Unread), Error>
+            do { r = .success((try await setSounds.instruments(for: heard, part: part), try await setSounds.unread(for: heard, part: part))) } catch { r = .failure(error) }
+            guard let self, !Task.isCancelled else { return }
+            let old = self.setTracks
+            switch r {
+            case .success(let (s, u)): self.fromSet = FromSet(wishes: wishes, sounds: s, unread: u)
+            case .failure(let e): self.fromSet = FromSet(trouble: e.localizedDescription)
+            }
+            guard self.setTracks != old else { return }
+            if self.recording { self.wantsRefresh = true } else { self.refreshPlayback() }
+        }
+    }
     private func startStyle() {
+        fetchSounds()
         guard !isSilent else { return }
-        let heard = chordType == Style.previewChords[0] ? style : style.following(root: chordRoot, type: chordType, part: part)
-        stylePlayer.play(heard, part: part, muted: effectiveMutes, click: click || recording, done: audioReply { $0.stop() })
+        stylePlayer.play(heardStyle, part: part, muted: effectiveMutes, click: click || recording, sounds: setTracks, done: audioReply { $0.stop() })
     }
     func toggleRecord() {
         guard cv != nil else { return }
@@ -1030,8 +1144,8 @@ final class AppModel: ObservableObject {
     }
     /// The current track holds Guitar Mode commands. Each key is a command of its own, so transposing would mix them up.
     var isGuitarTrack: Bool { cv?.tracks[track.rawValue].isGuitar == true }
-    /// The same, here or in any section. The track carries no mark where it is empty.
-    func holdsCommands(everywhere: Bool) -> Bool { everywhere ? style.parts.values.contains { $0.tracks[track.rawValue].isGuitar } : isGuitarTrack }
+    /// Whether there are commands to mix up, here or in any section. A guitar track without notes has none.
+    func holdsCommands(everywhere: Bool) -> Bool { everywhere ? style.parts.values.contains { $0.tracks[track.rawValue].isGuitar && !$0.tracks[track.rawValue].notes.isEmpty } : isGuitarTrack }
     /// Moves the notes that stay on the keyboard. Sections with commands stay as they are.
     func shiftTrack(_ by: Int, everywhere: Bool) {
         editTrack("Transpose", everywhere: everywhere, commands: false) { for i in $0.indices where (0...127).contains($0[i].key + by) { $0[i].key += by } }
@@ -1153,14 +1267,15 @@ final class AppModel: ObservableObject {
     // MARK: News
 
     /// News that must not interrupt. News with nothing to show in Finder counts as a warning unless told otherwise.
-    func announce(_ title: String, _ lines: [String] = [], summary: String? = nil, reveal: URL? = nil, warning: Bool? = nil, action: Notice.Action? = nil) {
-        var n = Notice(title: title, lines: lines, summary: summary, reveal: reveal, warning: warning, action: action)
+    func announce(_ title: String, _ lines: [String] = [], summary: String? = nil, reveal: URL? = nil, warning: Bool? = nil, action: Notice.Action? = nil, id: UUID = UUID()) {
+        var n = Notice(id: id, title: title, lines: lines, summary: summary, reveal: reveal, warning: warning, action: action)
         // Without this, news of a second file would wipe out the warnings about the first.
         if var old = notice {
             n.earlier = old.earlier
             old.earlier = []
-            if old.isWarning || old.action != nil { n.earlier.insert(old, at: 0) }
-            n.earlier.removeAll { $0.title == title && $0.lines == lines }
+            // The same message with more in it takes the place of the old one.
+            if old.id != id, old.isWarning || old.action != nil { n.earlier.insert(old, at: 0) }
+            n.earlier.removeAll { $0.id == id || $0.title == title && $0.lines == lines }
             n.older = old.older + max(0, n.earlier.count - Self.earlierLimit)
             n.earlier = Array(n.earlier.prefix(Self.earlierLimit))
         }

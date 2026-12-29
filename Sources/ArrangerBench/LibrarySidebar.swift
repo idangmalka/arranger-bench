@@ -21,18 +21,19 @@ private struct SidebarHost: NSViewRepresentable {
 
 /// A line of the sidebar. AppKit keeps these, so each stays the same object as long as its place is there.
 final class SidebarNode: NSObject {
-    var name: String, symbol = "", count = 0, problem: String?, help: String, place: LibraryPlace?, children: [SidebarNode] = []
+    var name: String, detail = "", symbol = "", count = 0, problem: String?, help: String, place: LibraryPlace?, children: [SidebarNode] = []
     /// A title above others, always open.
     var isTitle = false
-    init(_ name: String, _ symbol: String = "", _ count: Int = 0, problem: String? = nil, help: String? = nil, place: LibraryPlace?, _ children: [SidebarNode] = []) {
-        self.name = name; self.symbol = symbol; self.count = count; self.problem = problem; self.help = problem ?? help ?? name; self.place = place; self.children = children
+    init(_ name: String, detail: String = "", _ symbol: String = "", _ count: Int = 0, problem: String? = nil, help: String? = nil, place: LibraryPlace?, _ children: [SidebarNode] = []) {
+        self.name = name; self.detail = detail; self.symbol = symbol; self.count = count; self.problem = problem
+        self.help = help ?? ([detail.isEmpty ? name : "\(name), \(detail)", problem].compactMap { $0 }.joined(separator: "\n")); self.place = place; self.children = children
     }
-    var looks: [String] { [name, symbol, "\(count)", problem ?? "", help] }
+    var looks: [String] { [name, detail, symbol, "\(count)", problem ?? "", help] }
 }
 
 final class SidebarCell: NSTableCellView {
-    let count = NSTextField(labelWithString: ""), warning = NSImageView()
-    private var symbolWidth: NSLayoutConstraint!, warningWidth: NSLayoutConstraint!
+    let count = NSTextField(labelWithString: ""), detail = NSTextField(labelWithString: ""), warning = NSImageView()
+    private var symbolWidth: NSLayoutConstraint!, warningWidth: NSLayoutConstraint!, nameMiddle: NSLayoutConstraint!
     init(_ id: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         identifier = id
@@ -40,23 +41,27 @@ final class SidebarCell: NSTableCellView {
         name.lineBreakMode = .byTruncatingTail; name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         count.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular); count.textColor = .quiet
         warning.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil); warning.contentTintColor = .quiet; warning.symbolConfiguration = .init(pointSize: 10, weight: .regular)
-        for v in [symbol, name, warning, count] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        detail.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular); detail.textColor = .quiet
+        detail.lineBreakMode = .byTruncatingTail; detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for v in [symbol, name, detail, warning, count] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
         textField = name; imageView = symbol
         symbolWidth = symbol.widthAnchor.constraint(equalToConstant: 20)
         warningWidth = warning.widthAnchor.constraint(equalToConstant: 0)
-        for v in [symbol, name, warning, count] { v.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true }
-        NSLayoutConstraint.activate([symbol.leadingAnchor.constraint(equalTo: leadingAnchor), symbolWidth, warningWidth, name.leadingAnchor.constraint(equalTo: symbol.trailingAnchor, constant: 4),
+        nameMiddle = name.centerYAnchor.constraint(equalTo: centerYAnchor)
+        for v in [symbol, warning, count] { v.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true }
+        NSLayoutConstraint.activate([nameMiddle, detail.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 8), detail.leadingAnchor.constraint(equalTo: name.leadingAnchor), detail.trailingAnchor.constraint(lessThanOrEqualTo: warning.leadingAnchor, constant: -4),
+            symbol.leadingAnchor.constraint(equalTo: leadingAnchor), symbolWidth, warningWidth, name.leadingAnchor.constraint(equalTo: symbol.trailingAnchor, constant: 4),
             warning.leadingAnchor.constraint(greaterThanOrEqualTo: name.trailingAnchor, constant: 4), count.leadingAnchor.constraint(equalTo: warning.trailingAnchor, constant: 4), count.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2)])
     }
     required init?(coder: NSCoder) { nil }
     func show(_ n: SidebarNode) {
-        textField!.stringValue = n.name; textField!.textColor = n.isTitle || n.place == nil ? .quiet : .labelColor
+        textField!.stringValue = n.name; detail.stringValue = n.detail; detail.isHidden = n.detail.isEmpty; nameMiddle.constant = n.detail.isEmpty ? 0 : -8; textField!.textColor = n.isTitle || n.place == nil ? .quiet : .labelColor
         textField!.font = .systemFont(ofSize: n.isTitle ? NSFont.smallSystemFontSize : NSFont.systemFontSize, weight: n.isTitle ? .semibold : .regular)
         imageView!.image = n.symbol.isEmpty ? nil : NSImage(systemSymbolName: n.symbol, accessibilityDescription: nil); symbolWidth.constant = n.symbol.isEmpty ? 0 : 20
         count.stringValue = n.place == nil ? "" : n.count.formatted()
         warning.isHidden = n.problem == nil || n.place == nil; warningWidth.constant = warning.isHidden ? 0 : 14
         toolTip = n.isTitle ? nil : n.help
-        textField!.setAccessibilityLabel(n.place == nil ? n.name : "\(n.name), \(n.count)\(n.problem.map { ", \($0)" } ?? "")"); count.setAccessibilityElement(false)
+        textField!.setAccessibilityLabel(n.place == nil ? n.name : "\(n.name)\(n.detail.isEmpty ? "" : ", \(n.detail)"), \(n.count)\(n.problem.map { ", \($0)" } ?? "")"); count.setAccessibilityElement(false); detail.setAccessibilityElement(false)
     }
 }
 
@@ -81,11 +86,11 @@ final class SidebarCell: NSTableCellView {
 
     private func nodes() -> [SidebarNode] {
         func kind(_ name: String, _ symbol: String, _ place: LibraryPlace, _ rows: [LibrarySide.Row]) -> [SidebarNode] {
-            rows.isEmpty ? [] : [SidebarNode(name, symbol, rows.count, place: place, rows.map { SidebarNode($0.name, $0.isExact ? "checkmark.seal" : symbol, $0.count, problem: $0.problem, place: $0.place) })]
+            rows.isEmpty ? [] : [SidebarNode(name, symbol, rows.count, place: place, rows.map { SidebarNode($0.name, detail: $0.detail, $0.isExact ? "checkmark.seal" : symbol, $0.count, problem: $0.problem, place: $0.place) })]
         }
         var top = [SidebarNode("All Recordings", "waveform", side.total, place: .all)]
         top += kind("Instruments", "pianokeys", .instruments, side.instruments) + kind("Loops", "repeat", .loops, side.loops) + kind("Folders", "folder", .folders, side.folders)
-        if side.checks > 0 { top.append(SidebarNode("Check by Ear", "questionmark.circle", side.checks, place: .check)) }
+        if side.checks > 0 { top.append(SidebarNode("Check by Ear", "questionmark.circle", side.checks, help: "\(many(side.checks, "recording")) whose sound is a best guess. All of them can be used without checking.", place: .check)) }
         if side.copies > 0 { top.append(SidebarNode("Exact Copies", "square.on.square", side.copies, help: "\(many(side.copies, "copy", "copies")) of recordings that are in the banks more than once. They take \(bytes(side.copyBytes)).", place: .copies)) }
         var banks = side.banks.map { SidebarNode($0.name, "internaldrive", $0.count, problem: $0.problem, place: $0.place) }
         if !side.missing.isEmpty {
@@ -103,7 +108,7 @@ final class SidebarCell: NSTableCellView {
         if same(titles, new) {
             func update(_ a: SidebarNode, _ b: SidebarNode) {
                 if a.looks != b.looks {
-                    a.name = b.name; a.symbol = b.symbol; a.count = b.count; a.problem = b.problem; a.help = b.help
+                    a.name = b.name; a.detail = b.detail; a.symbol = b.symbol; a.count = b.count; a.problem = b.problem; a.help = b.help
                     let i = outline.row(forItem: a)
                     if i >= 0 { (outline.view(atColumn: 0, row: i, makeIfNecessary: false) as? SidebarCell)?.show(a) }
                 }
@@ -134,6 +139,7 @@ final class SidebarCell: NSTableCellView {
     func outlineView(_ o: NSOutlineView, shouldShowOutlineCellForItem i: Any) -> Bool { !(i as! SidebarNode).isTitle }
     func outlineView(_ o: NSOutlineView, shouldCollapseItem i: Any) -> Bool { !(i as! SidebarNode).isTitle }
     func outlineView(_ o: NSOutlineView, shouldSelectItem i: Any) -> Bool { (i as! SidebarNode).place != nil }
+    func outlineView(_ o: NSOutlineView, heightOfRowByItem i: Any) -> CGFloat { (i as! SidebarNode).detail.isEmpty ? 26 : 38 }
     func outlineView(_ o: NSOutlineView, viewFor c: NSTableColumn?, item i: Any) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("place"), v = o.makeView(withIdentifier: id, owner: nil) as? SidebarCell ?? SidebarCell(id)
         v.show(i as! SidebarNode)

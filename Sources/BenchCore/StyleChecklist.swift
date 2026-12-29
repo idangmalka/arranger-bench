@@ -3,7 +3,7 @@ import Foundation
 /// One thing that will be different here or on the keyboard, with every place it applies to. Worked out from the style as it is
 /// now, so a cleared track or a deleted section takes its entries along.
 public struct StyleCheck: Identifiable, Equatable, Sendable {
-    public enum Group: String, CaseIterable, Sendable { case silent = "Not heard here", byHand = "Set on the keyboard", lost = "Differs from the original" }
+    public enum Group: String, CaseIterable, Sendable { case silent = "Not heard as on the keyboard", byHand = "Set on the keyboard", lost = "Differs from the original" }
     public enum Kind: Int, CaseIterable, Sendable {
         case guitar, noises, sounds, keyChord, trackType, chordTable, ntt, keyRange, tempo, neverChosen, unknown
         public var group: Group { switch self { case .guitar, .noises: .silent; case .tempo, .neverChosen, .unknown: .lost; default: .byHand } }
@@ -69,7 +69,7 @@ public extension Style {
             let title: String, advice: String
             switch k {
             case .guitar:
-                (title, advice) = ("Strumming on \(names(k))", "The piano roll shows the strumming commands by name. Only the keyboard's virtual guitar can play them. Set the Track Type to Guitar there.")
+                (title, advice) = ("Strumming on \(names(k))", "The piano roll shows the strumming commands by name. Only the keyboard's virtual guitar can play them as they are meant. The strum this app can play is a rough guess. Set the Track Type to Guitar on the keyboard.")
             case .noises:
                 (title, advice) = ("\(noises) RX noise\(noises == 1 ? "" : "s")", "Such as string squeaks. Kept and exported, but only the keyboard's own sounds have them.")
             case .sounds:
@@ -89,13 +89,13 @@ public extension Style {
         }
     }
 
-    /// One line that says what matters most.
-    static func summary(_ checks: [StyleCheck]) -> String? {
+    /// One line that says what matters most. `strums` if the rough strum is on.
+    static func summary(_ checks: [StyleCheck], strums: Bool = false) -> String? {
         guard !checks.isEmpty else { return nil }
         var out: [String] = []
         func tracks(_ k: StyleCheck.Kind) -> Int { Set(checks.first { $0.kind == k }?.places.map(\.track) ?? []).count }
         let guitars = tracks(.guitar), sounds = tracks(.sounds)
-        if guitars > 0 { out.append("\(guitars) of 8 tracks \(guitars == 1 ? "is a guitar track" : "are guitar tracks"), silent here.") }
+        if guitars > 0 { out.append("\(guitars) of 8 tracks \(guitars == 1 ? "is a guitar track" : "are guitar tracks"), \(strums ? "strummed only roughly" : "silent") here.") }
         if sounds > 0 { out.append("\(sounds) of 8 tracks need\(sounds == 1 ? "s" : "") the set's own sounds.") }
         let hand = checks.count { $0.kind.group == .byHand && $0.kind != .sounds }, rest = checks.count { $0.kind.group == .lost }
         if hand > 0 { out.append("\(hand) thing\(hand == 1 ? "" : "s") to set on the keyboard.") }

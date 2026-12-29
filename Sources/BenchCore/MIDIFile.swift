@@ -78,7 +78,15 @@ public struct MIDIFile {
     }
 
     /// Events must already be in tick order.
-    public func data() -> Data {
+    public func data() -> Data { Self.data([self]) }
+    /// Several as the tracks of one file. Only the Mac's own sequencer gets more than one.
+    static func data(_ files: [MIDIFile]) -> Data {
+        var w = ByteWriter()
+        w.beChunk("MThd") { $0.be16(files.count > 1 ? 1 : 0); $0.be16(files.count); $0.be16(files[0].ppq) }
+        for f in files { w.beChunk("MTrk") { $0.data.append(f.track()) } }
+        return w.data
+    }
+    private func track() -> Data {
         var t = ByteWriter(), last = 0
         func varlen(_ v: Int) {
             var stack = [v & 0x7F], x = v >> 7
@@ -95,9 +103,6 @@ public struct MIDIFile {
             }
         }
         varlen(max(0, endTick - last)); t.u8(0xFF); t.u8(0x2F); t.u8(0)
-        var w = ByteWriter()
-        w.beChunk("MThd") { $0.be16(0); $0.be16(1); $0.be16(ppq) }
-        w.beChunk("MTrk") { $0.data.append(t.data) }
-        return w.data
+        return t.data
     }
 }

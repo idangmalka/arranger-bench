@@ -18,18 +18,20 @@ You only need to do this once per version.
 
 - **Only the first new sample is selected**, so typing changes one sample. **Select New** picks all the new ones at once.
 - **Drums and loops** in a new multisample are recognized, and a drum kit is offered instead.
+- **One message for each opening** counts every file you gave the app, whatever its kind. Files that were left out on purpose are counted apart from those that could not be opened.
 - **Files that cannot be opened** are named, with the reason. Recordings longer than 5 minutes are asked about first, and a file with more than two channels says that only the first two were opened.
 
 ## Styles and the app
 
 - **Pads** from `.PAD` files open like styles, and sounds are shown by the names in the set's `.PCG` files.
-- **One line instead of a wall of codes** when a Korg style opens. A checklist beside the editor has the details, and the mixer shows the NTT, key range and Track Type of each track.
-- **Guitar Mode tracks** no longer open empty. You see their strumming commands by name, and they are exported. Only the keyboard can play them.
+- **One line instead of a wall of codes** when a Korg style opens. A checklist beside the editor has the details, and the mixer shows the NTT, key range and Track Type of each track, in full for the selected one. Point at them to read what they mean.
+- **Guitar Mode tracks** no longer open empty. You see their strumming commands by name, and they are exported. The preview strums them roughly, as a guess for the ear. You can switch that off, and only the keyboard plays them as they are meant.
+- **Set's sounds:** a style from a whole `.SET` folder plays that set's user sounds with its own recordings, as far as they are in its banks. Rough as well: no filters, envelopes, effects or pan. Not for sounds saved by a Pa5X.
 - **Doubled notes** of a Korg style are no longer merged in the export.
 - **RX noises** of a Korg style are kept and exported. You don't hear them in the preview.
 - **First start:** choose your keyboard once. Exports and their steps follow it.
 - **Messages** appear in a bar and no longer stop your work.
-- **Safety copies:** each running copy of the app keeps its own, and offers only the work of one that is gone.
+- **Safety copies:** each running copy of the app keeps its own, and offers only the work of one that is gone. A copy is made a few seconds after a change.
 - **Projects** saved by this version cannot be opened by older ones. Older projects open here.
 
 ## Going to the keyboard
@@ -42,7 +44,7 @@ You only need to do this once per version.
 - **SoundFont** steps now go as far as a finished Sound.
 - **Experimental:** *Korg style bank* saves a style you opened from a `.STY` bank in that format again, in a new `.SET` folder. Everything you did not change is kept. Changed strumming commands can't be saved, and a guitar does not come along when you copy a section to a place without one. The app says so. Nobody has loaded one on a keyboard yet. Make a backup, and load the one style, not the whole folder. A Pa5X has to convert the folder first, and Korg promises that only for data from a Pa4X.
 - **Experimental:** *Pa5X Sound (TX16Wx)* writes a file that a Pa5X with system 1.3 or later imports as a finished Sound, with key map, velocity layers and stereo. Nobody has tried it on a keyboard yet.
-- The export window names problems first. New checks: loops too short to compress, more than 24 oscillators, velocities at which nothing plays, too many layers on a drum key, and more samples than a Pa1000 or Pa700 can hold.
+- The export window grows with what it has to say. Warnings that repeat are put together, and the steps for your keyboard are one click away. New checks: loops too short to compress, more than 24 oscillators, velocities at which nothing plays or two layers play at once, music before the first section marker of a MIDI file, too many layers on a drum key, and more samples than a Pa1000 or Pa700 can hold.
 
 **Be careful with `.KST` folders:** on a Pa5X, loading a whole `.KST` that holds samples deletes every user sample already in the keyboard. This app never writes a `.KST`. Its exports are imported, which adds to what is there. The one exception is the experimental style bank, from which you load a single style.
 

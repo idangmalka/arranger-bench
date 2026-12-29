@@ -414,9 +414,10 @@ public enum KorgSet {
                 func place(_ i: Int, _ from: Int, _ to: Int) throws {
                     let p = mine[i], t = lead ?? Self.tracks[targets[i]]
                     guard to > from, p.length > 0 else { return }
+                    // A guitar track without notes is still one, and would play new notes as strumming.
+                    if p.kind == 3 { cv.tracks[t.rawValue].isGuitar = true }
                     if !p.notes.isEmpty {
                         if p.kind == 1 || p.kind == 2 { settings(sounds, targets[i], &cv.tracks[t.rawValue]) }
-                        if p.kind == 3 { cv.tracks[t.rawValue].isGuitar = true }
                         if p.kind == 0, !t.isDrums { cv.tracks[t.rawValue].isDrumPattern = true }
                         if !t.isDrums, cv.tracks[t.rawValue].source == nil { cv.tracks[t.rawValue].source = p.source }
                     }

@@ -225,7 +225,7 @@ final class KeyboardLimitTests: XCTestCase {
             XCTAssertEqual(s != nil, silent); XCTAssertEqual(d != nil, doubled)
             let m = Multisample(name: "M", zones: zones)
             for e in [try TXProgram.export(m), try Korg.export([m], named: "B", for: .pa5x)] {
-                XCTAssertEqual(e.notes, s.map { [$0] } ?? []); XCTAssertEqual(e.info.contains { $0.contains("more than one velocity layer") }, doubled)
+                XCTAssertEqual(e.notes, [s, d].compactMap { $0 }); XCTAssertFalse(e.info.contains { $0.contains("more than one velocity layer") })
             }
         }
         XCTAssertTrue(faults(gap).0!.contains("velocity 51–89 on C-1–G9")); XCTAssertTrue(faults(over).1!.contains("velocity 50–90 on C-1–G9"))

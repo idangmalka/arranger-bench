@@ -41,17 +41,24 @@ private final class TextCell: NSTableCellView {
     required init?(coder: NSCoder) { nil }
 }
 
-private final class WaveCell: NSView {
-    /// Nil while it is not ready.
-    var peaks: [Int8]? { didSet { needsDisplay = true } }
+final class WaveCell: NSView {
+    /// Nil while it is not ready, empty when it can't be made.
+    var peaks: [Int8]? { didSet { explain() } }
+    /// The disk is gone, so nothing is on its way.
+    var isAway = false { didSet { explain() } }
+    private func explain() {
+        needsDisplay = true
+        toolTip = peaks.map { $0.isEmpty ? "This recording can't be drawn." : nil } ?? (isAway ? "Not read. The disk is not connected." : "This waveform is still being read.")
+    }
     override var isFlipped: Bool { true }
     override func draw(_ r: NSRect) {
         let bright = (superview as? NSTableRowView).map { $0.isSelected && $0.isEmphasized } ?? false
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        // Neither may look like a line, because a line is what silence looks like.
+        guard peaks != nil || isAway else { return Self.drawWaiting(in: bounds.insetBy(dx: 0, dy: 4), bright ? .alternateSelectedControlTextColor : .quiet) }
         guard let peaks, !peaks.isEmpty else {
-            (bright ? NSColor.alternateSelectedControlTextColor : .tertiaryLabelColor).setFill()
-            NSRect(x: 0, y: bounds.midY, width: bounds.width, height: 1).fill()
-            return
+            let text = NSAttributedString(string: peaks == nil ? "Not read" : "No waveform", attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: bright ? NSColor.alternateSelectedControlTextColor : .quiet])
+            return text.draw(at: NSPoint(x: 2, y: bounds.midY - text.size().height / 2))
         }
         (bright ? NSColor.alternateSelectedControlTextColor : contrast ? .labelColor : .controlAccentColor).setFill()
         let n = peaks.count / 2, w = bounds.width / CGFloat(n), k = (bounds.height - 6) / 254
@@ -59,6 +66,13 @@ private final class WaveCell: NSView {
             let lo = CGFloat(peaks[2 * i]) * k, hi = CGFloat(peaks[2 * i + 1]) * k
             return NSRect(x: CGFloat(i) * w, y: bounds.midY - hi, width: max(1, w - 1), height: max(1, hi - lo))
         }.fill()
+    }
+    /// A pale box with three dots: something is still to come.
+    static func drawWaiting(in r: NSRect, _ color: NSColor) {
+        color.withAlphaComponent(0.13).setFill()
+        NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4).fill()
+        color.setFill()
+        for x in [-7.0, 0, 7] { NSBezierPath(ovalIn: NSRect(x: r.midX + x - 1.5, y: r.midY - 1.5, width: 3, height: 3)).fill() }
     }
 }
 
@@ -138,7 +152,9 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         let i = table.rows(in: table.visibleRect).location
         return shown.indices.contains(i) && table.visibleRect.minY > 0 ? (shown[i], table.visibleRect.minY - table.rect(ofRow: i).minY) : nil
     }
-    var visibleRows: [Int32] { let r = table.rows(in: table.visibleRect); return (r.location..<r.location + r.length).filter(shown.indices.contains).map { shown[$0] } }
+    var visibleRows: [Int32] { rows(ahead: 0) }
+    /// The rows on screen, then as many screens below them.
+    func rows(ahead pages: Int) -> [Int32] { let r = table.rows(in: table.visibleRect); return (r.location..<r.location + r.length * (pages + 1)).filter(shown.indices.contains).map { shown[$0] } }
     func position(of row: Int32) -> Int? {
         if positions == nil { positions = Dictionary(uniqueKeysWithValues: shown.enumerated().map { ($1, $0) }) }
         return positions![row]
@@ -162,10 +178,11 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         for c in table.tableColumns { table.setIndicatorImage(c.identifier.rawValue == s?.column.rawValue ? NSImage(named: s!.up ? "NSAscendingSortIndicator" : "NSDescendingSortIndicator") : nil, in: c) }
         table.highlightedTableColumn = s.flatMap { table.tableColumn(withIdentifier: .init($0.column.rawValue)) }
     }
-    /// Draws the marks and colours of the rows on screen again.
+    /// Draws the marks and colours of the rows on screen again, and of those the table keeps ready beside them.
     func refreshMarks() {
-        let r = table.rows(in: table.visibleRect), c = [table.column(withIdentifier: .init("name")), table.column(withIdentifier: .init("wave"))].filter { $0 >= 0 }
-        if r.length > 0, r.location + r.length <= shown.count { table.reloadData(forRowIndexes: IndexSet(integersIn: r.location..<r.location + r.length), columnIndexes: IndexSet(c)) }
+        var r = IndexSet(); table.enumerateAvailableRowViews { if $1 >= 0, $1 < shown.count { r.insert($1) } }
+        let c = [table.column(withIdentifier: .init("name")), table.column(withIdentifier: .init("wave"))].filter { $0 >= 0 }
+        if !r.isEmpty { table.reloadData(forRowIndexes: r, columnIndexes: IndexSet(c)) }
     }
     func refreshWave(_ ref: SampleRef) {
         guard let row = library.rows.rowOf[ref], let i = position(of: row) else { return }
@@ -204,7 +221,7 @@ final class LibraryTable: NSTableView, NSMenuItemValidation {
         let r = library.rows.catalog.recordings[Int(shown[row])], id = col.identifier
         if c == .wave {
             let v = t.makeView(withIdentifier: id, owner: nil) as? WaveCell ?? { let v = WaveCell(); v.identifier = id; v.setAccessibilityElement(false); return v }()
-            v.peaks = library.outlines[r.left]
+            v.peaks = library.outlines[r.left]; v.isAway = !library.isConnected
             return v
         }
         let v = t.makeView(withIdentifier: id, owner: nil) as? TextCell ?? TextCell(id, right: Self.columns.first { $0.id == c }!.right, hasMark: c == .name)

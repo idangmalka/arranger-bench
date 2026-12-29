@@ -21,6 +21,15 @@ All of these use the container and compression of a style bank.
 
 **Sounds (proved).** Versions `0700 00/02/03` and `10 00/01/02/03` follow korg-set-builder. Versions `10 05` and `10 06` have a head of 313 bytes, then 198 or 200 bytes per oscillator. An oscillator starts with two references of 15 bytes: identity (8), number (2), source (1: 1 = user), 4 more; then delay, velocity switch, lowest and highest velocity, lowest and highest key. A kit has one oscillator, 128 keys of 20 bytes, one byte, a count (top bit: identities present), then layers of 24 + 8 bytes. Follow the identity, because the number is often stale.
 
+**From a sound to its recordings (proved up to the Pa4X).** The identity in an oscillator is the one of a multisample in `RAM.KMP`, and the identity in a kit's layer is the one of a drum sample there. Both lead to samples, and a sample's identity is the first 8 bytes of its header in the PCM banks. Checked on two public sets. In one from a Pa600, complete with its banks, every user multisample was found, and all 6 that could be measured without an octave change were in tune. In one from a Pa4X, 973 of 1,091 references had their multisample; 47 of the others were all zeros.
+
+- The four bytes after the source are level (0 to 127), reversed, start offset, and one unknown. Older versions leave out the last ones.
+- Counted from the end of the two references: delay 0, velocity switch 1, lowest and highest velocity 2 and 3, lowest and highest key 4 and 5, trigger mode 7. In `10 05` and `10 06`, octave 37, transposition 38 (both signed) and tuning in cents 39 (2, signed). In `10 02` and `10 03` those are 2 lower. The octave is proved by pitch: of four reeds of one accordion sound, two came from 24 semitones off to 0, one landed an octave above and one an octave below. No sound with a transposition could be measured.
+- The first reference plays from the velocity switch up, the second below it. Trigger modes: 0 normal, 2 not legato, 9 random. A delay of 97 or more is not a time: the oscillator sounds when the key is let go.
+- A kit's key: first layer (2), then the number of layers at 2, and from 10 on the top velocity of each. The table of `10 05` and `10 06` begins one byte later than the oscillator ends, and there the last two are at 4 and 12.
+- A kit's layer: bank (0 is built in), reversed, number (2), level, transposition, tuning. The level is relative, and its curve is not known.
+- **Not proved:** a Pa5X writes its sounds in a newer version, and no such file was at hand. The app reads only their names.
+
 **Pads (proved).** A pad is a style with the tag `0C` instead of `06`. The music is in Variation 1, and its place is always the first track, whatever the kind of pattern.
 
 **SongBook (proved, one layout).** Leaf `00000008`: `03`, genre, zero, artist, zero, tempo.
