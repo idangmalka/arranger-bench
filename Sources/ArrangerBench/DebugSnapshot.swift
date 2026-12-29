@@ -135,6 +135,7 @@ enum DebugSnapshot {
         check(await type("40", "38"), "found the program field")
         model.select(PartID(.variation, 1, 2)); await pause()
         check(program(1) == 40 && program(2) == 38, "a typed value stays in its own chord variation")
+        check(field("38") != nil && field("40") == nil, "and the field shows the new one")
         _ = await type("50", "38"); model.undo(); await pause()
         check(program(2) == 38 && field("38") != nil && field("50") == nil, "undo also puts the text field right")
         let steps = model.undoTitle

@@ -71,10 +71,12 @@ public enum KeyboardModel: String, CaseIterable, Codable, Sendable, Identifiable
         return ["Select the style and press RECORD to edit it.", "Go to \(importPage) and select the file.", "Set To E/CV to \(target).",
                 "Touch Execute without holding SHIFT, then write the Style."]
     }
-    public func sampleSteps(stereo: Bool = false) -> [String] {
+    public func sampleSteps(stereo: Bool = false, layered: Bool = false) -> [String] {
         // From the Sound chapter of every Pa manual: each oscillator has a High and a Low multisample.
         let assign = "Choose the multisample by name as the High one of oscillator 1, and set Velocity SW L->H to 001."
-            + (stereo ? " Do the same for the right side (\(stereoSuffixes[1])) on oscillator 2, and pan the two fully left and right." : "")
+            + (layered ? " Give every other velocity layer an oscillator of its own in the same way, and set each oscillator's Velocity Zone to the range listed for that layer." : "")
+            + (stereo && layered ? " Left and right sides need separate oscillators too, panned fully left (\(stereoSuffixes[0])) and right (\(stereoSuffixes[1]))." : "")
+            + (stereo && !layered ? " Do the same for the right side (\(stereoSuffixes[1])) on oscillator 2, and pan the two fully left and right." : "")
         return switch self {
         case .pa5x: ["Copy the exported folder to a USB stick and plug it into the keyboard.", "Open Sample Edit > Menu > Import/Export > Import, and import each KMP file in the export.",
                      "In Sound Edit, start from an initialized Sound. \(assign) Then save the Sound."]

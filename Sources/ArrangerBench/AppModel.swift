@@ -52,8 +52,8 @@ final class AppModel: ObservableObject {
     @Published private var savedRevision = 0
     /// Applies text that is still being typed.
     var pendingEdit: (() -> Bool)?
-    /// Grows with every undo and redo, so that text fields show the restored value.
-    @Published private(set) var undoCount = 0
+    /// Grows whenever text fields have to show the stored value again, whatever was typed.
+    @Published private(set) var fieldReset = 0
     private var savedKeyboard: KeyboardModel
     /// The style as it was opened or last saved, to tell whether opening another would lose work.
     private var keptStyle: Style?
@@ -75,7 +75,13 @@ final class AppModel: ObservableObject {
     }
     func choose(_ k: KeyboardModel) { keyboard = k; UserDefaults.standard.set(k.rawValue, forKey: "keyboard") }
     /// True if there was text to apply, whether or not it made sense.
-    @discardableResult func commitEdits() -> Bool { let e = pendingEdit; pendingEdit = nil; return e?() ?? false }
+    @discardableResult func commitEdits() -> Bool { 
+        let e = pendingEdit; pendingEdit = nil
+        guard e?() == true else { return false }
+        // The field may now belong to something else with the same value, so it must drop what was typed.
+        fieldReset += 1
+        return true
+    }
     private func becameIdle() {
         guard isIdle else { return }
         if !whenIdle.isEmpty { whenIdle.removeFirst()(); return becameIdle() }
@@ -175,7 +181,7 @@ final class AppModel: ObservableObject {
         guard busy == nil else { return }
         let before = revision
         // Text that means nothing changed nothing, so there is only the field to put right.
-        if commitEdits(), revision == before { undoCount += 1; return }
+        if commitEdits(), revision == before { return }
         if let s = undoStack.popLast() { redoStack.append(snapshot(s.name)); restore(s) }
     }
     func redo() { guard busy == nil else { return }; commitEdits(); if let s = redoStack.popLast() { undoStack.append(snapshot(s.name)); restore(s) } }
@@ -183,7 +189,7 @@ final class AppModel: ObservableObject {
         // Show the workspace that changes, so nothing is undone out of sight.
         if s.banks != banks { workspace = .samples } else if s.style != style { workspace = .styles }
         banks = s.banks; bank = s.bank; selection = s.selection; style = s.style; part = s.part; track = s.track; revision = s.revision
-        lastMerge = ("", .distantPast); undoCount += 1
+        lastMerge = ("", .distantPast); fieldReset += 1
         refreshPlayback()
     }
 

@@ -40,7 +40,7 @@ struct EntryField: View {
             .onAppear { text = shown }
             .onDisappear { draft.finish() }
             .onChange(of: shown) { text = shown }
-            .onChange(of: model.undoCount) { text = shown }
+            .onChange(of: model.fieldReset) { text = shown }
             .onChange(of: focused) { if !focused { draft.finish(); text = shown } }
     }
 }

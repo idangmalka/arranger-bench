@@ -260,6 +260,16 @@ public enum Korg {
             let layers = ms.layers(), stereo = ms.zones.contains(where: \.isStereo)
             layered = layered || layers.count > 1
             stereoUsed = stereoUsed || stereo
+            // Names are cut to 16 characters, so two long ones can end up the same. The keyboard lists them by name.
+            // One number serves the whole multisample, so its layers and sides stay together.
+            var tag = "", again = 2
+            func title(_ layer: Int, _ side: Int) -> String {
+                let label = tag + (layers.count > 1 ? " v\(layer + 1)" : "") + (stereo ? model.stereoSuffixes[side] : "")
+                return String(asciiFold(ms.name).prefix(16 - label.count)) + label
+            }
+            func titles() -> [String] { layers.indices.flatMap { l in (0..<(stereo ? 2 : 1)).map { title(l, $0) } } }
+            while !names.isDisjoint(with: titles()) { tag = " \(again)"; again += 1 }
+            names.formUnion(titles())
             for (ln, layer) in layers.enumerated() {
                 let zones = try layer.indices.map { try prepare(ms.zones[$0], &out.notes) }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
                 // KMP plays one sample per key. Where zones overlap, the narrower one is the special case, so it wins.
@@ -282,16 +292,8 @@ public enum Korg {
                     let tail = layerMark + (n > 1 ? "\(layerMark.isEmpty ? "" : "N")\(n)" : ""), room = (stereo ? 6 : 8) - tail.count
                     stem = fileStem(ms.name, max(1, room)) + tail; n += 1
                 } while !stems.insert(stem).inserted
-                // Names are cut to 16 characters, so two long ones can end up the same. The keyboard lists them by name.
-                var tag = "", again = 2
-                func title(_ side: Int) -> String {
-                    let label = tag + (layers.count > 1 ? " v\(ln + 1)" : "") + (stereo ? model.stereoSuffixes[side] : "")
-                    return String(asciiFold(ms.name).prefix(16 - label.count)) + label
-                }
-                while names.contains(title(0)) { tag = " \(again)"; again += 1 }
-                names.insert(title(0))
                 for side in 0..<(stereo ? 2 : 1) {
-                    let suffix = stereo ? model.stereoSuffixes[side] : "", name = title(side), file = stem + suffix
+                    let suffix = stereo ? model.stereoSuffixes[side] : "", name = title(ln, side), file = stem + suffix
                     var regions: [(Int, Int, Int, Int, Bool, String)] = [], written: [Int: String] = [:]
                     func add(_ z: Zone, _ audio: [Float], _ top: Int, _ index: Int) {
                         // A sample that returns on higher keys is stored once and used twice.

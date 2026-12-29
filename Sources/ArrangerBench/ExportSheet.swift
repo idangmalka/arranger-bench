@@ -38,7 +38,7 @@ struct SamplePlan: Sendable {
         switch format {
         case .korg:
             let e = try Korg.export(list, named: name, for: model)
-            p.files = e.files; p.notes += e.notes; p.steps = model.sampleSteps(stereo: list.contains { $0.zones.contains(where: \.isStereo) })
+            p.files = e.files; p.notes += e.notes; p.steps = model.sampleSteps(stereo: list.contains { $0.zones.contains(where: \.isStereo) }, layered: list.contains { $0.layers().count > 1 })
             p.items = e.items.map { "\($0.file)  (\($0.about))" }
         case .soundFont:
             var out: [Multisample] = []

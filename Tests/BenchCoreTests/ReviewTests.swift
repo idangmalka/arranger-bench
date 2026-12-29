@@ -135,6 +135,18 @@ final class SampleReviewTests: XCTestCase {
         XCTAssertEqual(names.count, 6); XCTAssertEqual(Set(names).count, 6, "\(names)")
         XCTAssertTrue(names.contains("Grand Piano So-L") && names.contains("Grand Piano  2-R"), "\(names)")
     }
+    func testClashingNamesCountEveryLayerAndSide() throws {
+        func layers(_ n: Int) -> [Zone] { (0..<n).map { var z = zone("l", 0, 127); z.velLow = $0 * 40 + 1; z.velHigh = $0 == n - 1 ? 127 : $0 * 40 + 40; return z } }
+        var st = zone("a", 0, 127); st.channels.append(st.channels[0])
+        func names(_ m: [Multisample]) throws -> [String] {
+            try Korg.export(m, named: "B", for: .pa700).files.filter { $0.path.hasSuffix("KMP") }.map { String(decoding: $0.data[8..<24], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: " \0")) }
+        }
+        XCTAssertEqual(try names([Multisample(name: "Grand Piano Soft Pedal", zones: layers(2)), Multisample(name: "Grand Piano Soft Release", zones: layers(3))]),
+                       ["Grand Piano S v1", "Grand Piano S v2", "Grand Piano 2 v1", "Grand Piano 2 v2", "Grand Piano 2 v3"])
+        let n = try names([Multisample(name: "Piano-R", zones: [zone("a", 0, 127)]), Multisample(name: "Piano", zones: [st])])
+        XCTAssertEqual(Set(n).count, 3, "\(n)")
+        XCTAssertTrue(KeyboardModel.pa700.sampleSteps(layered: true).last!.contains("Velocity Zone")); XCTAssertFalse(KeyboardModel.pa700.sampleSteps().last!.contains("Velocity Zone"))
+    }
     func testShortLoopsStayInTuneWhenConverted() throws {
         for (rate, n) in [(96000, 101), (96000, 169), (88200, 367), (96000, 200)] {
             var z = Zone(name: "wave", sampleRate: rate, channels: [(0..<5000).map { Float(sin(2 * .pi * Double($0) / Double(n))) * 0.5 }])
