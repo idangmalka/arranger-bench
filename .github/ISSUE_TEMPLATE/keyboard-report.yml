@@ -1,0 +1,19 @@
+name: I tried it on my keyboard
+description: Tell us whether an export worked on a real instrument. Successes help as much as problems.
+labels: [keyboard report]
+body:
+  - type: dropdown
+    id: model
+    attributes: { label: Keyboard, options: [Pa5X, Pa4X, Pa1000, Pa700, Pa3X, Pa900, Pa600, Pa300, KRONOS or Triton, Other] }
+    validations: { required: true }
+  - type: dropdown
+    id: what
+    attributes: { label: What did you export?, options: [Korg multisamples (KMP), SoundFont (SF2), WAV or drum kit samples, Whole style, One chord variation] }
+    validations: { required: true }
+  - type: dropdown
+    id: result
+    attributes: { label: Result, options: [Worked, Partly worked, Did not work] }
+    validations: { required: true }
+  - type: textarea
+    id: details
+    attributes: { label: What happened?, description: "Include the keyboard's message if there was one, and its system version. Please do not attach commercial samples or styles." }

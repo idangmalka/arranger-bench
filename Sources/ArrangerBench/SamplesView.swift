@@ -110,7 +110,7 @@ struct SamplesView: View {
         return ScrollView {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 7) {
                 if picked.count > 1 {
-                    GridRow { Text("Editing \(picked.count) samples together").font(.caption).foregroundStyle(.secondary).gridCellColumns(2) }
+                    GridRow { Text("Editing \(picked.count) samples together. The waveform shows “\(z.name)”.").lineLimit(3).font(.caption).foregroundStyle(.secondary).gridCellColumns(2) }
                 } else {
                     GridRow { Text("Name"); NameField(label: "Sample name", value: z.name) { n in model.editZones(ids, "Rename Sample") { $0.name = n } } }
                 }
@@ -122,13 +122,13 @@ struct SamplesView: View {
                 field("Velocity to", \.velHigh, 1...127)
                 GridRow {
                     Text("Same pitch")
-                    Toggle("on every key", isOn: Binding(get: { z.fixedPitch }, set: { v in model.editZones(ids, "Fixed Pitch") { $0.fixedPitch = v } }))
+                    Toggle("all keys", isOn: Binding(get: { z.fixedPitch }, set: { v in model.editZones(ids, "Fixed Pitch") { $0.fixedPitch = v } }))
                         .help("For drums and effects that should not change pitch across their keys")
                 }
                 GridRow {
                     Text("Peak")
                     HStack(spacing: 6) {
-                        Text(peak > 0 ? String(format: "%.1f dB", 20 * log10(peak)) : "silent").foregroundStyle(peak > 1 ? .red : .primary)
+                        Text(peak > 0 ? String(format: "%.1f dB", 20 * log10(peak)) : "silent").foregroundStyle(peak > 1 ? .red : .primary).fixedSize()
                         Button("−1") { model.editZones(ids, "Lower Level") { $0.gain(db: -1) } }.accessibilityLabel("Lower by 1 dB")
                         Button("+1") { model.editZones(ids, "Raise Level") { $0.gain(db: 1) } }.accessibilityLabel("Raise by 1 dB")
                             .disabled(peak * 1.1221 > 1).help("Unavailable when the result would clip")
