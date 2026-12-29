@@ -102,7 +102,7 @@ struct SamplesView: View {
         return ScrollView {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 7) {
                 if picked.count > 1 {
-                    GridRow { Text("Editing \(picked.count) samples together. The waveform shows “\(z.name)”.").lineLimit(3).font(.caption).foregroundStyle(.secondary).gridCellColumns(2) }
+                    GridRow { Text("Editing \(picked.count) samples together. The waveform shows “\(model.current.distinctNames()[z.id] ?? z.name)”.").lineLimit(3).font(.caption).foregroundStyle(.secondary).gridCellColumns(2) }
                 } else {
                     GridRow { caption("Name"); NameField(label: "Sample name", value: z.name) { n in model.editZones(ids, "Rename Sample") { $0.name = n } } }
                 }

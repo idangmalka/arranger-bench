@@ -17,6 +17,9 @@ You only need to do this once per version.
 ## Opening files
 
 - **Only the first new sample is selected**, so typing changes one sample. **Select New** picks all the new ones at once.
+- **A noise among notes** no longer takes keys from them. It gets a key of its own, and its row is marked. If most files have no clear pitch, the app says that it laid them all out as a drum kit.
+- **A WAV or AIFF that breaks off** opens, with a note of how much is there and how much there should be.
+- **Files with the same name** are told apart by their folder, root key or number.
 - **Drums and loops** in a new multisample are recognized, and a drum kit is offered instead.
 - **One message for each opening** counts every file you gave the app, whatever its kind. Files that were left out on purpose are counted apart from those that could not be opened.
 - **Files that cannot be opened** are named, with the reason. Recordings longer than 5 minutes are asked about first, and a file with more than two channels says that only the first two were opened.
@@ -24,6 +27,7 @@ You only need to do this once per version.
 ## Styles and the app
 
 - **Pa5X styles** from `.STG` files open more completely: drums and other tracks that share one pattern are heard in every chord variation, chords and original keys are shown, and the pads inside a style can be opened.
+- **Built-in sounds have names,** from the sound lists in Korg's manuals for the keyboard you chose. The numbers are still shown when you point at a name. What is not in a list stays a number.
 - **Pads** from `.PAD` files open like styles, and sounds are shown by the names in the set's `.PCG` files.
 - **One line instead of a wall of codes** when a Korg style opens. A checklist beside the editor has the details, and the mixer shows the NTT, key range and Track Type of each track, in full for the selected one. Point at them to read what they mean.
 - **Guitar Mode tracks** no longer open empty. You see their strumming commands by name, and they are exported. The preview strums them roughly, as a guess for the ear. You can switch that off, and only the keyboard plays them as they are meant.

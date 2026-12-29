@@ -201,7 +201,7 @@ struct ContentView: View {
                     switch model.workspace {
                     case .library: LibraryView(library: model.library)
                     case .samples: SamplesView()
-                    case .styles: StylesView(soundName: { model.style.soundName($0) })
+                    case .styles: StylesView()
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)

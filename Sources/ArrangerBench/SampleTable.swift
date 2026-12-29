@@ -12,13 +12,14 @@ struct SampleTable: View {
     private var find: String { model.sampleFilter }
 
     nonisolated static func rows(_ zones: [Zone], find: String, order: [KeyPathComparator<Zone>]) -> [Zone] {
-        let words = find.split(separator: " ")
-        let shown = words.isEmpty ? zones : zones.filter { z in words.allSatisfy { z.name.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil } }
+        // Searched by the names on screen.
+        let words = find.split(separator: " "), names = words.isEmpty ? [:] : Multisample(name: "", zones: zones).distinctNames()
+        let shown = words.isEmpty ? zones : zones.filter { z in words.allSatisfy { (names[z.id] ?? z.name).range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil } }
         return order.isEmpty ? shown : shown.sorted(using: order)
     }
 
     var body: some View {
-        let rows = Self.rows(model.current.zones, find: find, order: order)
+        let names = model.current.distinctNames(), rows = Self.rows(model.current.zones, find: find, order: order), parked = model.current.parked
         VStack(spacing: 0) {
             if finding || !order.isEmpty {
                 HStack(spacing: 8) {
@@ -33,7 +34,7 @@ struct SampleTable: View {
                 }.controlSize(.small).padding(.horizontal, 10).padding(.vertical, 5)
                 Divider()
             }
-            table(rows).overlay { if rows.isEmpty { Text("No sample name contains “\(find)”.").foregroundStyle(.secondary) } }
+            table(rows, names, parked).overlay { if rows.isEmpty { Text("No sample name contains “\(find)”.").foregroundStyle(.secondary) } }
         }
         .onChange(of: finding) { if finding { DispatchQueue.main.async { typing = true } } else { model.sampleFilter = "" } }
         .onChange(of: find) {
@@ -47,10 +48,10 @@ struct SampleTable: View {
     }
     private func close() { finding = false; model.sampleFilter = "" }
 
-    private func table(_ rows: [Zone]) -> some View {
+    private func table(_ rows: [Zone], _ names: [UUID: String], _ parked: Set<UUID>) -> some View {
         Table(of: Zone.self, selection: $model.selection, sortOrder: $order) {
-            TableColumn("Sample", value: \.name, comparator: .localizedStandard) { Text($0.name).lineLimit(1) }.width(min: 100, ideal: 130)
-            TableColumn("Detected") { Detected(zone: $0) }.width(94)
+            TableColumn("Sample", value: \.name, comparator: .localizedStandard) { z in Text(names[z.id] ?? z.name).lineLimit(1).truncationMode(.middle).help(names[z.id] ?? z.name) }.width(min: 100, ideal: 130)
+            TableColumn("Detected") { Detected(zone: $0, isParked: parked.contains($0.id)) }.width(94)
             TableColumn("Root", value: \.root) { Text(noteName($0.root)) }.width(45)
             TableColumn("Tune", value: \.tune) { number("\($0.tune < 0 ? "−" : "")\(abs($0.tune))") }.width(40)
             TableColumn("Keys", value: \.low) { Text($0.low == $0.high ? noteName($0.low) : "\(noteName($0.low)) – \(noteName($0.high))") }.width(90)
@@ -71,9 +72,12 @@ struct SampleTable: View {
     private func number(_ s: String) -> some View { Text(s).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing) }
 
     private struct Detected: View {
-        let zone: Zone
+        let zone: Zone, isParked: Bool
+        private static let about = "No clear pitch was found, so this sample has a key of its own, away from the other notes. If it is a note, set its root key and choose Map > Auto Map by Root Key."
         var body: some View {
-            if let d = zone.detected {
+            if isParked {
+                HStack(spacing: 3) { Text("No pitch"); WarningMark() }.help(Self.about).accessibilityElement(children: .ignore).accessibilityLabel(Self.about)
+            } else if let d = zone.detected {
                 let differs = d.note != zone.root, about = [differs ? "Differs from the root key." : "Matches the root key.", d.isUncertain ? "Hard to read, so check it by ear." : ""].filter { !$0.isEmpty }.joined(separator: " ")
                 HStack(spacing: 3) {
                     Text("\(noteName(d.note)) \(d.cents >= 0 ? "+" : "−")\(abs(d.cents))¢\(d.isUncertain ? " ?" : "")").monospacedDigit()

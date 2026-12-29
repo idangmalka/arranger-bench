@@ -88,8 +88,9 @@ struct LibraryProposal: Identifiable {
                     if !drums { z.detected = c.root?.detected }
                     return z
                 })
-                if drums { m.mapDrums() } else { m.autoMap() }
+                let left = drums ? m.mapDrums() : m.mapPitched()
                 made.append(m)
+                if !left.isEmpty { var more = Multisample(name: name, zones: left); more.mapDrums(); made.append(more) }
             }
             // Handed over as one, so that it is one step to undo.
             if made.count > 1 { made = [Multisample(name: name, zones: made.flatMap(\.zones))] }

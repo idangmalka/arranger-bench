@@ -276,6 +276,7 @@ public enum Korg {
             func titles() -> [String] { layers.indices.flatMap { l in (0..<(stereo ? 2 : 1)).map { title(l, $0) } } }
             while !names.isDisjoint(with: titles()) { tag = " \(again)"; again += 1 }
             names.formUnion(titles())
+            let sampleNames = ms.shortNames(16)
             for (ln, layer) in layers.enumerated() {
                 let zones = try layer.indices.map { try prepare(ms.zones[$0], &out.notes) }.sorted { ($0.high, $0.low) < ($1.high, $1.low) }
                 let owner = try owners(zones, in: ms.name, &out.notes)
@@ -295,7 +296,7 @@ public enum Korg {
                         // A sample that returns on higher keys is stored once and used twice.
                         let f = written[index] ?? String(format: "MS%03d%03d.KSF", number % 1000, written.count)
                         if written[index] == nil {
-                            out.files.append(("\(folder)/\(file)/\(f)", ksf(name: z.name, samples: audio, sampleRate: z.sampleRate, loop: z.validLoop, number: written.count)))
+                            out.files.append(("\(folder)/\(file)/\(f)", ksf(name: sampleNames[z.id] ?? z.name, samples: audio, sampleRate: z.sampleRate, loop: z.validLoop, number: written.count)))
                             out.audioBytes += audio.count * 2; count += 1
                             written[index] = f
                         }

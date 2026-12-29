@@ -106,7 +106,7 @@ public extension TrackData {
     var keyRange: String? { lowKey.flatMap { l in highKey.map { l > 21 || $0 < 108 ? "\(noteName(l)) to \(noteName($0))" : nil } } ?? nil }
     var trackType: String? { isGuitar ? "Guitar" : isDrumPattern ? "Drum" : nil }
     /// Banks 120 and 121 with 64 or more after them hold the sounds a user loaded: USER01.PCG, USER02.PCG, USERDK.PCG.
-    var usesUserSound: Bool { [120, 121].contains(bankMSB ?? 0) && (64...127).contains(bankLSB ?? 0) }
+    var usesUserSound: Bool { KorgSetIndex.Address(msb: bankMSB ?? 0, lsb: bankLSB ?? 0, program: 0).isUser }
 }
 
 /// First in, first out, without shifting the whole list on every pop.
@@ -725,6 +725,8 @@ public extension Style {
                 guard !d.notes.isEmpty else { continue }
                 var line = "  " + t.title.padding(toLength: 7, withPad: " ", startingAt: 0)
                 line += d.program.map { "sound \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\($0)" } ?? "no sound chosen"
+                let sound = soundLabel(t, d, on: model)
+                if sound.origin != .none { line += " (\(sound.title))" }
                 if let v = d.volume { line += ", volume \(v)" }
                 if let k = d.source { line += ", Key/Chord \(k.name)" }
                 if let k = d.trackType { line += ", Track Type \(k)" }

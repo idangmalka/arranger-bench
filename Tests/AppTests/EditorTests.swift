@@ -284,12 +284,16 @@ private final class KeyWindow: NSWindow {
         }
     }
     func testMixerNamesKorgSounds() {
-        var d = TrackData(); d.bankMSB = 121; d.bankLSB = 64; d.program = 5
-        XCTAssertEqual(MixerView.title(.acc1, d) { $0 == .init(msb: 121, lsb: 64, program: 5) ? "Warm Oud" : nil }, "Warm Oud")
-        XCTAssertEqual(MixerView.title(.acc1, d) { _ in nil }, "User sound")
-        d.bankLSB = 3; d.bankMSB = 100; XCTAssertEqual(MixerView.title(.acc1, d) { _ in nil }, "Korg 100.3.5")
-        d.bankMSB = 120; d.bankLSB = 0; d.program = 40; XCTAssertEqual(MixerView.title(.drum, d) { _ in nil }, "Brush kit")
-        d.program = nil; XCTAssertEqual(MixerView.title(.drum, d) { _ in nil }, "Not set")
+        var d = TrackData(), s = Style(name: "x"); d.bankMSB = 121; d.bankLSB = 64; d.program = 5
+        func title(_ t: StyleTrack, _ m: KeyboardModel = .pa5x) -> String { s.soundLabel(t, d, on: m).title }
+        XCTAssertEqual(title(.acc1), "User sound")
+        s.soundNames = ["121.64.5": "Warm Oud", "121.24.33": "My Bass"]; XCTAssertEqual(title(.acc1), "Warm Oud")
+        d.bankLSB = 24; d.program = 33; XCTAssertEqual(title(.bass), "My Bass", "the set's own name wins")
+        s.soundNames = nil; XCTAssertEqual(title(.bass), "Dark E.Bass 2")
+        XCTAssertTrue(s.soundLabel(.bass, d, on: .pa5x).about.hasPrefix("Bank 121.24, program 33."), "the number stays within reach")
+        d.bankLSB = 3; d.bankMSB = 98; XCTAssertEqual(title(.acc1), "Korg 98.3.33")
+        d.bankMSB = 120; d.bankLSB = 0; d.program = 40; XCTAssertEqual(title(.drum), "Brush kit")
+        d.program = nil; XCTAssertEqual(title(.drum), "Not set")
     }
 
 

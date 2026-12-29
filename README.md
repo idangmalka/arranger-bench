@@ -28,7 +28,9 @@ Open a whole `.KST` or `.SET` folder, or only its `PCM` folder, and every record
 
 - **Open** WAV, AIFF, FLAC, MP3 and other audio, whole folders, Korg KMP, KSF and KSC, the `.PCM` sample banks inside a `.KST` or `.SET` folder, and SF2.
   Only the first new sample is selected, and **Select New** picks them all. A recording longer than 5 minutes is asked about first.
-- **Find the pitch** of recordings as you open them, with a mark on the ones worth checking by ear.
+- **Find the pitch** of recordings as you open them, with a mark on the ones worth checking by ear. A noise among notes gets a key of its own, far from the notes, and a mark. If most files have no clear pitch, all are laid out as a drum kit, one key each, and the app says so.
+- **Incomplete files:** if a WAV or AIFF breaks off, the app opens what is there and says how much is missing. Files that were written without a known length, as some recorders do, are not reported, because the app cannot tell.
+- **Equal names** are told apart by folder, root key or number.
 - **Map** by root key, as a drum kit, or as velocity layers by loudness.
 - **Edit** level, attack, fades, trims and loops. You can zoom to the loop points and see the join.
 - **Play** with the mouse or a MIDI keyboard.
@@ -57,7 +59,7 @@ Leave **Compression** unticked when the keyboard offers it. It cannot be undone,
 - **A warning while you edit**, not only at export, if a Korg style can no longer be saved in its own format.
 - **Record** from a MIDI keyboard over the loop, with metronome and quantize.
 - **Preview** on other chords. This is a rough guide, not the keyboard's own chord handling.
-- **Sound names** come from the set's own `.PCG` files when you open the whole folder.
+- **Sound names** come from the set's own `.PCG` files when you open the whole folder. Built-in sounds are named after the lists in Korg's manuals for the keyboard you chose, from the Pa300 to the Pa5X. Point at a name to see its bank and program numbers. A sound that is not in the list stays a number. That includes sounds in bank 0 of a `.STG` or MIDI file, which does not say for certain what is meant, and Korg's Local sounds, whose names are not published. The app then shows what the lists say, if anything.
 - **Checklist:** what is silent or only roughly played here, what to set on the keyboard, and what differs from the original. Click a place to go there. The mixer shows the NTT, key range and Track Type of each track.
 - **Guitar Mode** tracks of a Korg style show their strumming commands by name, such as Full Down or String 5. **Strum** plays them as plain chords, on the chord they were recorded in or the one you choose. It is a guess for the ear only, marked *approximate*, and it can be switched off. It is never saved or exported.
 - **Set's sounds:** open a style from a whole `.SET` folder, and the user sounds of that set are played with its own recordings while the style runs. The app says how many tracks that is, and also when it cannot read the set's sounds. It follows keys, velocities and tuning, but not filters, envelopes, effects or pan, so it is a rough picture too. A sound that also uses the keyboard's built-in samples, or a bank that is missing, stays with the Mac's sounds. A drum kit is taken key by key. This is only for listening, and a saved project does not keep it. If a sound is louder in the set than a file can hold, the whole sound is played a little softer, so that nothing is cut off.

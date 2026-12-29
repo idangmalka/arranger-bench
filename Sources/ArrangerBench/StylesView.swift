@@ -3,8 +3,6 @@ import SwiftUI
 
 struct StylesView: View {
     @EnvironmentObject var model: AppModel
-    /// Names the sounds of an opened Korg set. Without it the mixer shows their numbers.
-    var soundName: (KorgSetIndex.Address) -> String? = { _ in nil }
     @AppStorage("showChecklist") private var showsChecklist = false
 
     var body: some View {
@@ -16,7 +14,7 @@ struct StylesView: View {
                 // Also over an empty place, because taking a chord variation away can be what a file can't hold.
                 SaveWarning()
                 if model.cv != nil {
-                    MixerView(soundName: soundName)
+                    MixerView()
                     Divider()
                     TrackNotes()
                 } else {
@@ -212,8 +210,6 @@ private struct PartList: View {
 
 struct MixerView: View {
     @EnvironmentObject var model: AppModel
-    /// The name of a Korg sound, when a set with that sound is open.
-    var soundName: (KorgSetIndex.Address) -> String? = { _ in nil }
     @AppStorage("showMixer") private var open = true
     private let chords = ["Maj", "m", "7", "m7", "Maj7", "dim", "sus4"]
 
@@ -312,18 +308,9 @@ struct MixerView: View {
     }
 
     private static let kits = [(0, "Standard"), (8, "Room"), (16, "Power"), (24, "Electronic"), (25, "Analog"), (32, "Jazz"), (40, "Brush"), (48, "Orchestra")]
-    static func title(_ t: StyleTrack, _ d: TrackData, _ soundName: (KorgSetIndex.Address) -> String?) -> String {
-        guard let p = d.program else { return "Not set" }
-        if let m = d.bankMSB, let l = d.bankLSB, let name = soundName(.init(msb: m, lsb: l, program: p)) { return name }
-        let gm = d.bankMSB == nil || d.bankMSB == (t.isDrums ? 120 : 121)
-        // From 64 up, the second bank number points to sounds a user loaded, whose names are not in the file.
-        if gm, (d.bankLSB ?? 0) >= 64 { return "User sound" }
-        if !gm { return "Korg \(d.bankMSB ?? 0).\(d.bankLSB ?? 0).\(p)" }
-        return t.isDrums ? (kits.first { $0.0 == p }?.1).map { "\($0) kit" } ?? "Drum kit \(p)" : GM.programs[min(127, max(0, p))]
-    }
     private func soundMenu(_ t: StyleTrack, _ d: TrackData) -> some View {
-        let title = Self.title(t, d, soundName)
-        return Menu(title) {
+        let sound = model.style.soundLabel(t, d, on: model.keyboard)
+        return Menu(sound.title) {
             if t.isDrums {
                 ForEach(Self.kits, id: \.0) { k in Button(k.1) { set(t, 120, k.0) } }
             } else {
@@ -341,9 +328,9 @@ struct MixerView: View {
                 }
             }
         }
-        .help((d.program.map { "Bank \(d.bankMSB ?? 0).\(d.bankLSB ?? 0), program \($0). " } ?? "") + "The menu lists General MIDI sounds. For a Korg sound, choose Bank and Program Numbers.")
+        .help([sound.title, sound.about, sound.hint, "The menu lists General MIDI sounds. For a Korg sound, choose Bank and Program Numbers."].compactMap { $0 }.joined(separator: "\n"))
         .popover(isPresented: Binding(get: { model.numbersFor == t }, set: { if !$0, model.numbersFor == t { model.numbersFor = nil } }), arrowEdge: .bottom) { SoundNumbers(track: t).environmentObject(model) }
-        .accessibilityLabel("\(t.title) sound").accessibilityValue(title)
+        .accessibilityLabel("\(t.title) sound").accessibilityValue(sound.title).accessibilityHint(sound.hint ?? "")
     }
     private func set(_ t: StyleTrack, _ msb: Int, _ p: Int) {
         model.editPart("Choose Sound") { $0.tracks[t.rawValue].bankMSB = msb; $0.tracks[t.rawValue].bankLSB = 0; $0.tracks[t.rawValue].program = p }
@@ -384,18 +371,21 @@ private struct NumberEntry: View {
     }
 }
 
-/// The numbers Korg's sound lists give, for a sound that has no name here.
+/// The numbers Korg's sound lists give, and what is known about them.
 struct SoundNumbers: View {
     @EnvironmentObject var model: AppModel
     let track: StyleTrack
     var body: some View {
-        let d = model.cv?.tracks[track.rawValue] ?? TrackData()
+        let d = model.cv?.tracks[track.rawValue] ?? TrackData(), sound = model.style.soundLabel(track, d, on: model.keyboard)
         Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
             Text("\(track.title) sound").font(.headline).gridCellColumns(2)
             GridRow { Text("Bank (CC 0)"); NumberEntry(label: "Bank", value: d.bankMSB, track: track, key: \.bankMSB).frame(width: 56) }
             GridRow { Text("Bank LSB (CC 32)"); NumberEntry(label: "Bank LSB", value: d.bankLSB, track: track, key: \.bankLSB).frame(width: 56) }
             GridRow { Text("Program"); NumberEntry(label: "Program", value: d.program, track: track, key: \.program).frame(width: 56) }
-            Text("From the sound list in your keyboard's manual.").font(.caption).foregroundStyle(.secondary).gridCellColumns(2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(sound.title).fontWeight(.medium)
+                Text(sound.hint ?? (sound.origin == .list ? "The name comes from Korg's sound list for the \(KorgSounds.listed(for: model.keyboard).rawValue)." : "The numbers are in the sound list of your keyboard's manual.")).font(.caption).foregroundStyle(.secondary)
+            }.frame(width: 260, alignment: .leading).fixedSize(horizontal: false, vertical: true).gridCellColumns(2)
         }.padding(14)
     }
 }

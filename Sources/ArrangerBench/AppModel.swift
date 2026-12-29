@@ -827,10 +827,14 @@ final class AppModel: ObservableObject {
             if !r.sets.isEmpty { bank = banks.count - r.sets.count } else if !overflow.isEmpty, overflow.count == r.zones.count { bank += 1 }
             selectFirst(of: r.zones + r.sets.flatMap(\.zones))
             if !overflow.isEmpty { aside.append("\(before.isEmpty ? "" : "Your key map was left as it is. ")\(overflow.count) sample\(overflow.count == 1 ? "" : "s") found no free keys and went into “Added Samples”.") }
-            let mystery = r.zones.filter { $0.detected == nil && !$0.rootFromFile }
-            if !mystery.isEmpty, mystery.count < r.zones.count { lines.append("No clear pitch in \(Self.names(mystery)). Set the root by hand, or use Drum map.") }
-            let doubtful = r.zones.filter { $0.detected?.isUncertain == true && !$0.rootFromFile }
-            if !doubtful.isEmpty { lines.append("Check the root by ear for \(Self.names(doubtful)). The pitch was hard to read.") }
+            let mystery = r.zones.filter { !$0.hasPitch }
+            // The samples that began a multisample here, and became a kit because most of them have no pitch.
+            let fresh = before.isEmpty ? r.zones : overflow, kit = Multisample.isMostlyUnpitched(fresh) ? Set(fresh.map(\.id)) : []
+            if !kit.isEmpty, fresh.contains(where: \.hasPitch) { lines.append(Self.kitLine(fresh)) }
+            let loose = mystery.filter { !kit.contains($0.id) }
+            if !loose.isEmpty, mystery.count < r.zones.count { lines.append(Self.unpitchedLine(loose, in: current)) }
+            let doubtful = r.zones.filter { $0.detected?.isUncertain == true && !$0.rootFromFile && !kit.contains($0.id) }
+            if !doubtful.isEmpty { lines.append("Check the root by ear for \(Self.names(doubtful, in: current)). The pitch was hard to read.") }
             let none = r.zones.isEmpty && r.sets.isEmpty
             if !none { endWelcome() }
             guard var news = reports.first(where: { $0.id == id }) else { return }
@@ -854,8 +858,22 @@ final class AppModel: ObservableObject {
             b.insert(m, at: at + i); i += 1
         }
     }
-    private static func names(_ z: [Zone]) -> String {
-        z.prefix(8).map { "“\($0.name)”" }.joined(separator: ", ") + (z.count > 8 ? " and \(z.count - 8) more" : "")
+    /// For a mixed batch in which most samples have no pitch.
+    static func kitLine(_ zones: [Zone]) -> String {
+        // A kick or a tom can seem to have a pitch, so only the sure ones are named.
+        let pitched = zones.filter { $0.rootFromFile || $0.detected?.isUncertain == false }, one = pitched.count == 1
+        let what = "Most of these \(zones.count) samples have no clear pitch, so all were laid out as a drum kit: one key each from C2, each at its own pitch."
+        return pitched.isEmpty ? what : what + " \(names(pitched)) \(one ? "has" : "have") a pitch. To play \(one ? "it" : "them") as notes, open \(one ? "it" : "them") in a multisample of \(one ? "its" : "their") own."
+    }
+    static func unpitchedLine(_ zones: [Zone], in made: Multisample) -> String {
+        let ids = Set(zones.map(\.id)).intersection(made.parked), aside = made.zones.filter { ids.contains($0.id) }, one = zones.count == 1
+        let place = aside.count < zones.count ? "" : aside.count == 1 ? " It was put on \(noteName(aside[0].low)), away from the other notes." : " They were put on keys of their own, away from the other notes: \(aside.prefix(8).map { noteName($0.low) }.joined(separator: ", "))\(aside.count > 8 ? " and \(aside.count - 8) more" : "")."
+        return "No clear pitch in \(names(zones, in: made)).\(place) If \(one ? "it" : "one of them") is a note, set its root key by hand and choose Map > Auto Map by Root Key."
+    }
+    /// Named as the list of samples shows them, if they are in the multisample on screen.
+    private static func names(_ z: [Zone], in made: Multisample? = nil) -> String {
+        let shown = Multisample(name: "", zones: z).distinctNames().merging(made?.distinctNames() ?? [:]) { $1 }
+        return z.prefix(8).map { "“\(shown[$0.id] ?? $0.name)”" }.joined(separator: ", ") + (z.count > 8 ? " and \(z.count - 8) more" : "")
     }
 
     /// Audio open at once, in bytes. What is already open counts.
@@ -896,7 +914,12 @@ final class AppModel: ObservableObject {
             }
         }
         var zones: [Zone] = []
-        for (u, r) in zip(fits, results) { switch r { case .success(let z): zones.append(z); case .failure(let e): failed += 1; warnings.append(e.naming(u)) } }
+        for ((u, name), r) in zip(zip(fits, AudioFiles.names(for: fits)), results) { switch r { case .success(var z): if u.pathExtension.lowercased() != "ksf" { z.name = name }; zones.append(z); case .failure(let e): failed += 1; warnings.append(e.naming(u)) } }
+        for ((u, name), r) in zip(zip(fits, AudioFiles.names(for: fits)), results) {
+            guard case .success = r, let s = AudioFiles.shortfall(u) else { continue }
+            func seconds(_ x: Double) -> String { x.formatted(.number.precision(.fractionLength(x < 10 ? 2 : 1)).locale(Locale(identifier: "en_US"))) }
+            warnings.append("“\(name)” is incomplete. It holds \(seconds(s.held)) of the \(seconds(s.promised)) seconds it should have. Only that part was opened. Copy the file again from where it came from.")
+        }
         for (u, r) in zip(fits, results) {
             guard let n = facts[u]?.channels, n > 2, case .success = r else { continue }
             warnings.append("“\(u.lastPathComponent)” has \(n) channels. Only the first two were opened, as left and right. To use others, save them as mono or stereo files first.")
@@ -1271,8 +1294,8 @@ final class AppModel: ObservableObject {
         }
         editBanks("Add from Library") { $0 = b }
         bank = at; selectFirst(of: zones); workspace = .samples
-        let mystery = maps != nil || request.place == .newDrumKit ? [] : zones.filter { $0.detected == nil && !$0.rootFromFile }
-        if !mystery.isEmpty, mystery.count < zones.count { lines.append("No clear pitch in \(Self.names(mystery)). Set the root by hand, or use Drum Map.") }
+        let mystery = maps != nil || request.place == .newDrumKit ? [] : zones.filter { !$0.hasPitch }
+        if !mystery.isEmpty, mystery.count < zones.count { lines.append(Multisample.isMostlyUnpitched(zones) && (request.place != .currentMultisample || current.zones.count == zones.count) ? Self.kitLine(zones) : Self.unpitchedLine(mystery, in: current)) }
         if !lines.isEmpty { announce("Added \(many(zones.count, "recording"))", lines, warning: true) }
     }
 

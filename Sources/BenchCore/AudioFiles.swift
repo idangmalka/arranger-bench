@@ -62,7 +62,11 @@ public enum AudioFiles {
         let total = file.length
         var done: AVAudioFramePosition = 0
         while done < total {
-            do { try file.read(into: buf) } catch { throw FormatError("\(url.lastPathComponent) is not audio that macOS can read.") }
+            do { try file.read(into: buf) } catch {
+                // An AIFF that breaks off gives what it holds, and then an error instead of an end.
+                if done > 0, shortfall(url) != nil { break }
+                throw FormatError("\(url.lastPathComponent) is not audio that macOS can read.")
+            }
             done += AVAudioFramePosition(buf.frameLength)
             guard buf.frameLength > 0 else { break }
             guard let p = buf.floatChannelData else { throw FormatError("\(url.lastPathComponent) could not be decoded.") }
@@ -84,6 +88,10 @@ public enum AudioFiles {
     /// The parts of a RIFF or AIFF file, from their headers only: the audio between them can be large, and is on a stick that
     /// may be pulled out. Reading stops where the file no longer makes sense.
     private static func parts(_ f: RangedFile, _ outer: String, _ kinds: [String], big: Bool) throws -> [(tag: String, at: Int, count: Int)]? {
+        try promised(f, outer, kinds, big: big)?.map { ($0.tag, $0.at, min($0.count, f.stamp.size - $0.at)) }
+    }
+    /// The same with the lengths the headers claim, which can lie beyond the end of the file.
+    private static func promised(_ f: RangedFile, _ outer: String, _ kinds: [String], big: Bool) throws -> [(tag: String, at: Int, count: Int)]? {
         guard f.stamp.size >= 12 else { return nil }
         var head = ByteReader(try f.read(at: 0, count: 12))
         guard try head.tag() == outer else { return nil }
@@ -93,8 +101,64 @@ public enum AudioFiles {
         while p + 8 <= f.stamp.size, out.count < 10_000 {
             var r = ByteReader(try f.read(at: p, count: 8))
             let tag = try r.tag(), count = big ? try r.be32() : try r.le32()
-            out.append((tag, p + 8, min(count, f.stamp.size - p - 8)))
+            out.append((tag, p + 8, count))
             p += 8 + count + count % 2
+        }
+        return out
+    }
+
+    /// How much of a recording is there, and how much its header promises, in seconds. Nil if nothing is missing, or if it can't be known.
+    public struct Shortfall: Equatable, Sendable { public var held: Double, promised: Double }
+    public static func shortfall(_ url: URL) -> Shortfall? { (try? RangedFile(url)).flatMap { try? shortfall($0) } }
+
+    /// A program that writes while it records may not know the length yet. It leaves 0 or the largest number it can write, less a little.
+    private static func isPlaceholder(_ n: Int) -> Bool { n == 0 || n >= 0xFFFF_0000 || (0x7FFF_0000...0x8000_0000).contains(n) }
+    private static func shortfall(_ f: RangedFile) throws -> Shortfall? {
+        /// Some writers count a header into the length, so a few bytes too many mean nothing.
+        func compare(_ held: Int, _ claimed: Int, _ perSecond: Double) -> Shortfall? {
+            claimed - held > 64 && perSecond > 0 ? Shortfall(held: Double(max(0, held)) / perSecond, promised: Double(claimed) / perSecond) : nil
+        }
+        let large = try promised(f, "RF64", ["WAVE"], big: false)
+        if let all = try large ?? promised(f, "RIFF", ["WAVE"], big: false) {
+            guard let form = all.first(where: { $0.tag == "fmt " }), let data = all.first(where: { $0.tag == "data" }) else { return nil }
+            var r = ByteReader(try f.read(at: form.at, count: 16)), claimed = data.count
+            try r.skip(4)
+            let rate = try r.le32(), stated = try r.le32(), block = try r.le16(), perSecond = stated > 0 ? stated : rate * block
+            if large != nil, claimed == 0xFFFF_FFFF, let real = all.first(where: { $0.tag == "ds64" }) {
+                var d = ByteReader(try f.read(at: real.at, count: 16))
+                try d.skip(8)
+                let low = try d.le32(), high = try d.le32()
+                guard high < 1 << 16 else { return nil }
+                claimed = high << 32 | low
+                if claimed == 0 { return nil }
+            } else if isPlaceholder(claimed) { return nil }
+            return compare(f.stamp.size - data.at, claimed, Double(perSecond))
+        }
+        guard let all = try promised(f, "FORM", ["AIFF", "AIFC"], big: true), let form = all.first(where: { $0.tag == "COMM" }), let sound = all.first(where: { $0.tag == "SSND" }), !isPlaceholder(sound.count) else { return nil }
+        var r = ByteReader(try f.read(at: form.at, count: min(form.count, 22)))
+        guard form.count >= 18 else { return nil }
+        let sides = try r.be16(), frames = try r.be32(), bits = try r.be16(), power = try r.be16() & 0x7FFF, top = try r.be32()
+        try r.skip(4)
+        // The sample rate is an 80-bit number. Its first 32 bits are plenty.
+        let rate = Double(top) * pow(2, Double(power - 16383 - 31)), packing = form.count >= 22 ? try r.tag() : "NONE"
+        guard rate >= 1, rate < 1e7, sides > 0, !isPlaceholder(frames) else { return nil }
+        // The chunk begins with eight bytes of its own.
+        let held = min(sound.count, f.stamp.size - sound.at) - 8, isPlain = ["NONE", "sowt", "twos", "fl32", "FL32", "fl64", "FL64", "in24", "in32"].contains(packing)
+        // Packed audio has no fixed size per frame, so the share that is there has to do. IMA 4:1 counts packets of 64 frames.
+        if !isPlain { return compare(held, sound.count - 8, Double(sound.count - 8) / (Double(frames * (packing == "ima4" ? 64 : 1)) / rate)) }
+        let frame = sides * ((bits + 7) / 8)
+        return compare(held, max(sound.count - 8, frames * frame), rate * Double(frame))
+    }
+
+    /// Names for recordings that are opened together. Where several files have the same one, the folder or the ending tells them apart.
+    public static func names(for files: [URL]) -> [String] {
+        var out = files.map { $0.deletingPathExtension().lastPathComponent }
+        for (_, same) in Dictionary(grouping: files.indices, by: { out[$0].lowercased() }) where same.count > 1 {
+            let folder = same.map { files[$0].deletingLastPathComponent().lastPathComponent }, ending = same.map { files[$0].pathExtension.lowercased() }
+            for marks in [folder, ending, zip(folder, ending).map { "\($0), \($1)" }, same.indices.map { "\($0 + 1)" }] where Set(marks.map { $0.lowercased() }).count == same.count {
+                for (i, m) in zip(same, marks) { out[i] += " (\(m))" }
+                break
+            }
         }
         return out
     }
