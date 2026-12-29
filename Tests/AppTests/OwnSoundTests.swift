@@ -107,6 +107,62 @@ import XCTest
         m.replaceForTest(style: .template(), sounds: [], banks: [Multisample(name: "Old", zones: [smallZone("a")])])
         m.useSound(m.soundChoices[0].id, on: .bass); XCTAssertEqual(own(m, .bass)?.id, m.current.soundID); XCTAssertNotNil(m.current.soundID)
     }
+    private func kept(_ m: AppModel) async { m.writeShelf(); await settled { m.own.pending.isEmpty && !m.own.writing } }
+    func testAnOlderProjectNeverOverwritesWhatAnotherMade() async throws {
+        let m = await app(); sampled(m); await kept(m); let old = m.current, id = old.soundID!
+        m.editSamples("t") { $0.name = "Newer" }; await kept(m)
+        m.replaceForTest(style: .template(), sounds: [], banks: [old]); m.editSamples("t") { $0.name = "Older, changed" }
+        XCTAssertNotEqual(m.current.soundID, id); await kept(m); XCTAssertEqual(try m.shelf!.read(id).sound.name, "Newer")
+        // Also while the newer one still waits to be written.
+        let n = m.current; m.editSamples("t") { $0.name = "Waiting" }; m.replaceForTest(style: .template(), sounds: [], banks: [n]); m.editSamples("t") { $0.name = "Third" }; m.finish()
+        XCTAssertEqual(try m.shelf!.read(n.soundID!).sound.name, "Waiting"); XCTAssertEqual(m.shelf!.list().entries.count, 3)
+    }
+    func testADamagedProjectLeavesTheWholeSoundAlone() async throws {
+        let m = await app(); m.editSamples("t") { $0.name = "Lute"; $0.zones = [smallZone("a"), smallZone("b", level: 0.2)] }; await kept(m); let id = m.current.soundID!
+        let u = dir.appendingPathComponent("p.abench"); try Project(banks: m.banks, style: .template(), model: .pa5x).save(to: u)
+        let audio = try FileManager.default.contentsOfDirectory(at: u.appendingPathComponent("Audio"), includingPropertiesForKeys: nil); try FileManager.default.removeItem(at: audio[0])
+        m.ask = { _ in 2 }; m.open([u]); await idle(m); XCTAssertEqual(m.current.zones.count, 1); m.editSamples("t") { $0.name = "Half" }; m.finish()
+        XCTAssertEqual(try m.shelf!.read(id).sound.zones.count, 2); XCTAssertEqual(m.shelf!.list().entries.count, 2)
+    }
+    func testAnotherCopysVersionStaysWhenThisOneQuits() async throws {
+        let a = await app(); sampled(a); await kept(a); let id = a.current.soundID!
+        let b = await app(); b.openSound(id); await idle(b); b.editSamples("t") { $0.name = "B" }; b.finish()
+        a.editSamples("t") { $0.name = "A" }; a.writeShelf(); a.editSamples("t") { $0.name = "A2" }; a.finish()
+        XCTAssertEqual(try a.shelf!.read(id).sound.name, "B")
+        let c = await app(); c.openSound(id); await idle(c); let d = await app(); d.openSound(id); await idle(d); d.editSamples("t") { $0.name = "D" }; await kept(d)
+        c.editSamples("t") { $0.name = "C" }; c.writeShelf(); c.editSamples("t") { $0.name = "C2" }; await settled { !c.own.writing && c.own.pending.isEmpty }; await kept(c)
+        XCTAssertEqual(try c.shelf!.read(id).sound.name, "D")
+    }
+    func testTakingTheNewerVersionIsAnEdit() async throws {
+        let m = await app(); sampled(m); await kept(m); let old = m.current, id = old.soundID!
+        m.editSamples("t") { $0.zones[0].tune = 9 }; await kept(m)
+        var s = Style.template(); for p in s.parts.keys { s.parts[p]!.tracks[StyleTrack.bass.rawValue].own = old.own }
+        m.replaceForTest(style: s, sounds: [old]); XCTAssertFalse(m.isDirty)
+        m.useSound(id, on: .bass); await idle(m); XCTAssertTrue(m.isDirty); XCTAssertEqual(m.sound(id)?.zones[0].tune, 9); m.undo(); XCTAssertEqual(m.sound(id)?.zones[0].tune, 0)
+    }
+    func testAFailedWriteIsTriedAgain() async throws {
+        let m = await app(); let good = m.shelf!; try Data().write(to: dir.appendingPathComponent("blocked")); m.shelf = SoundShelf(folder: dir.appendingPathComponent("blocked/My Sounds"))
+        sampled(m); m.writeShelf(); await settled { !m.own.writing }; XCTAssertEqual(m.notice?.title, "“Lute” is not in My Sounds yet"); XCTAssertFalse(m.isKept)
+        m.shelf = good; m.editSamples("t") { $0.name = "Oud" }; await kept(m); XCTAssertEqual(good.list().entries.map(\.name), ["Oud"])
+    }
+    func testUndoTakesBackASoundThatCameWithAProject() async throws {
+        let m = await app(); sampled(m); await kept(m); let b = m.banks; m.replaceForTest(style: .template(), sounds: [], banks: b)
+        m.editSamples("t") { $0.name = "X" }; m.editSamples("t") { $0.name = "Y" }; XCTAssertEqual(m.current.soundID, b[0].soundID); await kept(m)
+        m.undo(); m.undo(); await kept(m); XCTAssertEqual(m.shelf!.list().entries.map(\.name), ["Lute"])
+    }
+    func testAKitOnAGuitarTrackSaysSo() async {
+        let m = await app(); m.editSamples("t") { $0.name = "Kit"; $0.zones = [smallZone("Kick"), smallZone("Snare")]; $0.mapDrums() }
+        m.editStyle("t") { s in for p in s.parts.keys { s.parts[p]!.tracks[StyleTrack.acc1.rawValue].isGuitar = true } }
+        m.useCurrentSound(on: .acc1); XCTAssertNil(own(m, .acc1)); XCTAssertEqual(m.notice?.title, "Acc 1 keeps its guitar here")
+    }
+    func testASoundThatDoesNotFitSaysSoOnce() async {
+        let m = await app(); m.editSamples("t") { $0.name = "Big"; $0.zones = (0..<100).map { i in (0..<3).map { v in var z = smallZone("p", frames: 200); z.low = 20 + i; z.high = 20 + i; z.root = 20 + i; z.velLow = v * 42 + 1; z.velHigh = v * 42 + 42; return z } }.flatMap { $0 } }
+        m.useCurrentSound(on: .acc1); await settled { !m.ownTracks.isEmpty }
+        XCTAssertEqual(m.notice?.title, "“Big” is too big to play on every key in Styles"); let x = m.ownTracks[StyleTrack.acc1.rawValue]!; XCTAssertFalse(x.missing.contains(60)); XCTAssertTrue(x.missing.contains(119))
+        // A note on a key that was left out brings it in.
+        m.editPart("t") { $0.tracks[StyleTrack.acc1.rawValue].notes = [StyleNote(tick: 0, length: 100, key: 119, velocity: 90)] }
+        await settled { m.ownTracks[StyleTrack.acc1.rawValue]?.missing.contains(119) == false }
+    }
     func testGoingToSamplesToExport() async {
         let m = await app(); sampled(m); m.useCurrentSound(on: .bass); m.removeMultisample(); m.workspace = .styles
         m.exportOwnSounds(); XCTAssertEqual(m.workspace, .samples); XCTAssertEqual(m.export, .samples); XCTAssertEqual(m.current.name, "Lute")

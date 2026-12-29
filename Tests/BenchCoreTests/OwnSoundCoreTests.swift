@@ -38,6 +38,16 @@ final class OwnSoundCoreTests: XCTestCase {
         s.parts[v1]!.tracks[t].own = kit().own
         XCTAssertEqual(s.following(root: 2, type: "Maj", part: v1).parts[v1]!.tracks[t].notes[0].key, 38)
     }
+    func testAnInstrumentSampledOnEveryKeyIsNoKit() {
+        let notes = (48..<60).map { zone("Piano \(noteName($0))", $0...$0) }
+        XCTAssertFalse(sound("Piano", notes).isKit); XCTAssertTrue(kit().isKit); XCTAssertTrue(sound("Hits", [zone("A", 36...36), zone("B", 37...37)]).isKit)
+    }
+    func testRemappingAKitLeavesOtherSoundsAlone() {
+        var s = Style.template(); let t = StyleTrack.acc1.rawValue, m = kit()
+        s.parts[v1]!.tracks[t].notes = [n(36)]; s.parts[v1]!.tracks[t].own = m.own; s.parts[v2]!.tracks[t].notes = [n(36), n(60)]
+        XCTAssertEqual(s.keysUsed(by: .acc1, own: m.soundID).map(\.key), [36]); s.remapKeys(of: .acc1, [36: 38], own: m.soundID)
+        XCTAssertEqual(s.parts[v1]!.tracks[t].notes[0].key, 38); XCTAssertEqual(s.parts[v2]!.tracks[t].notes.map(\.key), [36, 60])
+    }
     func testTheChecklistNamesSoundsAndSilentNotes() {
         var s = Style.template(); let m = kit(), t = StyleTrack.drum.rawValue
         s.parts[v1]!.tracks[t].notes = [n(36), n(42, 480)]; s.parts[v1]!.tracks[t].own = m.own
@@ -131,6 +141,10 @@ final class OwnSoundCoreTests: XCTestCase {
         var alone: [Float] = []
         for _ in 0..<2 { _ = try render(60000); p.live(38, velocity: 100, track: .drum, program: 0); try await Task.sleep(for: .milliseconds(500)); alone = try render(); p.live(38, velocity: 0, track: .drum, program: 0); try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertEqual(PitchDetector.detect(Array(alone[2000...]), sampleRate: 44100)?.frequency ?? 0, 330, accuracy: 4)
-        p.stop()
+        // A long recording rings on after its key, and Stop ends it although no loop runs.
+        let long = try SetSounds.Instrument(own: sound("Loop", [zone("L", 36...36, seconds: 8)]), rings: true); p.own([StyleTrack.drum.rawValue: long])
+        var ringing: [Float] = []
+        for _ in 0..<2 { p.audition(36, track: .drum, program: 0); try await Task.sleep(for: .milliseconds(800)); ringing = try render(40000) }
+        XCTAssertGreaterThan(ringing[30000...].map(abs).max()!, 0.01); p.stop(); try await Task.sleep(for: .milliseconds(100)); XCTAssertLessThan(try render(20000)[10000...].map(abs).max()!, 0.001)
     }
 }

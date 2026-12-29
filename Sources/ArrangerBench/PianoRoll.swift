@@ -131,7 +131,7 @@ struct PianoRoll: View {
 
     private var trackMenu: some View {
         Menu("Track") {
-            if model.showsDrums { Button("Remap Drums…") { remapping = true }.disabled(model.style.keysUsed(by: model.track).isEmpty); Divider() }
+            if model.showsDrums { Button("Remap Drums…") { remapping = true }.disabled(model.style.keysUsed(by: model.track, own: model.remapsOnly).isEmpty); Divider() }
             if !model.track.isDrums { Button("NTT and Key Range…") { model.styleJob = .track }; Divider() }
             Toggle("Apply to Every Section", isOn: $everywhere)
             if !model.track.isDrums, model.track != .bass {
@@ -425,10 +425,10 @@ struct DrumRemapSheet: View {
     private func name(_ k: Int) -> String { model.drumName(k) ?? (isOwn ? "no sample" : "no standard name") }
 
     var body: some View {
-        let used = model.style.keysUsed(by: track), changed = map.filter { $0.key != $0.value }, merged = model.style.keysMerged(on: track, map)
+        let used = model.style.keysUsed(by: track, own: model.remapsOnly), changed = map.filter { $0.key != $0.value }, merged = model.style.keysMerged(on: track, map, own: model.remapsOnly)
         VStack(alignment: .leading, spacing: 12) {
             Text("Remap Drums").font(.title2.bold())
-            Text("Moves the notes of the \(track.title) track to other keys, in every section and chord variation. \(isOwn ? "The names are those of the samples in your own sound." : "The names are those of a General MIDI kit; your keyboard's kit may differ.")")
+            Text("Moves the notes of the \(track.title) track to other keys, in every section and chord variation\(model.remapsOnly == nil ? "" : " that plays “\(model.cv?.tracks[track.rawValue].own?.name ?? "")”"). \(isOwn ? "The names are those of the samples in your own sound." : "The names are those of a General MIDI kit; your keyboard's kit may differ.")")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
@@ -460,8 +460,8 @@ struct DrumRemapSheet: View {
                 Button("Remap") {
                     // The last key may still be being typed.
                     model.commitEdits()
-                    let map = map
-                    model.editStyle("Remap Drums") { $0.remapKeys(of: track, map) }
+                    let map = map, only = model.remapsOnly
+                    model.editStyle("Remap Drums") { $0.remapKeys(of: track, map, own: only) }
                     dismiss()
                 }.keyboardShortcut(.defaultAction)
             }

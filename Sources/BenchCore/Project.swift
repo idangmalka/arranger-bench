@@ -346,9 +346,12 @@ extension Project {
         let audio = Dictionary(uniqueKeysWithValues: zip(files, sideBySide(files.count) { load(files[$0], in: url) }))
         var warnings: [String] = [], seen = Set<UUID>()
         for b in stored.project.banks.indices {
+            var isWhole = true
+            // What was damaged is another sound now, and must not take the place of a whole one in My Sounds.
+            defer { if !isWhole, stored.project.banks[b].soundVersion != nil { stored.project.banks[b].soundVersion = UUID() } }
             stored.project.banks[b].zones = stored.project.banks[b].zones.compactMap { z in
-                guard let k = key(z), let a = audio[k] ?? nil else { warnings.append("The audio of “\(z.name)” is missing or damaged."); return nil }
-                if !a.intact { warnings.append("The audio of “\(z.name)” is not as it was saved. Listen to it before you use it.") }
+                guard let k = key(z), let a = audio[k] ?? nil else { isWhole = false; warnings.append("The audio of “\(z.name)” is missing or damaged."); return nil }
+                if !a.intact { isWhole = false; warnings.append("The audio of “\(z.name)” is not as it was saved. Listen to it before you use it.") }
                 var z = z
                 z.channels = a.channels
                 z.sanitize()

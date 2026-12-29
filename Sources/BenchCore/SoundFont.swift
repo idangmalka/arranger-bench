@@ -78,7 +78,8 @@ public enum SoundFont {
         var part = on, keys = spread(ms, on)
         if !fits(keys) {
             part = []; keys = [:]
-            for k in on.sorted(by: { (first.contains($0) ? 0 : 1, $0) < (first.contains($1) ? 0 : 1, $1) }) {
+            // Then those around the middle of the keyboard, where most is played.
+            for k in on.sorted(by: { (first.contains($0) ? 0 : 1, abs($0 - 60), $0) < (first.contains($1) ? 0 : 1, abs($1 - 60), $1) }) {
                 let more = spread(ms, part.union([k]))
                 if fits(more) { part.insert(k); keys = more }
             }

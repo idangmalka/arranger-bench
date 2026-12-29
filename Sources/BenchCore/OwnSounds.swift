@@ -10,8 +10,12 @@ public struct OwnSound: Codable, Hashable, Sendable {
 }
 
 public extension Multisample {
-    /// Every sample has one key of its own.
-    var isKit: Bool { !zones.isEmpty && zones.allSatisfy { $0.low >= $0.high } }
+    /// Every sample has one key of its own, and they are not simply the notes of an instrument that was sampled on every key.
+    var isKit: Bool {
+        guard !zones.isEmpty, zones.allSatisfy({ $0.low >= $0.high }) else { return false }
+        let notes = zones.count { z in SampleNames.hasNote(z.name) || z.detected.map { !$0.isUncertain && $0.note == z.root } == true }
+        return notes * 2 <= zones.count || Self.isNamedAsKit(zones)
+    }
     /// How a style names it. Nil until it has an id.
     var own: OwnSound? { soundID.map { OwnSound(id: $0, name: name, isKit: isKit) } }
     /// The keys that make a sound.
@@ -37,7 +41,7 @@ public extension Style {
         var kept: [PartID] = [], guitar: [PartID] = []
         for p in ids {
             let d = parts[p]!.tracks[t.rawValue]
-            if d.isGuitar, sound.isKit { if !d.notes.isEmpty { guitar.append(p) }; continue }
+            if d.isGuitar, sound.isKit { if !d.notes.isEmpty || p == part { guitar.append(p) }; continue }
             guard everywhere || p == part || d.notes.isEmpty || here.map(d.hasSound) == true else { if d.own?.id != sound.id { kept.append(p) }; continue }
             parts[p]!.tracks[t.rawValue].own = sound
         }

@@ -68,10 +68,10 @@ final class AppModel: ObservableObject {
     @Published var click = false { didSet { refreshPlayback() } }
     @Published var recording = false
     @Published var recordGrid = 4
-    @Published var chordRoot = 0 { didSet { refreshPlayback() } }
-    @Published var chordType = Style.previewChords[0] { didSet { refreshPlayback() } }
+    @Published var chordRoot = 0 { didSet { fetchOwnSounds(); refreshPlayback() } }
+    @Published var chordType = Style.previewChords[0] { didSet { fetchOwnSounds(); refreshPlayback() } }
     /// Whether Guitar Mode tracks are heard as a rough strum. Without it they are silent.
-    @Published var strums: Bool { didSet { defaults.set(!strums, forKey: "strumsOff"); refreshPlayback() } }
+    @Published var strums: Bool { didSet { defaults.set(!strums, forKey: "strumsOff"); fetchOwnSounds(); refreshPlayback() } }
     /// Whether a set's user sounds are heard with its own recordings while a style plays.
     @Published var playsSet: Bool { didSet { defaults.set(!playsSet, forKey: "setSoundsOff"); refreshPlayback() } }
     /// The set the open style came from, if it holds all that takes. It goes and comes back with that style on undo and redo.
@@ -272,7 +272,7 @@ final class AppModel: ObservableObject {
         lastRevision += 1; revision = lastRevision
         while undoStack.count > 200 { undoStack.removeFirst() }
         // Adding up every snapshot takes long with thousands of samples, and only new audio can make the total grow.
-        if Self.audioDiffers(before.banks, banks) || before.sounds.keys != sounds.keys { trimHistory() }
+        if Self.audioDiffers(before.banks, banks) || before.sounds != sounds { trimHistory() }
     }
     /// Audio kept only for undo and redo.
     var historyLimit = 1_500_000_000
@@ -325,7 +325,7 @@ final class AppModel: ObservableObject {
         let keep = b == banks ? [] : identify(&b, after: banks, &s)
         if s != style { s.syncChordTables() }
         let hasNewStyle = s != style
-        guard hasNewStyle || b != banks else { return }
+        guard hasNewStyle || b != banks || sounds != before.sounds else { return }
         if b != banks { banks = b; bank = min(bank, max(0, banks.count - 1)) }
         if hasNewStyle { style = s }
         settleSounds(before: before.banks)
@@ -365,7 +365,7 @@ final class AppModel: ObservableObject {
     }
     func redo() { guard !busy else { return }; commitEdits(); if let s = redoStack.popLast() { undoStack.append(snapshot(s.name)); restore(s) } }
     private func restore(_ s: Snapshot) {
-        let audioChanges = Self.audioDiffers(s.banks, banks) || s.sounds.keys != sounds.keys
+        let audioChanges = Self.audioDiffers(s.banks, banks) || s.sounds != sounds
         // Show the workspace that changes, so nothing is undone out of sight.
         if s.banks != banks { workspace = s.style != style ? s.workspace : .samples } else if s.style != style { workspace = .styles }
         banks = s.banks; sounds = s.sounds; bank = s.bank; selection = s.selection; style = s.style; part = s.part; track = s.track; revision = s.revision
@@ -403,6 +403,8 @@ final class AppModel: ObservableObject {
     func replaceAll(_ p: Project, url: URL?, keepRecovery: Bool = false) {
         stop(); endWelcome()
         useSet(nil)
+        // What this app wrote for another project says nothing about this one.
+        own.versions = [:]
         banks = p.banks; sounds = Dictionary((p.sounds ?? []).compactMap { m in m.soundID.map { ($0, m) } }) { a, _ in a }; bank = 0; style = p.style; keyboard = p.model; savedKeyboard = p.model; projectURL = url; projectID = nil
         keptStyle = keepRecovery ? nil : p.style; opened += 1
         selection = Set(banks[0].zones.prefix(1).map(\.id)); added = []
@@ -900,7 +902,7 @@ final class AppModel: ObservableObject {
             if beside, !none, news.action == nil || news.style != nil && news.action?.title == "Show Checklist" { news.action = .init(title: "Show Samples") { [weak self] in self?.workspace = .samples } }
             if news.action == nil, inUse, let id = usedID { let ids = Set(r.zones.map(\.id)); news.action = .init(title: "Add to “\(usedName)”") { [weak self] in self?.move(ids, to: id) } }
             if news.action == nil, !crowded(r.zones).isEmpty { news.action = layers(for: r.zones) }
-            if let t = target?.track, !none { track = t; news.aside.insert("\(t.title) plays “\(current.name)” now. It is also in My Sounds.", at: 0); news.aside += given.lines; if let a = given.action { news.action = a } }
+            if let t = target?.track, !none { track = t; news.aside.insert(given.isHere ? "\(t.title) plays “\(current.name)” now." : "“\(current.name)” is in Samples, but \(t.title) keeps its guitar here.", at: 0); news.aside += given.lines; if let a = given.action { news.action = a } }
             guard !news.problems.isEmpty || !news.aside.isEmpty || beside else { return keep(news) }
             tell(news)
         }

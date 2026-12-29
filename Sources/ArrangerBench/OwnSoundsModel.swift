@@ -17,7 +17,9 @@ struct OwnSounds {
     var fresh = Set<UUID>()
     /// Deleted by the person while the app runs, so nothing that was still being written brings them back.
     var deleted = Set<UUID>()
-    var writing = false, saidFailed = false, timer: Timer?
+    var writing = false, timer: Timer?
+    /// The versions that are being written, and those that could not be. The latter wait for the next edit or the end of the app.
+    var batch: [UUID: UUID?] = [:], failed: [UUID: UUID?] = [:]
     /// Written since the list was last asked for.
     var recent = Set<UUID>()
     /// The list has been read, and whether sounds of a restored safety copy wait for that.
@@ -27,6 +29,8 @@ struct OwnSounds {
     var making: [Key: (version: UUID?, first: Set<Int>, task: Task<Void, Never>)] = [:]
     /// The keys a sound was last made for. What is missing then does not fit.
     var tried: [Key: Set<Int>] = [:]
+    /// The versions that can't be played at all, or not on every key, and were spoken of.
+    var unfit: [Key: UUID?] = [:], cut: [UUID: UUID?] = [:]
     struct Key: Hashable { var id: UUID, rings: Bool }
 }
 
@@ -56,7 +60,8 @@ extension AppModel {
             seen.insert(id)
             if own.fresh.remove(id) != nil { keep.append(b[i]); continue }
             guard let was = before[id], was != b[i] else { continue }
-            let entry = own.entries.first { $0.id == id }, isMine = entry?.version.map { $0 == was.soundVersion || own.versions[id]?.contains($0) == true } ?? true
+            let isKnown = own.pending[id] != nil || own.entries.contains { $0.id == id }
+            let latest = own.pending[id]?.soundVersion ?? own.entries.first { $0.id == id }?.version, isMine = latest.map { $0 == was.soundVersion || own.versions[id]?.contains($0) == true } ?? true
             b[i].soundVersion = UUID()
             if !isMine {
                 // My Sounds has moved on, in another project or another copy of the app. This one becomes a sound of its own.
@@ -64,7 +69,7 @@ extension AppModel {
                 style.rename(own: id, to: b[i].own!)
                 keep.append(b[i])
             } else {
-                if entry != nil || own.pending[id] != nil { keep.append(b[i]) }
+                if isKnown { keep.append(b[i]); if let v = was.soundVersion { own.versions[id, default: []].insert(v) } }
                 if was.name != b[i].name || was.isKit != b[i].isKit { style.rename(own: id, to: b[i].own!) }
             }
         }
@@ -106,9 +111,8 @@ extension AppModel {
     func shelveRestored() {
         shelve(banks.filter { m in
             guard let id = m.soundID, !m.zones.isEmpty else { return false }
-            if let p = own.pending[id] { return p.soundVersion != m.soundVersion }
-            guard let e = own.entries.first(where: { $0.id == id }), let v = e.version else { return false }
-            return v != m.soundVersion && own.versions[id]?.contains(v) == true && m.soundVersion.map { own.versions[id]!.contains($0) } == true
+            guard let latest = own.pending[id]?.soundVersion ?? own.entries.first(where: { $0.id == id })?.version, let now = m.soundVersion, let mine = own.versions[id] else { return false }
+            return latest != now && mine.contains(latest) && mine.contains(now)
         })
     }
     /// Writes them a moment after the last change.
@@ -122,32 +126,33 @@ extension AppModel {
     func writeShelf() {
         guard let shelf, !own.writing, !own.pending.isEmpty else { return }
         let list = own.pending, old = Dictionary(own.entries.map { ($0.id, $0) }) { a, _ in a }
-        own.writing = true
+        own.writing = true; own.batch = list.mapValues(\.soundVersion)
         Task {
             let done = await Task.detached(priority: .utility) { list.map { id, m in (m, Result { try shelf.write(m, over: old[id]) }) } }.value
             own.writing = false
             for (m, r) in done { wrote(m, r) }
             // A sound that changed meanwhile is written again.
-            if !own.pending.isEmpty { shelve(Array(own.pending.values)) }
+            shelve(own.pending.filter { own.failed[$0.key] != $0.value.soundVersion }.map(\.value))
         }
     }
     private func wrote(_ m: Multisample, _ r: Result<SoundShelf.Entry, Error>) {
         let id = m.soundID!
-        if own.pending[id]?.soundVersion == m.soundVersion { own.pending[id] = nil }
         switch r {
         case .success(let e):
+            own.failed[id] = nil
+            if own.pending[id]?.soundVersion == m.soundVersion { own.pending[id] = nil }
             guard !own.deleted.contains(id) else { return }
             own.recent.insert(id)
             own.entries = (own.entries.filter { $0.id != id } + [e]).sorted { $0.name.lowercased() < $1.name.lowercased() }
-            own.saidFailed = false
         case .failure(is SoundShelf.Gone):
             own.entries.removeAll { $0.id == id }; own.pending[id] = nil
         case .failure(is Project.ChangedOnDisk):
             // Another copy of the app has a newer one. The list shows it, and the next edit here makes a sound of its own.
-            own.versions[id] = []; own.entries.removeAll { $0.id == id }; loadShelf()
+            own.pending[id] = nil; own.versions[id] = []; own.entries.removeAll { $0.id == id }; loadShelf()
         case .failure(let e):
-            guard !own.saidFailed else { return }
-            own.saidFailed = true
+            // It is tried again with the next edit and when the app ends, and spoken of once.
+            defer { own.failed[id] = m.soundVersion }
+            guard own.failed[id] == nil else { return }
             announce("“\(m.name)” is not in My Sounds yet", ["\(e.localizedDescription) It is still open here. Save the project to keep it."], warning: true)
         }
     }
@@ -158,20 +163,24 @@ extension AppModel {
         let old = Dictionary(own.entries.map { ($0.id, $0) }) { a, _ in a }
         // What is being written right now ends first, because the shelf does one thing at a time. Its entry is read again then.
         let fresh = own.writing ? Dictionary(shelf.list().entries.map { ($0.id, $0) }) { a, _ in a } : old
-        for (id, m) in own.pending where fresh[id]?.version != m.soundVersion { _ = try? shelf.write(m, over: fresh[id]) }
+        for (id, m) in own.pending where fresh[id]?.version != m.soundVersion {
+            // Only what this copy of the app has just written may be replaced. For anything else the old mark no longer fits, and it stays.
+            let isOurs = fresh[id].map { f in own.batch[id].map { $0 == f.version } ?? false } ?? false
+            _ = try? shelf.write(m, over: isOurs ? fresh[id] : old[id])
+        }
         own.pending = [:]
     }
     /// For one that came with an older project, or that was deleted from My Sounds.
     func keepInMySounds() {
         commitEdits()
         guard banks.indices.contains(bank), !current.zones.isEmpty else { return }
-        if let id = current.soundID, own.entries.contains(where: { $0.id == id }) || own.pending[id] != nil { return }
+        if isKept { return }
         if current.soundID == nil { editBanks("Keep in My Sounds") { $0[bank].soundID = UUID(); $0[bank].soundVersion = UUID() } }
         own.versions[current.soundID!, default: []].insert(current.soundVersion!)
         own.deleted.remove(current.soundID!)
         shelve([current])
     }
-    var isKept: Bool { current.soundID.map { id in own.pending[id] != nil || own.entries.contains { $0.id == id } } ?? false }
+    var isKept: Bool { current.soundID.map { id in own.pending[id] != nil && own.failed[id] == nil || own.entries.contains { $0.id == id } } ?? false }
 
     func forgetSound(_ e: SoundShelf.Entry) {
         guard let shelf, !busy else { return }
@@ -184,7 +193,10 @@ extension AppModel {
     /// Reads a sound of My Sounds and hands it on. One that is open already is not read again.
     private func fetch(_ id: UUID, _ then: @escaping (Multisample) -> Void) {
         // One from an older project has no id yet, and is known by its first sample.
-        if let m = banks.first(where: { !$0.zones.isEmpty && ($0.soundID ?? $0.zones[0].id) == id }) ?? own.pending[id] ?? (own.entries.contains { $0.id == id } ? nil : sounds[id]) { return then(m) }
+        if let m = banks.first(where: { !$0.zones.isEmpty && ($0.soundID ?? $0.zones[0].id) == id }) ?? own.pending[id] ?? (own.entries.contains { $0.id == id } ? nil : sounds[id]) {
+            if own.pending[id] != nil, let v = m.soundVersion { own.versions[id, default: []].insert(v) }
+            return then(m)
+        }
         guard let shelf, !busy else { return }
         guard openBytes + (own.entries.first { $0.id == id }?.bytes ?? 0) * 2 <= openLimit else {
             return announce("Too much audio is open", ["With this sound, more than 3 GB would be open at once. Remove samples you no longer need first."], warning: true)
@@ -239,11 +251,11 @@ extension AppModel {
         workspace = .styles
     }
     /// What to say after a track got a sound, and a way to give it the rest of the sections too.
-    struct Given { var lines: [String] = [], action: Notice.Action? }
+    struct Given { var lines: [String] = [], action: Notice.Action?, isHere = true }
     func give(_ o: OwnSound, to t: StyleTrack, everywhere: Bool = false, _ s: inout Style) -> Given {
         if s.parts[part] == nil, let p = s.exportedParts.first ?? s.parts.keys.sorted().first { part = p }
         let (kept, guitar) = s.give(o, to: t, at: part, everywhere: everywhere)
-        var out = Given()
+        var out = Given(isHere: s.parts[part]?.tracks[t.rawValue].own?.id == o.id)
         if !guitar.isEmpty { out.lines.append("\(PartID.list(guitar)) \(guitar.count == 1 ? "keeps its" : "keep their") guitar, because a drum kit can't play strumming commands.") }
         guard !kept.isEmpty else { return out }
         out.lines.append("\(PartID.list(kept)) \(kept.count == 1 ? "keeps its" : "keep their") other sound.")
@@ -271,7 +283,7 @@ extension AppModel {
             given = give(m.own!, to: t, &s)
         }
         track = t
-        if !given.lines.isEmpty { announce("\(t.title) plays “\(m.name)”", given.lines, warning: false, action: given.action) }
+        if !given.lines.isEmpty { announce(given.isHere ? "\(t.title) plays “\(m.name)”" : "\(t.title) keeps its guitar here", given.lines, warning: false, action: given.action) }
     }
     /// Files that were added beside a sound in use, after all to that sound. What finds no free key stays where it is.
     func move(_ ids: Set<UUID>, to id: UUID) {
@@ -334,9 +346,12 @@ extension AppModel {
         for (k, m) in own.making where !used.contains(k.id) { m.task.cancel(); own.making[k] = nil }
         var wanted: [OwnSounds.Key: Set<Int>] = [:]
         for (i, d) in (cv?.tracks ?? []).enumerated() { if let o = d.own, let k = key(o, i) { wanted[k, default: []].formUnion(d.notes.map(\.key)) } }
+        // On another chord, and strummed, a track plays other keys than those written.
+        if !wanted.isEmpty, let heard = heardStyle.parts[part] { for (i, d) in heard.tracks.enumerated() { if let o = d.own, let k = key(o, i) { wanted[k]?.formUnion(d.notes.map(\.key)) } } }
         for (k, first) in wanted {
             let m = sound(k.id)!
             if let x = own.made[k], x.version == m.soundVersion, x.sound.missing.isDisjoint(with: first) || own.tried[k] == first { continue }
+            if own.unfit[k] == .some(m.soundVersion) { continue }
             if let x = own.making[k], x.version == m.soundVersion, x.first == first { continue }
             own.making[k]?.task.cancel()
             own.making[k] = (m.soundVersion, first, Task { [weak self] in
@@ -347,14 +362,20 @@ extension AppModel {
                 guard let self, !Task.isCancelled else { return }
                 own.making[k] = nil; own.tried[k] = first
                 switch r {
-                case .success(let x): own.made[k] = (m.soundVersion, x)
-                case .failure(let e): own.made[k] = nil; announce("“\(m.name)” can't be played in the style", [e.localizedDescription], warning: true)
+                case .success(let x): own.unfit[k] = nil; own.made[k] = (m.soundVersion, x); if !x.missing.isEmpty { tellCut(m, x.missing) }
+                case .failure(let e): own.made[k] = nil; own.unfit[k] = m.soundVersion; announce("“\(m.name)” can't be played in the style", [e.localizedDescription], warning: true)
                 }
                 if recording { wantsRefresh = true } else { refreshPlayback() }
                 tellPlayer()
             })
         }
         tellPlayer()
+    }
+    /// One sampler plays a track, and it holds only so much. What the style plays comes first.
+    private func tellCut(_ m: Multisample, _ missing: Set<Int>) {
+        guard let id = m.soundID, own.cut.updateValue(m.soundVersion, forKey: id) == nil else { return }
+        let k = missing.sorted()
+        announce("“\(m.name)” is too big to play on every key in Styles", ["\(k.count) of its \(m.soundingKeys.count) keys are silent there, between \(noteName(k[0])) and \(noteName(k[k.count - 1])). Keys that the section plays are loaded first, and then those in the middle. In Samples it plays on all keys, and nothing is missing from the sound itself."], warning: true)
     }
     private func tellPlayer() { if !isSilent { stylePlayer.own(ownTracks) } }
     /// True while a sound of the section is still being prepared for the first time.
@@ -365,6 +386,8 @@ extension AppModel {
         if let o = cv?.tracks[track.rawValue].own, track.isDrums || o.isKit, let m = sound(o.id) { return m.zones.first { $0.low...max($0.low, $0.high) ~= k }?.name }
         return track.isDrums ? GM.drums[k] : nil
     }
+    /// Other sections of a track that is not for drums may play an instrument, so only those with this kit are remapped.
+    var remapsOnly: UUID? { track.isDrums ? nil : cv?.tracks[track.rawValue].own?.id }
     var showsDrums: Bool { track.isDrums || cv?.tracks[track.rawValue].own?.isKit == true }
 
     /// Brings the sounds of the style into Samples and opens the export there.

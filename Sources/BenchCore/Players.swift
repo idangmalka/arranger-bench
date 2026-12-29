@@ -256,7 +256,7 @@ public final class StylePlayer: @unchecked Sendable {
         }
         // They start a moment after the release above: at the same instant the synth drops them.
         if now > 0 {
-            for t in StyleTrack.allCases where !muted.contains(t.rawValue) && !t.isDrums {
+            for t in StyleTrack.allCases where !muted.contains(t.rawValue) && !t.isDrums && cv.tracks[t.rawValue].own?.isKit != true {
                 for n in cv.tracks[t.rawValue].notes where n.tick < now && n.tick + n.length > now + 1 {
                     let (unit, ch) = out(t, n.key)
                     MusicDeviceMIDIEvent(unit.audioUnit, UInt32(0x90 | ch), UInt32(clamp(n.key, 0, 127)), UInt32(clamp(n.velocity, 1, 127)), 100)
@@ -270,14 +270,14 @@ public final class StylePlayer: @unchecked Sendable {
     private func halt(keepClock: Bool = false) {
         if !keepClock { lock.withLock { clock = nil } }
         guard connected else { return }
+        // A long sample that a single key started rings on after the key, so it is ended here also when no loop ran.
+        for v in voices.values where v.holds != nil { v.sampler.reset() }
         // Only silence what was playing: a needless All Notes Off can land after the next start and cut its first notes.
         guard let running = sequencer else { return }
         running.stop()
         sequencer = nil
         // Release each note by name. All Notes Off is handled late by the synth and would also cut the notes that follow it.
         for (ch, keys) in sounding { for k in keys { synth.stopNote(k, onChannel: ch) } }
-        // A drum rings on after its note, and a sampler knows no other way to end it.
-        for v in voices.values { v.sampler.reset() }
         sounding = [:]
     }
     /// Gives each track its sound. A sampler that has none left, or fails, leaves its track to the synth.
@@ -375,6 +375,8 @@ public final class StylePlayer: @unchecked Sendable {
         queue.async { [self] in
             guard (try? prepare()) != nil else { return }
             let (unit, ch) = out(track, key)
+            // The last one may still ring, and clicks must not pile up.
+            if sequencer == nil, unit !== synth { unit.reset() }
             if unit === synth { unit.sendProgramChange(UInt8(clamp(program ?? 0, 0, 127)), bankMSB: track.isDrums ? 120 : 121, bankLSB: 0, onChannel: ch) }
             unit.startNote(k, withVelocity: 96, onChannel: ch)
             queue.asyncAfter(deadline: .now() + 0.25) { unit.stopNote(k, onChannel: ch) }
