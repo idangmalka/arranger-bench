@@ -32,13 +32,13 @@ import Foundation
 public enum KorgSet {
     /// Ticks per quarter note in every style seen so far.
     static let ppq = 384
-    /// The largest style seen unpacks to 0.2 MB.
-    static let maxUnpackedChunk = 16 << 20
-    static let maxUnpackedFile = 256 << 20
+    /// The largest style seen unpacks to 0.19 MB, and the largest bank to 1.6 MB.
+    static let maxUnpackedChunk = 2 << 20
+    static let maxUnpackedFile = 64 << 20
     /// Ticks in one chord variation. The longest seen is 32 bars, 49152 ticks.
     static let maxLength = 1 << 20
-    /// Notes and controllers placed for one file. Short phrases repeat, so a tiny file could ask for billions.
-    static let maxPlacedEvents = 4_000_000
+    /// Events read and placed for one file. Short phrases repeat, so a tiny file could ask for billions.
+    static let maxEvents = 4_000_000
 
     /// The names in a .STY bank, in file order, without unpacking the styles.
     public static func styleNames(_ data: Data) throws -> [String] {
@@ -53,21 +53,33 @@ public enum KorgSet {
         var settings: [Int: Resource] = [:]
         for r in all where r.kind == 7 { settings[r.slot] = settings[r.slot] ?? r }
 
-        var budget = Budget(unpacked: maxUnpackedFile, events: maxPlacedEvents)
+        var budget = Budget(unpacked: maxUnpackedFile, events: maxEvents)
         var out: [(style: Style, notes: [String])] = [], failure: FormatError?
         for r in styles {
+            let bpm = settings[r.slot].flatMap { try? tempo($0, &budget) }
+            var one: (style: Style, notes: [String])
             do {
-                out.append(try style(r, settings: settings[r.slot], &budget))
+                one = try style(r, &budget)
+                if bpm == nil { one.style.tempoUnknown = true; one.notes.append("The tempo could not be read, so 120 BPM is used here. Type the real tempo.") }
             } catch let e as FormatError {
                 failure = e
-                out.append((Style(name: r.name), ["This style could not be read: \(e.message)"]))
+                one = (Style(name: r.name), ["This style could not be read: \(e.message)"])
             }
+            if let bpm { one.style.bpm = Double(bpm) }
+            out.append(one)
         }
         if let failure, out.allSatisfy({ $0.style.parts.isEmpty }) { throw failure }
         return out
     }
 
-    struct Budget { var unpacked: Int; var events: Int }
+    struct Budget {
+        var unpacked: Int, events: Int
+
+        mutating func spend(_ n: Int) throws {
+            events -= n
+            guard events >= 0 else { throw FormatError("The style is too large.") }
+        }
+    }
 
     // MARK: Container
 
@@ -81,8 +93,9 @@ public enum KorgSet {
         var body: [UInt8]
 
         func unpacked(_ budget: inout Budget) throws -> [UInt8] {
-            guard packed else { return body }
-            let out = try KorgSet.unpack(body, limit: min(KorgSet.maxUnpackedChunk, budget.unpacked))
+            let limit = min(KorgSet.maxUnpackedChunk, budget.unpacked)
+            guard packed || body.count <= limit else { throw FormatError("The style is too large.") }
+            let out = packed ? try KorgSet.unpack(body, limit: limit) : body
             budget.unpacked -= out.count
             return out
         }
@@ -189,7 +202,7 @@ public enum KorgSet {
 
     /// Reads one event stream. Delta bytes all have the top bit set, and a zero delta is simply absent.
     /// The times must add up to the stated length, which catches damage that would otherwise turn into wrong notes.
-    static func events(_ b: [UInt8]) throws -> (length: Int, events: [Event], tail: ArraySlice<UInt8>) {
+    static func events(_ b: [UInt8], _ budget: inout Budget) throws -> (length: Int, events: [Event], tail: ArraySlice<UInt8>) {
         let damaged = FormatError("A pattern is damaged.")
         var r = ByteReader(b)
         let length = try r.be32(), size = try r.be32()
@@ -205,7 +218,7 @@ public enum KorgSet {
             tick += delta
             guard tick <= length, p < end else { throw damaged }
             var kind = Int(b[p]); p += 1
-            // 0x40 announces a MIDI channel byte. The track is already known, so it adds nothing.
+            // 0x40 announces one more byte, normally the MIDI channel. The track is already known, so it adds nothing.
             if kind & 0x40 != 0 { kind &= 0x3F; p += 1 }
             let extra = kind == 9 ? 3 : kind == 5 ? 1 : 2
             guard [0, 1, 3, 5, 6, 9, 12, 13].contains(kind), extra <= end - p else { throw damaged }
@@ -221,6 +234,7 @@ public enum KorgSet {
             p += extra
             if kind == 9, e.a == 0x2F {
                 guard p == end, tick == length else { throw damaged }
+                try budget.spend(out.count)
                 return (length, out, b[end...])
             }
             out.append(e)
@@ -237,26 +251,26 @@ public enum KorgSet {
         var special = 0
         /// The chord type and key it was recorded in.
         var chord: (type: Int, key: Int)?
-        /// Only the types confirmed by the notes recorded under them are named.
         var source: SourceChord? {
-            chord.flatMap { c in [0: "Maj", 2: "Maj7", 7: "m", 9: "m7", 12: "7"][c.type].map { SourceChord(root: c.key, type: $0) } }
+            chord.flatMap { c in KorgSet.chordTypes.indices.contains(c.type) ? SourceChord(root: c.key, type: KorgSet.chordTypes[c.type]) : nil }
         }
 
-        init(_ c: Chunk) throws {
+        init(_ c: Chunk, _ budget: inout Budget) throws {
             kind = c.tag >> 24 - 2
             guard (0...3).contains(kind) else { throw FormatError("The style has an unknown kind of pattern.") }
-            let (length, events, tail) = try KorgSet.events(c.body)
+            let (length, events, tail) = try KorgSet.events(c.body, &budget)
             self.length = length
-            var open: [Int: [Int]] = [:]
+            // The notes waiting for their end, by key, oldest first. `ended` counts those already dealt with.
+            var open = [[Int]](repeating: [], count: 128), ended = [Int](repeating: 0, count: 128)
             for e in events {
                 switch e.kind {
                 case 1:
-                    open[e.a, default: []].append(notes.count)
+                    open[e.a].append(notes.count)
                     notes.append((e.tick, length - e.tick, e.a, max(1, e.b)))
                 case 0:
-                    if var q = open[e.a], !q.isEmpty {
-                        let i = q.removeFirst()
-                        notes[i].length = max(1, e.tick - notes[i].tick); open[e.a] = q
+                    if ended[e.a] < open[e.a].count {
+                        let i = open[e.a][ended[e.a]]
+                        notes[i].length = max(1, e.tick - notes[i].tick); ended[e.a] += 1
                     }
                 case 3: controls.append((e.tick, 0xB0, UInt8(e.a), UInt8(e.b)))
                 case 5: controls.append((e.tick, 0xD0, UInt8(e.a), 0))
@@ -281,8 +295,12 @@ public enum KorgSet {
         PartID(.breakdown, 1), PartID(.intro, 3), PartID(.ending, 3), PartID(.fill, 3), PartID(.fill, 4),
     ]
     static let tracks: [StyleTrack] = [.drum, .perc, .bass, .acc1, .acc2, .acc3, .acc4, .acc5]
+    /// Chord types by number, in the order of the Chord Table in Korg's manuals. Older styles stop before the last two.
+    static let chordTypes = ["Maj", "Maj6", "Maj7", "Maj7b5", "sus4", "sus2", "Maj7sus4", "m", "m6", "m7", "m7b5", "mM7", "7", "7b5", "7sus4",
+                             "dim", "dimM7", "aug", "7aug", "Maj7aug", "1+5", "1+8", "b5", "dim7"]
 
-    static func style(_ r: Resource, settings: Resource?, _ budget: inout Budget) throws -> (style: Style, notes: [String]) {
+    /// Reads everything but the tempo, which is in the settings.
+    static func style(_ r: Resource, _ budget: inout Budget) throws -> (style: Style, notes: [String]) {
         let damaged = FormatError("The style's structure is damaged.")
         let root = try chunks(try r.unpacked(&budget))
         guard root.count == 1, root[0].tag >> 24 == 1 else { throw damaged }
@@ -304,7 +322,7 @@ public enum KorgSet {
         // Chord variations share phrases through a list of phrase numbers, used up in order.
         let pool = try chunks(top[1].body)
         guard let list = pool.first, list.tag == 0x0100_0008 else { throw damaged }
-        let phrases = try pool.dropFirst().map(Phrase.init)
+        let phrases = try pool.dropFirst().map { try Phrase($0, &budget) }
         var l = ByteReader(list.body), slots: [Int] = []
         guard try l.be16() == phrases.count else { throw damaged }
         for _ in 0..<(try l.be16()) { slots.append(try l.be16() - 1) }
@@ -324,9 +342,12 @@ public enum KorgSet {
             guard numbers.count == parts.count - 2, numbers.allSatisfy({ $0 <= id.element.chordVariations }) else { throw damaged }
             let beats = Int(setup[at] >> 3), unit = 1 << Int(setup[at] & 7)
             guard beats > 0, unit <= 32 else { throw damaged }
+            // The Chord Table: its length, then which chord variation plays each chord type.
+            let table = setup.dropFirst(at + 2).prefix(Int(setup.dropFirst(at + 1).first ?? 0)).map { Int($0) + 1 }
+            var filled: [Int] = []
 
             for (number, c) in zip(numbers, parts[2...]) {
-                let (length, events, tail) = try Self.events(c.body)
+                let (length, events, tail) = try Self.events(c.body, &budget)
                 guard let n = tail.first.map(Int.init), tail.count == 1 + 2 * n, nextSlot + n <= slots.count else { throw damaged }
                 if n == 0 { continue }
                 let mine = slots[nextSlot..<(nextSlot + n)].map { phrases[$0] }
@@ -339,6 +360,7 @@ public enum KorgSet {
                 }
 
                 let part = PartID(id.element, id.number, number)
+                filled.append(number)
                 var cv = ChordVariation(bars: 1, beats: beats, beatUnit: unit)
                 cv.bars = max(1, (length + cv.barTicks(ppq) - 1) / cv.barTicks(ppq))
                 for (i, t) in Self.tracks.enumerated() {
@@ -353,11 +375,11 @@ public enum KorgSet {
                     let p = mine[i], t = Self.tracks[targets[i]]
                     guard to > from, p.length > 0 else { return }
                     log.add(p, t, part)
+                    if p.kind == 1 || p.kind == 2, !p.notes.isEmpty { log.addSettings(sounds, targets[i], t, part) }
                     if p.kind == 3 { return }
                     if !t.isDrums, !p.notes.isEmpty, cv.tracks[t.rawValue].source == nil { cv.tracks[t.rawValue].source = p.source }
                     for start in stride(from: from, to: to, by: p.length) {
-                        budget.events -= p.notes.count + p.controls.count + 1
-                        guard budget.events >= 0 else { throw FormatError("The style is too large.") }
+                        try budget.spend(p.notes.count + p.controls.count + 1)
                         for n in p.notes where n.tick < to - start {
                             let tick = start + n.tick
                             cv.tracks[t.rawValue].notes.append(StyleNote(tick: tick, length: min(n.length, to - tick), key: n.key, velocity: n.velocity))
@@ -380,14 +402,20 @@ public enum KorgSet {
                 for (i, from) in playing.sorted(by: { $0.key < $1.key }) { try place(i, from, length) }
                 style.parts[part] = cv
             }
+            // With one chord variation, or a table that always picks the same one, there is nothing to choose between.
+            let used = Set(table)
+            guard filled.count > 1, !table.isEmpty, table.count <= Self.chordTypes.count else { continue }
+            for n in filled {
+                let part = PartID(id.element, id.number, n)
+                if !used.contains(n) { log.unused.insert(part) } else if used.count > 1 {
+                    style.parts[part]!.chords = table.indices.filter { table[$0] == n }.map { Self.chordTypes[$0] }
+                    log.hasChordTable = true
+                }
+            }
         }
         guard nextSlot == slots.count else { throw damaged }
 
-        var notes = log.notes()
-        if let settings, let bpm = try? tempo(settings, &budget) { style.bpm = Double(bpm) } else {
-            notes.append("The tempo could not be read, so it was set to 120.")
-        }
-        return (style, notes)
+        return (style, (log.hasMusic ? [] : ["This style contains no patterns."]) + log.notes())
     }
 
     /// The settings have had three layouts. The tempo is one byte, after a byte of unknown flags.
@@ -422,39 +450,59 @@ public enum KorgSet {
 
     /// Collects what the app cannot represent, so that nothing is dropped silently.
     struct Log {
-        var tempoChanges = Set<PartID>()
-        private var guitar = Set<Place>(), drums = Set<StyleTrack>(), special = 0
+        var tempoChanges = Set<PartID>(), unused = Set<PartID>(), hasChordTable = false, hasMusic = false
+        private var guitar = [PartID: Set<StyleTrack>](), drums = Set<StyleTrack>(), special = 0
         private var chords: [String: Int] = [:], unknownChords = false
-
-        private struct Place: Hashable, Comparable {
-            var part: PartID, track: StyleTrack
-            static func < (a: Self, b: Self) -> Bool { (a.part, a.track.rawValue) < (b.part, b.track.rawValue) }
-            var title: String { "\(part.marker) \(track.title)" }
-        }
+        private var ranges: [String: [PartID: Set<StyleTrack>]] = [:], tables: [Int: [PartID: Set<StyleTrack>]] = [:], odd = [PartID: Set<StyleTrack>]()
 
         mutating func add(_ p: Phrase, _ t: StyleTrack, _ part: PartID) {
-            let place = Place(part: part, track: t)
             special += p.special
-            if p.kind == 3 { guitar.insert(place); return }
+            if !p.notes.isEmpty { hasMusic = true }
+            if p.kind == 3 {
+                if !p.notes.isEmpty { guitar[part, default: []].insert(t) }
+                return
+            }
             if p.kind == 0, !t.isDrums, !p.notes.isEmpty { drums.insert(t) }
             if p.chord != nil, !p.notes.isEmpty {
                 if let c = p.source { chords[c.name, default: 0] += 1 } else { unknownChords = true }
             }
         }
 
+        /// Settings of a bass or accompaniment track that a MIDI file cannot carry. `sounds` holds 6 bytes per track,
+        /// then, depending on its version, 4 to 6 lists of one byte per track. Only the fourth list is identified.
+        mutating func addSettings(_ sounds: [UInt8], _ i: Int, _ t: StyleTrack, _ part: PartID) {
+            let low = Int(sounds[6 * i + 4]), high = Int(sounds[6 * i + 5])
+            if low > 21 || high < 108, low <= high, high < 128 { ranges["\(noteName(low)) to \(noteName(high))", default: [:]][part, default: []].insert(t) }
+            for (list, usual) in [0, 0, 0, nil, 4, 0].enumerated() where 48 + 8 * list + i < sounds.count {
+                let v = Int(sounds[48 + 8 * list + i])
+                if let usual { if v != usual { odd[part, default: []].insert(t) } } else { tables[v, default: [:]][part, default: []].insert(t) }
+            }
+        }
+
         private func list(_ items: [String], _ limit: Int = 8) -> String {
             items.prefix(limit).joined(separator: ", ") + (items.count > limit ? " and \(items.count - limit) more" : "")
+        }
+        private func places(_ p: [PartID: Set<StyleTrack>], _ limit: Int = 8) -> String {
+            list(p.sorted { $0.key < $1.key }.map { "\($0.key.marker) \(StyleTrack.allCases.filter($0.value.contains).map(\.title).joined(separator: "/"))" }, limit)
         }
 
         func notes() -> [String] {
             var out: [String] = []
+            if !guitar.isEmpty { out.append("Guitar Mode tracks hold strumming commands, not notes, so they are left empty and the style will sound incomplete: \(places(guitar)).") }
             if let main = chords.min(by: { ($1.value, $0.key) < ($0.value, $1.key) })?.key {
                 out.append("\(chords.count == 1 ? "Recorded" : "Mostly recorded") in \(main). The mixer shows the key and chord of each track. Set the same Key/Chord on the keyboard.")
             }
             if unknownChords { out.append("Some tracks were recorded on a chord type this app does not know. Their key and chord is shown as Not set.") }
-            if !guitar.isEmpty { out.append("Guitar Mode tracks hold strumming commands, not notes, so they are left empty: \(list(guitar.sorted().map(\.title))).") }
+            if hasChordTable { out.append("Some sections play a different chord variation for some chords. Each one shows its chords. Set the same Chord Table on the keyboard.") }
+            if !unused.isEmpty { out.append("The original Chord Table seems never to play these chord variations: \(list(unused.sorted().map(\.marker))).") }
+            // Parallel/Fifth is by far the most common, so only the others are listed.
+            let names = [0: "Parallel/Root", 2: "Parallel/i-Series", 3: "Parallel/No Transpose", 32: "Fixed/Chord", 35: "Fixed/No Transpose"]
+            let ntt = tables.filter { $0.key != 1 }.sorted { $0.key < $1.key }.map { "\(names[$0.key] ?? "unknown type \($0.key)") on \(places($0.value, 4))" }
+            if !ntt.isEmpty { out.append("Set NTT on the keyboard to Parallel/Fifth, except on some tracks. The file seems to ask for \(ntt.joined(separator: "; ")).") }
+            if !ranges.isEmpty { out.append("Some tracks had a limited key range: \(list(ranges.sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }.map { "\($0.key) on \(places($0.value, 2))" }, 4)).") }
+            if !odd.isEmpty { out.append("Some tracks have settings this app could not identify. Compare them with the original: \(places(odd)).") }
             if !drums.isEmpty { out.append("These tracks play drum patterns, so set their Track Type to Drum: \(StyleTrack.allCases.filter(drums.contains).map(\.title).joined(separator: ", ")).") }
-            if special > 0 { out.append("Left out \(special) special notes, most likely instrument noises such as string squeaks.") }
+            if special > 0 { out.append("Left out \(special) special note\(special == 1 ? "" : "s"), most likely instrument noises such as string squeaks.") }
             if !tempoChanges.isEmpty { out.append("Tempo changes inside a part were left out: \(list(tempoChanges.sorted().map(\.marker))).") }
             return out
         }

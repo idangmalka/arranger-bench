@@ -66,8 +66,10 @@ Before an event there may be a delta time: bytes that all have the top bit set, 
 | `09 type len(2) data` | `2F` is the end, `7E` is an arrangement message |
 | `0D key vel`, `0C key vel` | a second kind of note on and off; see below |
 
-The last byte of each two-value event also has its top bit set. Event code bit `40` means a MIDI channel byte follows
-the code. At the start of a phrase it is 8 for Bass, 9 for Drum, 10 for Perc and 11 to 15 for the accompaniment tracks.
+The last byte of each two-value event also has its top bit set. Event code bit `40` means one more byte follows
+the code. On the first event of a phrase (379 times) it is the MIDI channel: 8 for Bass, 9 for Drum, 10 for Perc and 11 to 15 for
+the accompaniment tracks. 17 times it sits on an event one tick before the end and holds 113 to 120, which is no
+channel; its meaning there is unknown. The byte is skipped either way.
 
 All 23,532 phrases and 20,513 arrangements in the 505 intact styles parse to the last byte, and the deltas add up to
 the stated length in every one. All 743,795 note-ons have a note-off in the same phrase.
@@ -80,9 +82,20 @@ time signature, over 13 signatures. The exception is one two-beat part in 4/4.
 The tag gives the kind: `02000008` drum, `03000008` bass, `04000008` accompaniment, `05010008` or `05000108` guitar.
 Drum phrases have no tail. The others end with chord type (1) and key (1, 0 = C): what the phrase was recorded in.
 
-Chord types confirmed by the notes, as intervals above the key: 0 major, 2 major 7, 7 minor, 9 minor 7, 12 dominant 7.
-For example 0, 3 and 7 semitones make up 80% of the accompaniment notes under type 7, and 0, 4 and 7 make up 85% under
-type 0. The root alone is 62 to 71% of bass notes. Other types exist and are not identified. `FF` seems to mean none.
+Chord types 0 to 23 are read in the order of the Chord Table in Korg's Pa3X manual:
+
+`0 Maj, 1 6, 2 M7, 3 M7b5, 4 sus4, 5 sus2, 6 M7sus4, 7 min, 8 m6, 9 m7, 10 m7b5, 11 mM7, 12 7, 13 7b5, 14 7sus4, 15 dim,
+16 dimM7, 17 aug, 18 aug7, 19 augM7, 20 no 3rd, 21 no 3rd and no 5th, 22 b5, 23 dim7`
+
+- **Proved by the notes:** 0, 2, 7, 9 and 12. For example 0, 3 and 7 semitones above the key make up 80% of the
+  accompaniment notes under type 7, and 0, 4 and 7 make up 85% under type 0. The root alone is 62 to 71% of bass notes.
+- **Inferred, with strong support:** the list as a whole. The Chord Tables (see Elements) pick musical families when read in this
+  order. The order inside a family is taken from the manual.
+- Types 3, 11, 13, 18, 20 and 21 mark few phrases, each in a single style, and their notes do not clearly spell the
+  named chord, so there the person who recorded them may have left a wrong setting. The other types never occur on a phrase.
+
+Every bass and accompaniment track is recorded in one key and chord throughout an arrangement (11,127 of 11,127).
+Type `FF` occurs only on 16 guitar phrases.
 
 Drum keys behave like General MIDI: kick (36) gathers on beats 1 and 3, snare (40) and clap (39) on 2 and 4, open
 hi-hat (46) off the beat.
@@ -95,16 +108,29 @@ Tail: slot count n (1), then n pairs of kind (1: 0 drum, 1 bass, 2 accompaniment
 Each arrangement takes the next n numbers from the slot list. All 41,093 slots are used up exactly, and the kind of
 the pair always matches the tag of the phrase. A drum phrase may sit on an accompaniment track.
 
-Messages (`09 7E`): `03 i 00 00` starts local slot i, `04 i` stops it. Two slots never play at once on a track. 98%
-of slots play for exactly the length of their phrase. The rest play longer, which is read as **repeating (inferred)**.
+Messages (`09 7E`): `03 i 00 00` starts local slot i, `04 i` stops it. Two slots never play at once on a track. Of
+41,162 plays, 40,585 last exactly as long as their phrase. The other 577 last an exact whole multiple of it, and none is shorter or in
+between, so a phrase **repeats until it is stopped (proved as far as the data can show)**.
 `02 p` or `02 p 00 00` is read as **tempo in percent (inferred)**: it occurs only at positions 8, 9 and 12 and mostly falls from
 100 or just below to between 61 and 95.
 
 ### Elements
 
 Setup: chord variation mask (1; bit 0 = CV1, and its bit count always matches), one extra byte in versions 0 and 2
-only, then the time signature (1: beats × 8 + log2 of the unit). A table of 22 or 24 small values follows,
-probably the Chord Table (inferred).
+only, then the time signature (1: beats × 8 + log2 of the unit).
+
+Then comes the **Chord Table**: the number of chord types (1: 22 in versions 0 and 2, 24 in 4 and 5), and for each type the chord
+variation that plays it (1 each, 0 = CV1). In all 5,328 elements with music the values stay within the chord variations the element
+may have and never point at an empty one. The order of the types is the one listed above. The evidence is the shape of the tables:
+the most common choices are 7 to 11 with 15, 16 and 23 (all minor and diminished chords), 9 to 11 (minor sevenths), and
+12 to 14 with 18, 19 and 22 (sevenths and altered chords). Where a table picks between variations, 300 of 361 recorded chords belong to
+the variation they were recorded in. Of the other 61, 24 were recorded in plain major.
+
+Of 2,561 elements with more than one filled chord variation, 2,352 have a table of zeros, so only CV1 would ever play.
+In all, 2,395 elements hold variations their table never picks. Most of those differ from CV1, so they are not copies.
+That such variations stay silent on a keyboard follows from this reading and was not tested on one.
+
+What follows the table (1 to 17 bytes) is unknown.
 
 Version 5 always has 15 elements. Older versions store only those in the element mask (bit count matches in 76 of 76).
 
@@ -112,16 +138,37 @@ Version 5 always has 15 elements. Older versions store only those in the element
 |---|---|---|
 | 0-3 | Variation 1-4 | proved as a group: the only ones with 6 chord variations; the order 1 to 4 is assumed |
 | 4, 5 / 6, 7 / 8, 9 | Intro 1, 2 / Fill 1, 2 / Ending 1, 2 | inferred from lengths, tempo slowdowns, a shared setup value |
-| 10 | Break | inferred, **the least certain**: usually one bar; fewest notes of the fill-like slots in 4 of 7 factory-derived styles; older than 13 and 14 |
+| 10 | Break | inferred: usually one bar; fewest notes of the fill-like slots in 4 of 7 factory-derived styles; older than 13 and 14; in MIKAIL and Cinema Ballad a single hit of the whole band over a few drum notes, while position 11 there is drums only |
 | 11 | Intro 3 / Count In | inferred: usually one bar, few notes, mostly drums |
 | 12 | Ending 3 | inferred: short, slows down, own setup value |
 | 13, 14 | Fill 3, 4 | inferred: same setup value as Fill 1, 2; only in version 5; note counts often rise through 6, 7, 13, 14 |
 
 If the Break reading is wrong, the content of Break, Fill 3 and Fill 4 is swapped among them. Nothing else changes.
 
-Sounds: 8 tracks of 6 bytes: volume or expression, bank MSB, bank LSB, program, lowest key, highest key. The banks
+### Sounds and track settings
+
+8 tracks of 6 bytes: volume or expression, bank MSB, bank LSB, program, lowest key, highest key. The banks
 and programs are proved (drum banks on Drum and Perc, basses on Bass). That the first byte is what the keyboard calls
-Expression, and the last two the key range, is inferred.
+Expression is inferred. So is the key range: the fifth byte is never above the sixth, 21 to 108 is the usual pair, and 92% of
+recorded notes lie inside the narrower ones, which 2,605 playing bass and accompaniment slots in 134 styles have.
+
+Newer tags add lists of 8 bytes, one per track in the same order. `02000008` has none, `02000208` four, `02000308` five,
+`02000408` six.
+
+| List | Usual value | Meaning |
+|---|---|---|
+| 1 | 0 | unknown, always 0 on tracks that play, but for one 255 |
+| 2 | 0 | unknown; other values on under 1% of slots, some of them negative if read as signed |
+| 3 | 0 | unknown; 3 and 4 on some drum tracks |
+| 4 | 1 | **NTT** (inferred, below) |
+| 5 | 4 | unknown, always 4 |
+| 6 | 0 | unknown; 2 on a few slots |
+
+List 4 is read in the order of the manual's NTT list, with 32 added for the Fixed type: 0 Parallel/Root, 1 Parallel/Fifth,
+2 Parallel/i-Series, 3 Parallel/No Transpose, 32 Fixed/Chord, 35 Fixed/No Transpose. The manual says that No Transpose is
+standard for Intro 1 and Ending 1: 1,222 of 1,498 uses of 3 are there. It recommends Fixed/Chord for chord tracks:
+all 370 uses of 32 are on accompaniment tracks, none on Bass. 35 is on one pitched slot only. 2 is the weakest: i-Series patterns
+should be recorded on Maj7 or min7, but only 39% of its uses are, against 8% for value 1.
 
 ## Tempo
 
@@ -134,13 +181,25 @@ before is 1 in 22 styles; it is a flag, not a high byte, as a ballad would other
 
 - **Guitar phrases.** Their keys are strum and string commands (inferred), not pitches. The track is left empty.
 - **`0D`/`0C` notes** (8,289 of them). Mostly keys 96 to 127, probably RX noises.
-- Tempo changes inside a part, the chord table, key ranges, effects, STS and pads.
+- Tempo changes inside a part, NTT, key ranges and the unknown track lists. These are reported in the import notes.
+- Effects, STS and pads. These are not reported.
 
-The importer reports the first three, and the recorded key and chord, for each style.
+The recorded key and chord goes into each track's `source`, and the chords of each chord variation into `chords` when the table
+picks between several. Both are labels: a MIDI file cannot carry them, so they must be set on the keyboard.
+
+## Limits
+
+One style may unpack to 2 MB and one bank to 64 MB (the largest seen are 0.19 and 1.6 MB), and at most 4 million events are read
+and placed per bank. Files built to be slow are refused, or read, in under a second in a release build.
 
 ## Result
 
-505 of 506 styles import. The other (`NGMADEN` in `USER02.STY`) has overwritten bytes inside its phrase pool although
-its checksum is right, so it was damaged before it was saved. The importer returns it empty with a note. A separate
-Python decoder gave identical notes, controllers, sounds, bars and signatures for all 505, but it was written from
-the same reading of the format, so it checks the code and not the interpretation.
+505 of 506 styles are read. 16 of those lose their Guitar Mode tracks (367 slots that hold commands), which can be the main
+part of the style. The last one (`NGMADEN` in `USER02.STY`) has overwritten bytes inside its phrase pool although
+its checksum is right, so it was damaged before it was saved. The importer returns it without patterns, but with its name and tempo (98).
+
+A separately written Python decoder gave the same notes, controllers, sounds, bars and signatures for all 505. It follows
+the reading of the format given here, so it checks the code and not the interpretation.
+
+The 505 styles hold 938,962 notes. Exported to MIDI and read back, 795,358 remain (85%): a MIDI file cannot hold two
+notes of one key that start together. Just over half of the merged ones are on Drum and Perc. No other notes are lost.

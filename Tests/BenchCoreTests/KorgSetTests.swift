@@ -78,12 +78,16 @@ private enum Bank {
     static func start(_ t: Int, _ i: Int) -> (Int, [UInt8]) { (t, [9, 0x7E, 0, 4, 3, UInt8(i), 0, 0]) }
     static func stop(_ t: Int, _ i: Int) -> (Int, [UInt8]) { (t, [9, 0x7E, 0, 2, 4, UInt8(i)]) }
 
-    static func element(_ mask: UInt8, _ sig: UInt8, old: Bool, _ cvs: [[UInt8]]) -> [UInt8] {
+    /// The usual per-track settings: four unknown lists around NTT, which is Parallel/Fifth.
+    static let usual = [UInt8](repeating: 0, count: 24) + [UInt8](repeating: 1, count: 8) + [UInt8](repeating: 4, count: 8)
+    static func element(_ mask: UInt8, _ sig: UInt8, old: Bool, table: [UInt8] = [UInt8](repeating: 0, count: 24), lists: [UInt8] = usual,
+                        ranges: [Int: UInt8] = [:], _ cvs: [[UInt8]]) -> [UInt8] {
         var sounds: [UInt8] = []
         for t in 0..<8 { sounds += [UInt8(100 + t), t < 2 ? 120 : 121, UInt8(t), UInt8(32 + t), 0x15, 0x6C] }
-        let setup = old ? chunk(0x0100_0008, [mask, 1, sig, 22] + [UInt8](repeating: 0, count: 22))
-            : chunk(0x0101_0308, [mask, sig, 24] + [UInt8](repeating: 0, count: 41))
-        return chunk(0x0300_0000, setup + chunk(0x0200_0308, sounds + [UInt8](repeating: 0, count: 40)) + cvs.flatMap { chunk(0x0300_0008, $0) })
+        for (at, v) in ranges { sounds[at] = v }
+        let setup = old ? chunk(0x0100_0008, [mask, 1, sig, 22] + table.prefix(22))
+            : chunk(0x0101_0308, [mask, sig, 24] + table + [UInt8](repeating: 0, count: 17))
+        return chunk(0x0300_0000, setup + chunk(0x0200_0308, sounds + lists) + cvs.flatMap { chunk(0x0300_0008, $0) })
     }
     static func style(_ name: String, version: Int, present: Int, list: [Int], phrases: [[UInt8]], elements: [[UInt8]]) -> [UInt8] {
         let head = [UInt8(name.utf8.count)] + Array(name.utf8) + [0xAA, 0xA0, 0xF8] + be16(present)
@@ -168,6 +172,10 @@ final class KorgSetTests: XCTestCase {
                                                MIDIEvent(500, .channel(status: 0xD8, d1: 33, d2: 0))])
                 XCTAssertEqual(acc.notes.map(\.tick), [0, 1536]); XCTAssertEqual(acc.notes.map(\.length), [1536, 1536])
                 XCTAssertTrue(v.tracks[StyleTrack.acc2.rawValue].notes.isEmpty)
+                // Every pitched track carries the key and chord it was recorded in. Drums have none.
+                XCTAssertEqual(bass.source, SourceChord(root: 9, type: "m")); XCTAssertEqual(acc.source?.name, "Am")
+                XCTAssertNil(drum.source); XCTAssertNil(v.tracks[StyleTrack.acc2.rawValue].source)
+                XCTAssertNil(s.parts[PartID(.variation, 1, 3)]!.tracks[StyleTrack.acc3.rawValue].source)
 
                 // CV3 stops its drum phrase early, in the second repeat.
                 XCTAssertEqual(s.parts[PartID(.variation, 1, 3)]!.tracks[StyleTrack.acc3.rawValue].notes.map(\.tick), [0, 384, 1440, 1536, 1920])
@@ -175,8 +183,9 @@ final class KorgSetTests: XCTestCase {
                 let b = s.parts[PartID(.breakdown, 1)]!
                 XCTAssertEqual([b.bars, b.beats, b.beatUnit], [1, 3, 4]); XCTAssertEqual(b.tracks[StyleTrack.drum.rawValue].notes.map(\.tick), [0, 384])
 
+                XCTAssertTrue(all[0].notes[0].hasPrefix("Guitar Mode"), "The missing tracks matter most")
                 let notes = all[0].notes.joined(separator: "\n")
-                for part in ["Recorded in Am.", "Guitar Mode", "v1cv1 Acc 2", "Track Type to Drum: Acc 3", "Left out 2 special notes", "Tempo changes inside a part were left out: v1cv3"] {
+                for part in ["Recorded in Am.", "Guitar Mode", "v1cv1 Acc 2", "never to play these chord variations: v1cv3", "Track Type to Drum: Acc 3", "Left out 2 special notes", "Tempo changes inside a part were left out: v1cv3"] {
                     XCTAssertTrue(notes.contains(part), "\(part) missing from:\n\(notes)")
                 }
             }
@@ -199,7 +208,9 @@ final class KorgSetTests: XCTestCase {
     }
 
     func testOneDamagedStyleDoesNotHideTheOthers() throws {
-        let r = try KorgSet.readStyles(Bank.file([.init(name: "Broken", kind: 2, slot: 0, body: Array(Bank.modern().dropLast(9))), .init(name: "Fine", kind: 2, slot: 1, body: Bank.modern())]))
+        let r = try KorgSet.readStyles(Bank.file([.init(name: "Broken", kind: 2, slot: 0, body: Array(Bank.modern().dropLast(9))), .init(name: "Fine", kind: 2, slot: 1, body: Bank.modern()),
+                                                  .init(name: "", kind: 7, slot: 0, body: Bank.settings(1, bpm: 98))]))
+        XCTAssertEqual(r[0].style.bpm, 98, "The tempo is stored apart, so it survives")
         XCTAssertEqual(r.map(\.style.name), ["Broken", "Fine"])
         XCTAssertTrue(r[0].style.parts.isEmpty); XCTAssertEqual(r[0].notes.count, 1); XCTAssertEqual(r[1].style.parts.count, 3)
         XCTAssertTrue(r[1].notes.contains { $0.contains("tempo could not be read") })
@@ -218,6 +229,74 @@ final class KorgSetTests: XCTestCase {
         let body = Bank.style("Big", version: 0, present: 1, list: [1], phrases: [dense], elements: [Bank.element(1, 0x22, old: true, [cv])])
         XCTAssertThrowsError(try KorgSet.readStyles(Bank.file([.init(name: "Big", kind: 2, slot: 0, body: body)]))) {
             XCTAssertEqual($0 as? FormatError, FormatError("The style is too large."))
+        }
+    }
+
+    /// The Chord Table, NTT and key ranges. A MIDI file cannot carry them, so they become labels and notes.
+    func testSettingsToRepeatOnTheKeyboard() throws {
+        func read(_ e: [UInt8], type: UInt8 = 2) throws -> (style: Style, notes: String) {
+            let bass = Bank.phrase(1, 1536, Bank.note(0, 48, 41, 100), type: type, key: 5)
+            let body = Bank.style("Set", version: 0, present: 1, list: [1, 1], phrases: [bass], elements: [e])
+            let r = try KorgSet.readStyles(Bank.file([.init(name: "Set", kind: 2, slot: 0, body: body), .init(name: "", kind: 7, slot: 0, body: Bank.settings(1, bpm: 100))]))[0]
+            return (r.style, r.notes.joined(separator: "\n"))
+        }
+        func sounds(_ changes: [Int: UInt8]) -> [UInt8] { var l = Bank.usual; for (i, v) in changes { l[i] = v }; return l }
+        let cv = Bank.stream(1536, [Bank.start(0, 0)], tail: [1, 1, 2]), one = PartID(.variation, 1), two = PartID(.variation, 1, 2)
+        // The usual Korg split: the second variation plays minor and diminished chords.
+        let minor: [UInt8] = (0..<24).map { (7...11).contains($0) || [15, 16, 23].contains($0) ? 1 : 0 }
+
+        var r = try read(Bank.element(3, 0x22, old: true, table: minor, [cv, cv]))
+        XCTAssertEqual(r.style.parts[two]!.chords, ["m", "m6", "m7", "m7b5", "mM7", "dim", "dimM7"], "An older table has 22 entries, without b5 and dim7")
+        XCTAssertEqual(r.style.parts[one]!.chords.count, 15); XCTAssertEqual(r.style.parts[one]!.chords.prefix(3), ["Maj", "Maj6", "Maj7"])
+        XCTAssertEqual(r.style.parts[one]!.tracks[StyleTrack.bass.rawValue].source, SourceChord(root: 5, type: "Maj7"))
+        XCTAssertTrue(r.notes.contains("Set the same Chord Table")); XCTAssertFalse(r.notes.contains("NTT")); XCTAssertFalse(r.notes.contains("key range"))
+
+        // A table that always picks the same variation has nothing to show, but the idle variation is named.
+        r = try read(Bank.element(3, 0x22, old: true, [cv, cv]), type: 24)
+        XCTAssertEqual(r.style.parts[one]!.chords, []); XCTAssertTrue(r.notes.contains("never to play these chord variations: v1cv2"))
+        XCTAssertNil(r.style.parts[one]!.tracks[StyleTrack.bass.rawValue].source); XCTAssertTrue(r.notes.contains("chord type this app does not know"))
+
+        // Track 2 is Bass. Only tracks that play are reported, so the odd values on track 3 stay quiet.
+        r = try read(Bank.element(3, 0x22, old: true, lists: sounds([24 + 2: 3, 24 + 3: 32]), ranges: [16: 28, 17: 48, 22: 40], [cv, cv]))
+        XCTAssertTrue(r.notes.contains("Parallel/No Transpose on v1cv1 Bass, v1cv2 Bass.")); XCTAssertFalse(r.notes.contains("Fixed/Chord"))
+        XCTAssertTrue(r.notes.contains("E1 to C3 on v1cv1 Bass")); XCTAssertFalse(r.notes.contains("could not identify"))
+        r = try read(Bank.element(3, 0x22, old: true, lists: sounds([8 + 2: 254]), [cv, cv]))
+        XCTAssertTrue(r.notes.contains("could not identify. Compare them with the original: v1cv1 Bass"))
+        // The oldest styles have none of these lists.
+        XCTAssertNoThrow(try read(Bank.element(3, 0x22, old: true, lists: [], [cv, cv])))
+    }
+
+    func testAStyleWithoutPatternsSaysSo() throws {
+        let body = Bank.style("Blank", version: 0, present: 1, list: [], phrases: [], elements: [Bank.element(1, 0x22, old: true, [Bank.stream(1536, [], tail: [0])])])
+        let r = try KorgSet.readStyles(Bank.file([.init(name: "Blank", kind: 2, slot: 0, body: body), .init(name: "", kind: 7, slot: 0, body: Bank.settings(1, bpm: 100))]))
+        XCTAssertTrue(r[0].style.parts.isEmpty); XCTAssertEqual(r[0].notes, ["This style contains no patterns."])
+    }
+
+    /// Thousands of overlapping notes on one key once took minutes, because each note end searched and copied the whole list.
+    func testOverlappingNotesArePairedQuickly() throws {
+        let n = 300_000, length = 2 * n
+        let events = (0..<n).map { ($0, [1, 60, 0xC0] as [UInt8]) } + (0..<n).map { (n + $0, [0, 60, 0xC0] as [UInt8]) }
+        // Built directly, as the helper that joins events is not meant for this many.
+        var bytes: [UInt8] = []
+        for (i, e) in events.enumerated() { if i > 0 { bytes.append(0x81) }; bytes += e.1 }
+        bytes += [0x81, 9, 0x2F, 0, 0]
+        var budget = KorgSet.Budget(unpacked: 0, events: 3 * n)
+        let clock = ContinuousClock.now
+        let p = try KorgSet.Phrase((0x0200_0008, Bank.be32(length) + Bank.be32(bytes.count) + bytes), &budget)
+        XCTAssertLessThan(ContinuousClock.now - clock, .seconds(5))
+        XCTAssertEqual(p.notes.count, n); XCTAssertTrue(p.notes.allSatisfy { $0.length == n }, "The first note to start is the first to end")
+        XCTAssertEqual(budget.events, n, "Reading counts towards the limit, not only placing")
+        XCTAssertThrowsError(try KorgSet.Phrase((0x0200_0008, Bank.be32(length) + Bank.be32(bytes.count) + bytes), &budget)) {
+            XCTAssertEqual($0 as? FormatError, FormatError("The style is too large."))
+        }
+    }
+
+    func testOversizedStylesAreRefused() {
+        let huge = [UInt8](repeating: 0, count: KorgSet.maxUnpackedChunk + 1)
+        for packed in [true, false] {
+            XCTAssertThrowsError(try KorgSet.readStyles(Bank.file([.init(name: "Huge", kind: 2, slot: 0, body: huge)], packed: packed))) {
+                XCTAssertTrue(($0 as? FormatError)?.message.contains("too large") == true, "\($0)")
+            }
         }
     }
 
